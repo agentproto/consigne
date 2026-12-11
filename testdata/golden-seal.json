@@ -1,0 +1,14 @@
+{
+  "source": "agentproto/secrets src/crypto/__tests__/golden-vectors.ts (capture pré-refactor, commit 98084516) ; test golden.test.ts « seal envelope »",
+  "recipient": {
+    "pub": "MCowBQYDK2VuAyEA9g736kFg03Iq76wRWkotIp2nMvizVOFK8CJUNqNqSX8=",
+    "priv": "MC4CAQAwBQYDK2VuBCIEINCb5jNG/nQ6EID4nZ0A8NJBunSYCntWk/BhUr41ySRb"
+  },
+  "ephemeral": {
+    "pub": "MCowBQYDK2VuAyEAlHKe3waWMx88JSwc0A4tLflxPuDivEO4jX8+WuCpVhU=",
+    "priv": "MC4CAQAwBQYDK2VuBCIEIAiklyl5x6NOE+ceDmQxgGpH9Rl8RnTzbYaEiXz4YXtE"
+  },
+  "iv_hex": "5a5a5a5a5a5a5a5a5a5a5a5a",
+  "plaintext": "golden plaintext ✓",
+  "sealed": "eyJ2IjoxLCJhbGciOiJ4MjU1MTktaGtkZi1zaGEyNTYtYWVzMjU2Z2NtIiwiZXBrIjoiTUNvd0JRWURLMlZ1QXlFQWxIS2Uzd2FXTXg4OEpTd2MwQTR0TGZseFB1RGl2RU80alg4K1d1Q3BWaFU9IiwiaXYiOiJXbHBhV2xwYVdscGFXbHBhIiwiY3QiOiJJd3Y5NXpnbHI5VWRhSmFEcXV3dnF3cWgyR289IiwidGFnIjoiRjdmRGI5MEZPR3dlL09rcXVBMzczQT09In0="
+}

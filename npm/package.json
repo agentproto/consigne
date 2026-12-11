@@ -1,0 +1,13 @@
+{
+  "name": "@agentproto/consigne",
+  "version": "0.1.0",
+  "description": "Blind secrets broker for agents: agents hold fake tokens, the real key only travels to the allowed host. This package is a thin launcher for the consigne binary.",
+  "keywords": ["secrets", "agents", "proxy", "broker", "credentials"],
+  "homepage": "https://github.com/agentproto/consigne",
+  "repository": { "type": "git", "url": "git+https://github.com/agentproto/consigne.git", "directory": "npm" },
+  "license": "Apache-2.0",
+  "bin": { "consigne": "bin/consigne.js" },
+  "files": ["bin", "README.md", "LICENSE"],
+  "engines": { "node": ">=20" },
+  "publishConfig": { "access": "public" }
+}

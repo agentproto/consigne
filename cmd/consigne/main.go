@@ -1,0 +1,915 @@
+// consigne : cœur du gestionnaire de secrets (coffre, règles, relais, interception, journal). Go, bibliothèque standard seule.
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"github.com/agentproto/consigne/internal/admin"
+	"github.com/agentproto/consigne/internal/audit"
+	"github.com/agentproto/consigne/internal/engine"
+	"github.com/agentproto/consigne/internal/mcp"
+	"github.com/agentproto/consigne/internal/model"
+	"github.com/agentproto/consigne/internal/profiles"
+	"github.com/agentproto/consigne/internal/proxy"
+	"github.com/agentproto/consigne/internal/seal"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"syscall"
+	"time"
+)
+
+const version = "0.4.0-b8"
+
+// testAdapter est posé par adapter_test_api.go (étiquette de compilation « testadapter » uniquement).
+var testAdapter func() bool
+
+const usageText = `consigne ` + version + ` — les agents ne voient que des faux jetons ; la vraie clé n'existe que dans le coffre et sur le fil vers l'hôte autorisé.
+
+Démarrer
+  init     [--state DIR] [--passphrase-file F]     crée le coffre chiffré et l'autorité locale
+  serve    [--state DIR] [--listen 127.0.0.1:8899] [--unknown open|closed] [--auto-lock 30m] [--passphrase-file F]
+  doctor   [--state DIR] [--json]                  vérifie droits, socket, coffre, autorité locale, journal, environnement
+
+Secrets  (la valeur se lit sur l'entrée standard, sans écho ; jamais dans les arguments)
+  profiles [--json]                                liste les profils fournisseurs prêts à l'emploi
+  add      NOM --profile P                         anthropic openai github qonto stripe fireworks ovh aws : origines, droits, emplacement,
+                                                   signature et faux jeton pré-remplis (aws/ovh : 2-3 lignes sur l'entrée standard)
+  add      NOM --origin URL [--origin URL…] [--env VAR] [--location header:authorization:bearer] [--method M…]
+               [--path-prefix P…] [--allow-write] [--read-only] [--allow-private] [--user LOGIN]      lecture seule par défaut
+  migrate-env FICHIER.env [--apply] [--out MODELE]  plan de migration d'un .env (jamais les valeurs) ; --apply les range dans le coffre
+  import   NOM --origin URL … [--sealed-file F]    importe une enveloppe scellée (format @agentproto/secrets) lue sur l'entrée standard
+  list | rm NOM | seal-key                         seal-key : clé publique à laquelle sceller les secrets à envoyer
+
+Agents
+  run      [--label L] [--ttl 1h] [--open] [--allow-host H…] [--quiet] -- COMMANDE…
+           session propre ; faux jetons en variables ; proxy et autorité locale dans l'environnement.
+           Par défaut la session est FERMÉE : les hôtes sans règle sont refusés (--allow-host pour des exceptions, --open pour tout relayer).
+
+Agents MCP et demandes d'accès
+  mcp      [--state DIR]                           serveur MCP (stdio) : secrets_list, secrets_profiles, secrets_status, secrets_audit_tail,
+                                                   secrets_request_access, secrets_request_status. Aucune valeur, aucune écriture.
+  requests [--all] [--json]                        demandes d'accès des agents (en attente par défaut)
+  approve ID [--note T] | deny ID [--note T]       décision humaine (étend la règle du secret / refuse)
+
+État
+  status | unlock | lock | log [-n N] | verify-log      --json pour une sortie machine (automatique si la sortie n'est pas un terminal)
+
+Scellement (interopérable avec @agentproto/secrets, sans démon)
+  seal-keygen                  nouvelle paire X25519 (JSON)
+  seal --to CLÉ_PUBLIQUE       scelle l'entrée standard vers cette clé
+  unseal --key-file F          ouvre une enveloppe lue sur l'entrée standard avec une clé privée
+`
+
+func usage(code int) { fmt.Fprint(os.Stderr, usageText); os.Exit(code) }
+func die(err error)  { fmt.Fprintln(os.Stderr, "erreur :", err); os.Exit(1) }
+func isTTY(f *os.File) bool {
+	st, err := f.Stat()
+	return err == nil && st.Mode()&os.ModeCharDevice != 0
+}
+
+// ---------- analyse stricte des options : une option inconnue est une erreur, pas un silence ----------
+
+type spec struct{ bools, strs, multis []string }
+type parsed struct {
+	b      map[string]bool
+	s      map[string]string
+	m      map[string][]string
+	pos    []string
+	rem    []string // après « -- »
+	hasSep bool
+}
+
+func has(l []string, x string) bool {
+	for _, v := range l {
+		if v == x {
+			return true
+		}
+	}
+	return false
+}
+
+func parse(cmd string, args []string, sp spec) *parsed {
+	sp.strs = append(sp.strs, "state")
+	p := &parsed{b: map[string]bool{}, s: map[string]string{}, m: map[string][]string{}}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			p.rem, p.hasSep = args[i+1:], true
+			break
+		}
+		if !strings.HasPrefix(a, "-") || a == "-" {
+			p.pos = append(p.pos, a)
+			continue
+		}
+		name, val, hasVal := strings.Cut(strings.TrimLeft(a, "-"), "=")
+		switch {
+		case has(sp.bools, name):
+			p.b[name] = true
+		case has(sp.strs, name) || has(sp.multis, name):
+			if !hasVal {
+				if i+1 >= len(args) {
+					die(fmt.Errorf("%s : l'option --%s attend une valeur", cmd, name))
+				}
+				i++
+				val = args[i]
+			}
+			if has(sp.multis, name) {
+				p.m[name] = append(p.m[name], val)
+			} else {
+				p.s[name] = val
+			}
+		default:
+			die(fmt.Errorf("%s : option inconnue %q (consigne help)", cmd, a))
+		}
+	}
+	return p
+}
+
+func (p *parsed) dir() string {
+	if d := p.s["state"]; d != "" {
+		return d
+	}
+	if d := os.Getenv("CONSIGNE_HOME"); d != "" {
+		return d
+	}
+	h, _ := os.UserHomeDir()
+	return filepath.Join(h, ".consigne")
+}
+
+func (p *parsed) wantJSON() bool { return p.b["json"] || !isTTY(os.Stdout) }
+
+// readSecret lit une valeur sans écho (terminal) ou sur l'entrée standard (tube), sans la passer par les arguments.
+func readSecret(prompt string) []byte {
+	if isTTY(os.Stdin) {
+		fmt.Fprint(os.Stderr, prompt)
+		off := exec.Command("/bin/stty", "-echo")
+		off.Stdin = os.Stdin
+		off.Run()
+		defer func() {
+			on := exec.Command("/bin/stty", "echo")
+			on.Stdin = os.Stdin
+			on.Run()
+			fmt.Fprintln(os.Stderr)
+		}()
+	}
+	b, _ := bufio.NewReader(os.Stdin).ReadBytes('\n')
+	return bytes.TrimRight(b, "\r\n")
+}
+
+func passphrase(p *parsed) []byte {
+	if f := p.s["passphrase-file"]; f != "" {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			die(err)
+		}
+		return bytes.TrimRight(b, "\r\n")
+	}
+	return readSecret("Phrase de passe du coffre : ")
+}
+
+func main() {
+	if testAdapter != nil && os.Getenv("BROKER_PORT") != "" {
+		if testAdapter() {
+			return
+		}
+	}
+	if len(os.Args) < 2 {
+		usage(2)
+	}
+	cmd, args := os.Args[1], os.Args[2:]
+	switch cmd {
+	case "help", "-h", "--help":
+		usage(0)
+	case "version", "--version":
+		fmt.Println("consigne", version, runtime.Version(), runtime.GOOS+"/"+runtime.GOARCH)
+	case "init":
+		p := parse(cmd, args, spec{strs: []string{"passphrase-file"}})
+		pass := passphrase(p)
+		if len(pass) < 12 {
+			die(errors.New("phrase de passe : 12 caractères au moins"))
+		}
+		if err := admin.Init(p.dir(), pass); err != nil {
+			die(err)
+		}
+		fmt.Printf("Coffre créé dans %s\n  autorité locale : %s\nSuite :\n  consigne serve --state %s          (dans un autre terminal)\n  consigne unlock --state %s\n  consigne add NOM --origin https://api.exemple.com --env NOM_API_KEY   (valeur sur l'entrée standard)\n  consigne run --state %s -- votre-commande\n  consigne doctor --state %s\n",
+			p.dir(), filepath.Join(p.dir(), "ca.pem"), p.dir(), p.dir(), p.dir(), p.dir())
+	case "serve":
+		serve(parse(cmd, args, spec{strs: []string{"listen", "unknown", "auto-lock", "passphrase-file"}}))
+	case "profiles":
+		p := parse(cmd, args, spec{bools: []string{"json"}})
+		listProfiles(p.wantJSON())
+	case "migrate-env":
+		migrateEnv(parse(cmd, args, spec{strs: []string{"out"}, bools: []string{"apply", "json"}}))
+	case "doctor":
+		p := parse(cmd, args, spec{bools: []string{"json"}})
+		os.Exit(runDoctor(p.dir(), p.b["json"]))
+	case "run":
+		run(parse(cmd, args, spec{strs: []string{"label", "ttl"}, multis: []string{"allow-host"}, bools: []string{"open", "quiet"}}))
+	case "mcp":
+		p := parse(cmd, args, spec{})
+		srv := &mcp.Server{Backend: agentBackend{p.dir()}, Version: version, Log: os.Stderr}
+		if err := srv.Serve(os.Stdin, os.Stdout); err != nil {
+			die(err)
+		}
+	case "status", "list", "lock", "unlock", "log", "verify-log", "rm", "add", "import", "seal-key", "requests", "approve", "deny":
+		client(cmd, args)
+	case "seal-keygen":
+		parse(cmd, args, spec{})
+		kp, err := seal.GenerateKeyPair()
+		if err != nil {
+			die(err)
+		}
+		b, _ := json.MarshalIndent(kp, "", "  ")
+		fmt.Println(string(b))
+	case "seal":
+		p := parse(cmd, args, spec{strs: []string{"to"}})
+		if p.s["to"] == "" {
+			die(errors.New("seal : --to CLÉ_PUBLIQUE requis"))
+		}
+		pt, _ := io.ReadAll(os.Stdin)
+		pt = bytes.TrimRight(pt, "\n")
+		out, err := seal.Seal(pt, p.s["to"])
+		for i := range pt {
+			pt[i] = 0
+		}
+		if err != nil {
+			die(err)
+		}
+		fmt.Println(out)
+	case "unseal":
+		p := parse(cmd, args, spec{strs: []string{"key-file"}})
+		kb, err := os.ReadFile(p.s["key-file"])
+		if err != nil {
+			die(errors.New("unseal : --key-file F requis (fichier contenant la clé privée base64 PKCS#8, ou le JSON de seal-keygen)"))
+		}
+		ks := strings.TrimSpace(string(kb))
+		if strings.HasPrefix(ks, "{") {
+			var kp seal.KeyPair
+			json.Unmarshal(kb, &kp)
+			ks = kp.Private
+		}
+		der, _ := base64.StdEncoding.DecodeString(ks)
+		priv, err := seal.PrivateFromDER(der)
+		if err != nil {
+			die(err)
+		}
+		in, _ := io.ReadAll(os.Stdin)
+		pt, err := seal.Unseal(strings.TrimSpace(string(in)), priv)
+		if err != nil {
+			die(err)
+		}
+		os.Stdout.Write(pt.Bytes())
+		pt.Wipe()
+	default:
+		fmt.Fprintf(os.Stderr, "commande inconnue : %s\n\n", cmd)
+		usage(2)
+	}
+}
+
+// ---------- serve ----------
+
+func serve(p *parsed) {
+	dir := p.dir()
+	listen := p.s["listen"]
+	if listen == "" {
+		listen = "127.0.0.1:8899"
+	}
+	unknown := p.s["unknown"]
+	if unknown == "" {
+		unknown = "open"
+	}
+	if unknown != "open" && unknown != "closed" {
+		die(errors.New("--unknown : open ou closed"))
+	}
+	if !strings.HasPrefix(listen, "127.0.0.1:") && !strings.HasPrefix(listen, "[::1]:") && !strings.HasPrefix(listen, "localhost:") {
+		die(errors.New("le proxy n'écoute que sur la boucle locale"))
+	}
+	if _, err := os.Stat(filepath.Join(dir, "vault.sbv")); err != nil {
+		die(fmt.Errorf("pas de coffre dans %s : consigne init --state %s", dir, dir))
+	}
+	os.MkdirAll(dir, 0o700)
+	os.Chmod(dir, 0o700)
+	af, err := os.OpenFile(filepath.Join(dir, "audit.log"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		die(err)
+	}
+	lg := audit.New(af)
+	if old, err := os.ReadFile(filepath.Join(dir, "audit.log")); err == nil && len(old) > 0 {
+		if n, err := audit.Verify(old); err != nil {
+			die(fmt.Errorf("journal altéré après %d lignes : %w", n, err))
+		}
+		var last struct{ Hash string }
+		ls := bytes.Split(bytes.TrimSpace(old), []byte("\n"))
+		json.Unmarshal(ls[len(ls)-1], &last)
+		lg.SetPrev(last.Hash)
+	}
+	e := engine.New(lg)
+	e.Unknown = unknown
+	core := &admin.Core{Dir: dir, E: e}
+	if al := p.s["auto-lock"]; al != "" {
+		d, err := time.ParseDuration(al)
+		if err != nil {
+			die(fmt.Errorf("--auto-lock : %v", err))
+		}
+		core.AutoLock = d
+	}
+	if f := p.s["passphrase-file"]; f != "" {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			die(err)
+		}
+		if err := core.Unlock(bytes.TrimRight(b, "\r\n")); err != nil {
+			die(err)
+		}
+	}
+	l, err := net.Listen("tcp", listen)
+	if err != nil {
+		die(err)
+	}
+	core.Listen = l.Addr().String()
+	os.WriteFile(filepath.Join(dir, "serve.json"), []byte(fmt.Sprintf(`{"listen":%q,"pid":%d}`, core.Listen, os.Getpid())), 0o600)
+	sl, err := core.ServeSocket()
+	if err != nil {
+		die(err)
+	}
+	al, err := core.ServeAgentSocket()
+	if err != nil {
+		die(err)
+	}
+	srv := proxy.NewServer(&proxy.Handler{E: e})
+	go srv.Serve(proxy.PeekListener(l))
+	fmt.Fprintf(os.Stderr, "consigne %s : proxy %s, API %s (%s)\n", version, core.Listen, core.SockPath(), map[bool]string{true: "déverrouillé", false: "VERROUILLÉ — consigne unlock"}[core.Unlocked()])
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+	<-sig
+	core.Lock() // efface les valeurs avant de quitter
+	sl.Close()
+	al.Close()
+	srv.Close()
+	os.Remove(core.SockPath())
+	os.Remove(core.AgentSockPath())
+	os.Remove(filepath.Join(dir, "serve.json"))
+}
+
+// ---------- client de l'API locale ----------
+
+func apiClient(dir string) *http.Client {
+	return &http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", filepath.Join(dir, "admin.sock"))
+	}}}
+}
+
+// agentBackend : API restreinte des agents (agent.sock) ; seul accès du serveur MCP au démon.
+type agentBackend struct{ dir string }
+
+func (b agentBackend) Do(method, path string, body []byte) (int, []byte, error) {
+	cl := &http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", filepath.Join(b.dir, "agent.sock"))
+	}}}
+	req, _ := http.NewRequest(method, "http://consigne"+path, bytes.NewReader(body))
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := cl.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer resp.Body.Close()
+	out, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	return resp.StatusCode, out, nil
+}
+
+func callQuiet(dir, method, path string) (int, []byte) {
+	return callRaw(dir, method, path, nil, nil, false)
+}
+
+func callRaw(dir, method, path string, hdr map[string]string, body []byte, fatal bool) (int, []byte) {
+	req, _ := http.NewRequest(method, "http://consigne"+path, bytes.NewReader(body))
+	for k, v := range hdr {
+		req.Header.Set(k, v)
+	}
+	resp, err := apiClient(dir).Do(req)
+	if err != nil {
+		if fatal {
+			die(fmt.Errorf("démon injoignable (consigne serve --state %s ?) : %v", dir, err))
+		}
+		return 0, nil
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, b
+}
+
+func call(dir, method, path string, hdr map[string]string, body []byte) (int, []byte) {
+	return callRaw(dir, method, path, hdr, body, true)
+}
+
+func apiErr(code int, b []byte) {
+	var e struct{ Error string }
+	json.Unmarshal(b, &e)
+	if e.Error == "" {
+		e.Error = strings.TrimSpace(string(b))
+	}
+	die(fmt.Errorf("%s (HTTP %d)", e.Error, code))
+}
+
+func ruleFrom(p *parsed) (model.Rule, *profiles.Profile) {
+	var rule model.Rule
+	var prof *profiles.Profile
+	if name := p.s["profile"]; name != "" {
+		pr, ok := profiles.Get(name)
+		if !ok {
+			die(fmt.Errorf("profil inconnu %q : %s (consigne profiles)", name, strings.Join(profiles.Names(), ", ")))
+		}
+		prof, rule = &pr, pr.Rule()
+	}
+	if o := p.m["origin"]; len(o) > 0 {
+		rule.AllowedOrigins = o
+	}
+	if len(rule.AllowedOrigins) == 0 {
+		die(errors.New("--origin URL ou --profile requis (ex. --profile anthropic, ou --origin https://api.exemple.com)"))
+	}
+	if locs := p.m["location"]; len(locs) > 0 {
+		rule.Locations = nil
+		for _, l := range locs {
+			q := strings.Split(l, ":")
+			if len(q) < 3 || q[0] != "header" || !has([]string{"bearer", "basic", "raw", "userraw"}, q[2]) {
+				die(errors.New("--location header:NOM:bearer|basic|raw|userraw[:utilisateur]"))
+			}
+			loc := model.Location{Type: "header", Name: q[1], Scheme: q[2]}
+			if len(q) > 3 {
+				loc.User = q[3]
+			}
+			rule.Locations = append(rule.Locations, loc)
+		}
+	} else if len(rule.Locations) == 0 && (prof == nil || prof.Sign == "") {
+		rule.Locations = []model.Location{{Type: "header", Name: "authorization", Scheme: "bearer"}}
+	}
+	if u := p.s["user"]; u != "" {
+		for i := range rule.Locations {
+			if rule.Locations[i].Scheme == "userraw" || rule.Locations[i].Scheme == "basic" {
+				rule.Locations[i].User = u
+			}
+		}
+	}
+	if v := p.m["path-prefix"]; len(v) > 0 {
+		rule.PathPrefixes = v
+	}
+	switch {
+	case len(p.m["method"]) > 0:
+		rule.Methods = p.m["method"]
+	case p.b["allow-write"]:
+		rule.Methods = nil // toutes les méthodes
+	case p.b["read-only"]:
+		rule.Methods = []string{"GET", "HEAD"}
+	case prof == nil:
+		rule.Methods = []string{"GET", "HEAD", "OPTIONS"} // lecture seule par défaut
+	}
+	rule.MaxOccurrences = 1
+	rule.AllowPrivate = p.b["allow-private"]
+	return rule, prof
+}
+
+// readValue lit la valeur : une ligne (secret simple) ou une ligne par partie (profil à signature), sans écho au terminal.
+func readValue(prof *profiles.Profile) []byte {
+	if prof == nil || prof.Sign == "" {
+		return readSecret("Valeur du secret (non affichée) : ")
+	}
+	var parts []string
+	if isTTY(os.Stdin) {
+		for _, d := range prof.Parts {
+			v := string(readSecret(d.Name + " — " + d.Desc + " (non affichée) : "))
+			if v == "" && d.Optional {
+				break
+			}
+			parts = append(parts, v)
+		}
+	} else {
+		in, _ := io.ReadAll(io.LimitReader(os.Stdin, 64<<10))
+		lines := strings.Split(strings.TrimRight(string(in), "\r\n"), "\n")
+		if len(lines) == 1 {
+			lines = strings.Split(lines[0], ":") // « a:b:c » sur une seule ligne
+		}
+		for _, l := range lines {
+			if l = strings.TrimRight(l, "\r"); l != "" {
+				parts = append(parts, l)
+			}
+		}
+	}
+	return []byte(strings.Join(parts, ":"))
+}
+
+func rightsOf(methods []string) string {
+	if len(methods) == 0 {
+		return "tout (écriture comprise)"
+	}
+	for _, m := range methods {
+		if !has([]string{"GET", "HEAD", "OPTIONS"}, m) {
+			return strings.Join(methods, "+")
+		}
+	}
+	return "lecture seule"
+}
+
+func table(rows [][]string) {
+	w := make([]int, 8)
+	for _, r := range rows {
+		for i, c := range r {
+			if n := len([]rune(c)); n > w[i] {
+				w[i] = n
+			}
+		}
+	}
+	for _, r := range rows {
+		for i, c := range r {
+			fmt.Printf("%-*s  ", w[i], c)
+		}
+		fmt.Println()
+	}
+}
+
+func client(cmd string, args []string) {
+	addSpec := spec{strs: []string{"env", "sealed-file", "profile", "user"}, multis: []string{"origin", "location", "path-prefix", "method"}, bools: []string{"allow-write", "allow-private", "read-only", "json"}}
+	var p *parsed
+	switch cmd {
+	case "add", "import":
+		p = parse(cmd, args, addSpec)
+	case "unlock":
+		p = parse(cmd, args, spec{strs: []string{"passphrase-file"}})
+	case "log":
+		p = parse(cmd, args, spec{strs: []string{"n"}})
+	case "requests":
+		p = parse(cmd, args, spec{bools: []string{"all", "json"}, strs: []string{"status"}})
+	case "approve", "deny":
+		p = parse(cmd, args, spec{strs: []string{"note"}, bools: []string{"json"}})
+	default:
+		p = parse(cmd, args, spec{bools: []string{"json"}})
+	}
+	dir := p.dir()
+	switch cmd {
+	case "status":
+		c, b := call(dir, "GET", "/v1/status", nil, nil)
+		if c != 200 {
+			apiErr(c, b)
+		}
+		if p.wantJSON() {
+			fmt.Print(string(b))
+			return
+		}
+		var st struct {
+			Locked   bool   `json:"locked"`
+			Secrets  int    `json:"secrets"`
+			Sessions int    `json:"sessions"`
+			Listen   string `json:"listen"`
+			Unknown  string `json:"unknown_hosts"`
+		}
+		json.Unmarshal(b, &st)
+		state := "DÉVERROUILLÉ"
+		if st.Locked {
+			state = "VERROUILLÉ"
+		}
+		fmt.Printf("coffre : %s\nsecrets : %d   sessions : %d\nproxy : %s   hôtes sans règle (global) : %s\n", state, st.Secrets, st.Sessions, st.Listen, st.Unknown)
+	case "list":
+		c, b := call(dir, "GET", "/v1/secrets", nil, nil)
+		if c != 200 {
+			apiErr(c, b)
+		}
+		if p.wantJSON() {
+			fmt.Print(string(b))
+			return
+		}
+		var ms []model.SecretMeta
+		json.Unmarshal(b, &ms)
+		rows := [][]string{{"NOM", "PROFIL", "VARIABLES", "ORIGINES", "DROITS"}}
+		for _, m := range ms {
+			rights := rightsOf(m.Rule.Methods)
+			vars := m.EnvVar
+			if len(m.Parts) > 0 {
+				vars = ""
+				for _, pt := range m.Parts {
+					vars += pt.EnvVar + " "
+				}
+				vars = strings.TrimSpace(vars)
+				rights += " · signature " + m.Sign
+			}
+			prof := m.Profile
+			if prof == "" {
+				prof = "-"
+			}
+			rows = append(rows, []string{m.Name, prof, vars, strings.Join(m.Rule.AllowedOrigins, ","), rights})
+		}
+		table(rows)
+	case "requests":
+		st := p.s["status"]
+		if st == "" && p.b["all"] {
+			st = "all"
+		} else if st == "" {
+			st = "pending"
+		}
+		c, b := call(dir, "GET", "/v1/requests?status="+url.QueryEscape(st), nil, nil)
+		if c != 200 {
+			apiErr(c, b)
+		}
+		if p.wantJSON() {
+			fmt.Print(string(b))
+			return
+		}
+		var rs []struct {
+			ID, Secret, Reason, Status, Created, Client string
+			Methods, PathPrefixes                       []string `json:"-"`
+		}
+		json.Unmarshal(b, &rs)
+		var full []map[string]any
+		json.Unmarshal(b, &full)
+		if len(rs) == 0 {
+			fmt.Println("aucune demande", map[string]string{"pending": "en attente", "all": ""}[st])
+			return
+		}
+		rows := [][]string{{"ID", "SECRET", "DEMANDE", "STATUT", "RAISON (texte de l'agent, non fiable)"}}
+		for i, r := range rs {
+			var what []string
+			for _, k := range []string{"methods", "path_prefixes"} {
+				if l, ok := full[i][k].([]any); ok {
+					for _, x := range l {
+						what = append(what, fmt.Sprint(x))
+					}
+				}
+			}
+			reason := r.Reason
+			if len([]rune(reason)) > 70 {
+				reason = string([]rune(reason)[:70]) + "…"
+			}
+			rows = append(rows, []string{r.ID, r.Secret, "+" + strings.Join(what, " +"), r.Status, reason})
+		}
+		table(rows)
+		fmt.Println("\nconsigne approve ID  |  consigne deny ID")
+	case "approve", "deny":
+		if len(p.pos) != 1 {
+			die(fmt.Errorf("%s ID", cmd))
+		}
+		c, b := call(dir, "POST", "/v1/requests/"+url.PathEscape(p.pos[0])+"/"+cmd, nil, []byte(p.s["note"]))
+		if c != 200 {
+			apiErr(c, b)
+		}
+		if p.wantJSON() {
+			fmt.Print(string(b))
+			return
+		}
+		verb := map[string]string{"approve": "approuvée : la règle du secret est étendue", "deny": "refusée"}[cmd]
+		fmt.Printf("demande %s %s\n", p.pos[0], verb)
+	case "lock":
+		c, b := call(dir, "POST", "/v1/lock", nil, nil)
+		if c != 200 {
+			apiErr(c, b)
+		}
+		fmt.Println("coffre verrouillé : valeurs effacées de la mémoire")
+	case "unlock":
+		pass := passphrase(p)
+		c, b := call(dir, "POST", "/v1/unlock", nil, pass)
+		for i := range pass {
+			pass[i] = 0
+		}
+		if c != 200 {
+			apiErr(c, b)
+		}
+		fmt.Println("coffre déverrouillé")
+	case "log":
+		n := p.s["n"]
+		_, b := call(dir, "GET", "/v1/log?n="+url.QueryEscape(n), nil, nil)
+		fmt.Print(string(b))
+	case "verify-log":
+		b, err := os.ReadFile(filepath.Join(dir, "audit.log"))
+		if err != nil {
+			die(err)
+		}
+		n, err := audit.Verify(b)
+		if err != nil {
+			die(fmt.Errorf("chaîne rompue après %d lignes", n))
+		}
+		fmt.Printf("journal intact : %d lignes\n", n)
+	case "rm":
+		if len(p.pos) != 1 {
+			die(errors.New("rm NOM"))
+		}
+		c, b := call(dir, "DELETE", "/v1/secrets/"+url.PathEscape(p.pos[0]), nil, nil)
+		if c != 200 {
+			apiErr(c, b)
+		}
+		fmt.Println("secret supprimé :", p.pos[0])
+	case "seal-key":
+		c, b := call(dir, "GET", "/v1/seal-key", nil, nil)
+		if c != 200 {
+			apiErr(c, b)
+		}
+		if p.wantJSON() {
+			fmt.Print(string(b))
+			return
+		}
+		var k struct{ PublicKey, KeyId, Alg string }
+		json.Unmarshal(b, &k)
+		fmt.Printf("clé publique de scellement (à donner à qui vous envoie un secret) :\n%s\nidentifiant : %s   algorithme : %s\n", k.PublicKey, k.KeyId, k.Alg)
+	case "add", "import":
+		if len(p.pos) != 1 {
+			die(fmt.Errorf("%s NOM --origin URL [options]", cmd))
+		}
+		name := p.pos[0]
+		rule, prof := ruleFrom(p)
+		rj, _ := json.Marshal(rule)
+		hdr := map[string]string{"X-Rule": base64.StdEncoding.EncodeToString(rj), "X-Env": p.s["env"], "X-Profile": p.s["profile"]}
+		var c int
+		var b []byte
+		if cmd == "add" {
+			val := readValue(prof)
+			c, b = call(dir, "POST", "/v1/secrets/"+url.PathEscape(name), hdr, val)
+			for i := range val {
+				val[i] = 0
+			}
+		} else {
+			var in []byte
+			var err error
+			if f := p.s["sealed-file"]; f != "" {
+				in, err = os.ReadFile(f)
+			} else {
+				in, err = io.ReadAll(os.Stdin)
+			}
+			if err != nil {
+				die(err)
+			}
+			c, b = call(dir, "POST", "/v1/import/"+url.PathEscape(name), hdr, in)
+		}
+		if c != 200 {
+			apiErr(c, b)
+		}
+		if p.wantJSON() {
+			fmt.Print(string(b))
+			return
+		}
+		var r struct {
+			Fake  string
+			Parts []model.Part
+		}
+		json.Unmarshal(b, &r)
+		access := "lecture seule (" + strings.Join(rule.Methods, ", ") + ")"
+		if len(rule.Methods) == 0 {
+			access = "toutes méthodes, écriture comprise"
+		} else if has(rule.Methods, "POST") || has(rule.Methods, "PUT") || has(rule.Methods, "DELETE") {
+			access = "méthodes " + strings.Join(rule.Methods, ", ")
+		}
+		fmt.Printf("secret %s enregistré (%s)\n", name, access)
+		if len(r.Parts) > 0 {
+			for _, pt := range r.Parts {
+				fmt.Printf("  faux %-20s %s   -> $%s\n", pt.Name, pt.Fake[:min(len(pt.Fake), 12)]+"…", pt.EnvVar)
+			}
+			fmt.Printf("  la signature (%s) est recalculée par le courtier avec les vraies clés\n", prof.Sign)
+		} else {
+			fmt.Printf("  faux jeton : %s\n", r.Fake)
+			env := p.s["env"]
+			if env == "" && prof != nil {
+				env = prof.Env
+			}
+			if env != "" {
+				fmt.Printf("  l'agent le reçoit dans $%s sous `consigne run -- …`\n", env)
+			}
+		}
+		fmt.Printf("  origines autorisées : %s\n", strings.Join(rule.AllowedOrigins, ", "))
+	}
+}
+
+// ---------- run ----------
+
+func systemRoots() []byte {
+	if runtime.GOOS == "darwin" {
+		out, err := exec.Command("/usr/bin/security", "find-certificate", "-a", "-p", "/System/Library/Keychains/SystemRootCertificates.keychain").Output()
+		if err == nil && len(out) > 0 {
+			return out
+		}
+	}
+	for _, p := range []string{"/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/cert.pem"} {
+		if b, err := os.ReadFile(p); err == nil {
+			return b
+		}
+	}
+	return nil
+}
+
+func run(p *parsed) {
+	dir := p.dir()
+	if !p.hasSep || len(p.rem) == 0 {
+		die(errors.New("run : consigne run [options] -- COMMANDE [arguments…]"))
+	}
+	if len(p.pos) > 0 {
+		die(fmt.Errorf("run : argument inattendu %q avant « -- »", p.pos[0]))
+	}
+	ttl := p.s["ttl"]
+	if ttl == "" {
+		ttl = "1h"
+	}
+	cmdline := p.rem
+	label := p.s["label"]
+	if label == "" {
+		label = filepath.Base(cmdline[0])
+	}
+	_, sb := call(dir, "GET", "/v1/status", nil, nil)
+	var st struct {
+		Locked bool   `json:"locked"`
+		Listen string `json:"listen"`
+	}
+	json.Unmarshal(sb, &st)
+	if st.Locked {
+		die(errors.New("coffre verrouillé : consigne unlock --state " + dir))
+	}
+	closed := !p.b["open"] // fermée par défaut : tout hôte sans règle est refusé
+	q := "?label=" + url.QueryEscape(label) + "&ttl=" + url.QueryEscape(ttl)
+	if closed {
+		q += "&closed=1"
+	}
+	if al := p.m["allow-host"]; len(al) > 0 {
+		q += "&allow=" + url.QueryEscape(strings.Join(al, ","))
+	}
+	c, ss := call(dir, "POST", "/v1/sessions"+q, nil, nil)
+	var sess struct {
+		ID string `json:"session_id"`
+	}
+	json.Unmarshal(ss, &sess)
+	if c != 200 || sess.ID == "" {
+		apiErr(c, ss)
+	}
+	_, lb := call(dir, "GET", "/v1/secrets", nil, nil)
+	var metas []model.SecretMeta
+	json.Unmarshal(lb, &metas)
+	_, capem := call(dir, "GET", "/v1/ca.pem", nil, nil)
+	bundle := filepath.Join(dir, "ca-bundle.pem")
+	os.WriteFile(bundle, append(append(systemRoots(), '\n'), capem...), 0o644)
+	proxyURL := fmt.Sprintf("http://session:%s@%s", sess.ID, st.Listen)
+	env := os.Environ()
+	set := func(k, v string) { env = append(env, k+"="+v) }
+	for _, k := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY"} {
+		set(k, proxyURL)
+	}
+	set("NO_PROXY", "")
+	set("no_proxy", "")
+	for _, k := range []string{"SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "AWS_CA_BUNDLE", "DENO_CERT", "GIT_SSL_CAINFO"} {
+		set(k, bundle)
+	}
+	set("CONSIGNE_SESSION", sess.ID)
+	set("CONSIGNE_RELAY", "http://"+st.Listen+"/relay")
+	var exposed []string
+	for _, m := range metas {
+		if m.EnvVar != "" {
+			set(m.EnvVar, m.Fake)
+			exposed = append(exposed, "$"+m.EnvVar)
+		}
+		for _, pt := range m.Parts {
+			if pt.EnvVar != "" {
+				set(pt.EnvVar, pt.Fake)
+				exposed = append(exposed, "$"+pt.EnvVar)
+			}
+		}
+	}
+	sort.Strings(exposed)
+	if !p.b["quiet"] {
+		mode := "FERMÉE (hôtes sans règle refusés)"
+		if !closed {
+			mode = "ouverte (hôtes sans règle relayés sans déchiffrement)"
+		}
+		fmt.Fprintf(os.Stderr, "consigne : session %s « %s » %s\n", sess.ID, label, mode)
+		if len(exposed) > 0 {
+			fmt.Fprintf(os.Stderr, "  faux jetons dans : %s\n", strings.Join(exposed, " "))
+		}
+		if al := p.m["allow-host"]; len(al) > 0 {
+			fmt.Fprintf(os.Stderr, "  exceptions : %s\n", strings.Join(al, ", "))
+		}
+	}
+	cmd := exec.Command(cmdline[0], cmdline[1:]...)
+	cmd.Env, cmd.Stdin, cmd.Stdout, cmd.Stderr = env, os.Stdin, os.Stdout, os.Stderr
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+	if err := cmd.Start(); err != nil {
+		call(dir, "DELETE", "/v1/sessions/"+sess.ID, nil, nil)
+		die(err)
+	}
+	go func() {
+		for s := range sig {
+			cmd.Process.Signal(s)
+		}
+	}()
+	err := cmd.Wait()
+	call(dir, "DELETE", "/v1/sessions/"+sess.ID, nil, nil) // la session meurt avec la commande
+	if ee, ok := err.(*exec.ExitError); ok {
+		os.Exit(ee.ExitCode())
+	}
+}

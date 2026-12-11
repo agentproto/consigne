@@ -1,0 +1,10 @@
+{
+  "name": "consigne",
+  "version": "0.0.1",
+  "description": "Name reserved. The blind secrets broker for agents is published as @agentproto/consigne.",
+  "homepage": "https://github.com/agentproto/consigne",
+  "repository": { "type": "git", "url": "git+https://github.com/agentproto/consigne.git" },
+  "license": "Apache-2.0",
+  "files": ["README.md", "LICENSE"],
+  "publishConfig": { "access": "public" }
+}

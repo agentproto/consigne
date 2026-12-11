@@ -1,0 +1,593 @@
+// Package admin : état du cœur côté utilisateur (coffre, déverrouillage) et API locale sur socket Unix (0600).
+package admin
+
+import (
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"github.com/agentproto/consigne/internal/audit"
+	"github.com/agentproto/consigne/internal/ca"
+	"github.com/agentproto/consigne/internal/engine"
+	"github.com/agentproto/consigne/internal/faketoken"
+	"github.com/agentproto/consigne/internal/model"
+	"github.com/agentproto/consigne/internal/profiles"
+	"github.com/agentproto/consigne/internal/seal"
+	"github.com/agentproto/consigne/internal/secmem"
+	"github.com/agentproto/consigne/internal/vault"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+type Core struct {
+	Dir    string
+	E      *engine.Engine
+	Listen string // adresse du proxy
+	mu     sync.Mutex
+	v      *vault.Vault
+	c      *vault.Content
+	timer  *time.Timer
+	// AutoLock : durée après laquelle le coffre se reverrouille seul (0 = jamais).
+	AutoLock time.Duration
+	rs       reqStore
+}
+
+func (k *Core) AgentSockPath() string { return filepath.Join(k.Dir, "agent.sock") }
+
+func secmemFailures() int64 { return secmem.MlockFailures() }
+
+func atoi(s string) (int, error) { return strconv.Atoi(s) }
+
+// ServeAgentSocket écoute sur le socket des agents (API minimale, voir AgentHandler).
+func (k *Core) ServeAgentSocket() (net.Listener, error) {
+	os.Remove(k.AgentSockPath())
+	l, err := net.Listen("unix", k.AgentSockPath())
+	if err != nil {
+		return nil, err
+	}
+	os.Chmod(k.AgentSockPath(), 0o600)
+	go http.Serve(l, k.AgentHandler())
+	return l, nil
+}
+
+func (k *Core) VaultPath() string { return filepath.Join(k.Dir, "vault.sbv") }
+func (k *Core) AuditPath() string { return filepath.Join(k.Dir, "audit.log") }
+func (k *Core) SockPath() string  { return filepath.Join(k.Dir, "admin.sock") }
+
+// Init crée le coffre (phrase de passe fournie) avec une AC locale neuve.
+func Init(dir string, pass []byte) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	c, err := ca.New()
+	if err != nil {
+		return err
+	}
+	kd, err := c.MarshalKey()
+	if err != nil {
+		return err
+	}
+	fk := make([]byte, 32)
+	rand.Read(fk)
+	sk, err := newSealKeyDER()
+	if err != nil {
+		return err
+	}
+	content := &vault.Content{Meta: vault.Meta{CACertPEM: string(c.CertPEM), FakeKey: hex.EncodeToString(fk)}, Values: map[string]*secmem.Buf{}, CAKey: secmem.FromBytes(kd), SealKey: sk}
+	secmem.Zero(kd)
+	v, err := vault.Create(filepath.Join(dir, "vault.sbv"), pass, vault.Meta{})
+	if err != nil {
+		return err
+	}
+	defer v.Lock()
+	defer content.Wipe()
+	pem := append([]byte(nil), c.CertPEM...)
+	c.Wipe()
+	if err := os.WriteFile(filepath.Join(dir, "ca.pem"), pem, 0o644); err != nil {
+		return err
+	}
+	return v.Save(content)
+}
+
+func newSealKeyDER() (*secmem.Buf, error) {
+	kp, err := seal.GenerateKeyPair()
+	if err != nil {
+		return nil, err
+	}
+	der, _ := base64.StdEncoding.DecodeString(kp.Private)
+	b := secmem.FromBytes(der)
+	secmem.Zero(der)
+	return b, nil
+}
+
+func (k *Core) Unlock(pass []byte) error {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.v != nil && k.v.Unlocked() {
+		return errors.New("déjà déverrouillé")
+	}
+	v, c, err := vault.Open(k.VaultPath(), pass)
+	if err != nil {
+		k.E.Audit.Record(audit.Event{Result: "unlock-failed"})
+		return err
+	}
+	k.v, k.c = v, c
+	if k.c.SealKey == nil { // coffre créé avant le scellement : on ajoute la clé
+		sk, err := newSealKeyDER()
+		if err == nil {
+			k.c.SealKey = sk
+			err = k.v.Save(k.c)
+		}
+		if err != nil {
+			k.lockLocked()
+			return err
+		}
+	}
+	if err := k.rebuildLocked(); err != nil {
+		k.lockLocked()
+		return err
+	}
+	k.E.Audit.Record(audit.Event{Result: "unlock"})
+	if k.AutoLock > 0 {
+		k.timer = time.AfterFunc(k.AutoLock, func() { k.Lock() })
+	}
+	return nil
+}
+
+func (k *Core) rebuildLocked() error {
+	var secrets []*model.Secret
+	for _, m := range k.c.Meta.Secrets {
+		val, ok := k.c.Values[m.Name]
+		if !ok {
+			continue
+		}
+		var pats []*secmem.Buf
+		if m.Sign != "" { // secret composé : on masque chaque partie dans les réponses
+			for i := range m.Parts {
+				pats = append(pats, engine.MakePatterns(model.PartBytes(val.Bytes(), i))...)
+			}
+		} else {
+			pats = engine.MakePatterns(val.Bytes())
+		}
+		secrets = append(secrets, &model.Secret{SecretMeta: m, Value: secmem.FromBytes(val.Bytes()), Patterns: pats})
+	}
+	k.E.Install(secrets)
+	routes := map[string]engine.Route{}
+	for _, m := range k.c.Meta.Secrets { // relais : /relay/<nom du secret en minuscules>/… -> première origine de la règle
+		if len(m.Rule.AllowedOrigins) == 0 || strings.Contains(m.Rule.AllowedOrigins[0], "*") {
+			continue
+		}
+		o := m.Rule.AllowedOrigins[0]
+		sch := "https"
+		if strings.HasPrefix(o, "http://") {
+			sch = "http"
+		}
+		routes[strings.ToLower(m.Name)] = engine.Route{Scheme: sch, Authority: strings.TrimPrefix(strings.TrimPrefix(o, "https://"), "http://")}
+	}
+	k.E.SetRoutesOnly(routes)
+	if k.c.CAKey != nil && k.E.CA == nil {
+		a, err := ca.Load([]byte(k.c.Meta.CACertPEM), k.c.CAKey.Bytes())
+		if err != nil {
+			return err
+		}
+		k.E.CA = a
+	}
+	return nil
+}
+
+func (k *Core) Lock() {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.lockLocked()
+}
+
+func (k *Core) lockLocked() {
+	if k.timer != nil {
+		k.timer.Stop()
+		k.timer = nil
+	}
+	k.E.Lock() // efface valeurs, motifs et AC en mémoire (audité)
+	if k.c != nil {
+		k.c.Wipe()
+		k.c = nil
+	}
+	if k.v != nil {
+		k.v.Lock()
+		k.v = nil
+	}
+}
+
+func (k *Core) Unlocked() bool { k.mu.Lock(); defer k.mu.Unlock(); return k.v != nil && k.v.Unlocked() }
+
+var nameRe = func(s string) bool {
+	if s == "" || len(s) > 64 {
+		return false
+	}
+	for _, c := range s {
+		if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+// Add ajoute ou remplace un secret simple. value est effacée par l'appelant.
+func (k *Core) Add(name string, value []byte, rule model.Rule, env string) (string, error) {
+	m, err := k.AddOpts(name, value, rule, AddOpts{Env: env})
+	return m.Fake, err
+}
+
+// AddOpts : options de création d'un secret (profil fournisseur éventuel).
+type AddOpts struct {
+	Env     string
+	Profile string
+}
+
+func validOrigin(o string) error {
+	if !strings.HasPrefix(o, "https://") && !strings.HasPrefix(o, "http://") {
+		return errors.New("origine : https://hôte[:port] attendu")
+	}
+	host := strings.TrimPrefix(strings.TrimPrefix(o, "https://"), "http://")
+	if strings.ContainsAny(host, "/?# ") {
+		return errors.New("origine : schéma + hôte seulement (pas de chemin)")
+	}
+	if strings.Contains(host, "*") {
+		h, _, _ := strings.Cut(host, ":")
+		if !strings.HasPrefix(h, "*.") || strings.Count(h, "*") != 1 || strings.Count(h, ".") < 2 {
+			return errors.New("origine : le joker est permis seulement en tête d'un domaine (https://*.exemple.com)")
+		}
+	}
+	return nil
+}
+
+// AddOpts ajoute ou remplace un secret, simple ou composé (profil à signature : valeur « partie1:partie2[:partie3] »).
+func (k *Core) AddOpts(name string, value []byte, rule model.Rule, o AddOpts) (model.SecretMeta, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	var none model.SecretMeta
+	if k.v == nil || !k.v.Unlocked() {
+		return none, errors.New("coffre verrouillé")
+	}
+	if !nameRe(name) {
+		return none, errors.New("nom invalide ([A-Za-z0-9_-], 64 max)")
+	}
+	if len(value) < 8 || len(value) > 16<<10 {
+		return none, errors.New("valeur : 8 à 16384 octets")
+	}
+	for _, b := range value {
+		if b == '\r' || b == '\n' || b == 0 {
+			return none, errors.New("valeur : CR, LF et NUL interdits")
+		}
+	}
+	var prof *profiles.Profile
+	if o.Profile != "" {
+		p, ok := profiles.Get(o.Profile)
+		if !ok {
+			return none, errors.New("profil inconnu : " + o.Profile)
+		}
+		prof = &p
+	}
+	signed := prof != nil && prof.Sign != ""
+	if len(rule.AllowedOrigins) == 0 || (len(rule.Locations) == 0 && !signed) {
+		return none, errors.New("règle : au moins une origine et un emplacement")
+	}
+	for _, og := range rule.AllowedOrigins {
+		if err := validOrigin(og); err != nil {
+			return none, err
+		}
+	}
+	if rule.MaxOccurrences == 0 {
+		rule.MaxOccurrences = 1
+	}
+	fk, _ := hex.DecodeString(k.c.Meta.FakeKey)
+	meta := model.SecretMeta{Name: name, EnvVar: o.Env, Rule: rule}
+	if prof != nil {
+		meta.Profile = prof.Name
+	}
+	if signed {
+		if o.Env != "" {
+			return none, errors.New("--env : sans objet pour un profil à signature (variables imposées par le profil)")
+		}
+		meta.Sign = prof.Sign
+		meta.EnvVar = ""
+		n := 1 + strings.Count(string(value), ":")
+		if n < prof.Required() || n > len(prof.Parts) {
+			return none, errors.New("valeur : " + strconv.Itoa(prof.Required()) + " à " + strconv.Itoa(len(prof.Parts)) + " parties séparées par « : » attendues (profil " + prof.Name + ")")
+		}
+		for i := 0; i < n; i++ {
+			pv := model.PartBytes(value, i)
+			if len(pv) < 8 {
+				return none, errors.New("valeur : la partie « " + prof.Parts[i].Name + " » est vide ou trop courte (8 caractères minimum)")
+			}
+			var hints []string
+			if prof.Parts[i].FakePrefix != "" {
+				hints = []string{prof.Parts[i].FakePrefix}
+			}
+			meta.Parts = append(meta.Parts, model.Part{Name: prof.Parts[i].Name, EnvVar: prof.Parts[i].Env, Fake: faketoken.New(fk, name+"/"+prof.Parts[i].Name, pv, hints...)})
+		}
+		meta.Fake = meta.Parts[0].Fake
+	} else {
+		var hints []string
+		if prof != nil {
+			hints = prof.FakePrefixes
+			if meta.EnvVar == "" {
+				meta.EnvVar = prof.Env
+			}
+		}
+		meta.Fake = faketoken.New(fk, name, value, hints...)
+	}
+	replaced := false
+	for i := range k.c.Meta.Secrets {
+		if k.c.Meta.Secrets[i].Name == name {
+			k.c.Meta.Secrets[i] = meta
+			replaced = true
+		}
+	}
+	if !replaced {
+		k.c.Meta.Secrets = append(k.c.Meta.Secrets, meta)
+	}
+	k.c.Values[name].Wipe()
+	k.c.Values[name] = secmem.FromBytes(value)
+	if err := k.v.Save(k.c); err != nil {
+		return none, err
+	}
+	reason := "secret ajouté"
+	if meta.Profile != "" {
+		reason += " (profil " + meta.Profile + ")"
+	}
+	k.E.Audit.Record(audit.Event{Result: "admin", Secret: name, Reason: reason})
+	return meta, k.rebuildLocked()
+}
+
+func (k *Core) Remove(name string) error {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.v == nil {
+		return errors.New("coffre verrouillé")
+	}
+	var keep []model.SecretMeta
+	for _, m := range k.c.Meta.Secrets {
+		if m.Name != name {
+			keep = append(keep, m)
+		}
+	}
+	k.c.Meta.Secrets = keep
+	k.c.Values[name].Wipe()
+	delete(k.c.Values, name)
+	if err := k.v.Save(k.c); err != nil {
+		return err
+	}
+	k.E.Audit.Record(audit.Event{Result: "admin", Secret: name, Reason: "secret supprimé"})
+	return k.rebuildLocked()
+}
+
+// SealPublic : clé publique de scellement (base64 SPKI) et identifiant ; publiable.
+func (k *Core) SealPublic() (pub, id string, err error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.c == nil || k.c.SealKey == nil {
+		return "", "", errors.New("coffre verrouillé")
+	}
+	priv, err := seal.PrivateFromDER(k.c.SealKey.Bytes())
+	if err != nil {
+		return "", "", err
+	}
+	der := seal.PublicDER(priv)
+	return base64.StdEncoding.EncodeToString(der), seal.KeyID(der), nil
+}
+
+// Import ouvre une enveloppe scellée (format @agentproto/secrets) avec la clé du coffre et l'ajoute comme secret.
+func (k *Core) Import(name, sealed string, rule model.Rule, env string) (string, error) {
+	return k.ImportOpts(name, sealed, rule, AddOpts{Env: env})
+}
+
+func (k *Core) ImportOpts(name, sealed string, rule model.Rule, o AddOpts) (string, error) {
+	k.mu.Lock()
+	if k.c == nil || k.c.SealKey == nil {
+		k.mu.Unlock()
+		return "", errors.New("coffre verrouillé")
+	}
+	priv, err := seal.PrivateFromDER(k.c.SealKey.Bytes())
+	k.mu.Unlock()
+	if err != nil {
+		return "", err
+	}
+	pt, err := seal.Unseal(strings.TrimSpace(sealed), priv)
+	if err != nil {
+		return "", err
+	}
+	defer pt.Wipe()
+	m, err := k.AddOpts(name, pt.Bytes(), rule, o)
+	fake := m.Fake
+	if err == nil {
+		k.E.Audit.Record(audit.Event{Result: "admin", Secret: name, Reason: "secret importé (scellé)"})
+	}
+	return fake, err
+}
+
+// List : métadonnées publiques (jamais de valeur).
+func (k *Core) List() []model.SecretMeta {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.c == nil {
+		return nil
+	}
+	out := append([]model.SecretMeta(nil), k.c.Meta.Secrets...)
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+func (k *Core) CAPEM() string {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.c != nil {
+		return k.c.Meta.CACertPEM
+	}
+	b, err := os.ReadFile(filepath.Join(k.Dir, "ca.pem"))
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+// ---------- API HTTP sur socket Unix ----------
+
+func readLimited(r io.Reader, max int) *secmem.Buf {
+	buf := secmem.New(max)
+	n, _ := io.ReadFull(io.LimitReader(r, int64(max)), buf.Bytes())
+	out := secmem.FromBytes(buf.Bytes()[:n])
+	buf.Wipe()
+	return out
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	json.NewEncoder(w).Encode(v)
+}
+
+func (k *Core) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/status", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, map[string]any{"locked": !k.Unlocked(), "secrets": k.E.SecretCount(), "sessions": k.E.SessionCount(), "listen": k.Listen, "unknown_hosts": k.E.Unknown, "mlock_failures": secmem.MlockFailures()})
+	})
+	mux.HandleFunc("POST /v1/unlock", func(w http.ResponseWriter, r *http.Request) {
+		p := readLimited(r.Body, 1024)
+		defer p.Wipe()
+		if err := k.Unlock(p.Bytes()); err != nil {
+			writeJSON(w, 403, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"locked": false})
+	})
+	mux.HandleFunc("POST /v1/lock", func(w http.ResponseWriter, r *http.Request) {
+		k.Lock()
+		writeJSON(w, 200, map[string]any{"locked": true})
+	})
+	mux.HandleFunc("GET /v1/secrets", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, k.List()) })
+	mux.HandleFunc("POST /v1/secrets/{name}", func(w http.ResponseWriter, r *http.Request) {
+		var rule model.Rule
+		raw, _ := base64.StdEncoding.DecodeString(r.Header.Get("X-Rule"))
+		if err := json.Unmarshal(raw, &rule); err != nil {
+			writeJSON(w, 400, map[string]string{"error": "règle illisible"})
+			return
+		}
+		val := readLimited(r.Body, 16<<10)
+		defer val.Wipe()
+		m, err := k.AddOpts(r.PathValue("name"), val.Bytes(), rule, AddOpts{Env: r.Header.Get("X-Env"), Profile: r.Header.Get("X-Profile")})
+		if err != nil {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"name": m.Name, "fake": m.Fake, "parts": m.Parts})
+	})
+	mux.HandleFunc("DELETE /v1/secrets/{name}", func(w http.ResponseWriter, r *http.Request) {
+		if err := k.Remove(r.PathValue("name")); err != nil {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]bool{"ok": true})
+	})
+	mux.HandleFunc("GET /v1/requests", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, k.ListRequests(r.URL.Query().Get("status")))
+	})
+	mux.HandleFunc("POST /v1/requests/{id}/{verdict}", func(w http.ResponseWriter, r *http.Request) {
+		v := r.PathValue("verdict")
+		if v != "approve" && v != "deny" {
+			writeJSON(w, 404, map[string]string{"error": "inconnu"})
+			return
+		}
+		note := readLimited(r.Body, 512)
+		defer note.Wipe()
+		req, err := k.Decide(r.PathValue("id"), v == "approve", string(note.Bytes()))
+		if err != nil {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, req)
+	})
+	mux.HandleFunc("GET /v1/seal-key", func(w http.ResponseWriter, r *http.Request) {
+		pub, id, err := k.SealPublic()
+		if err != nil {
+			writeJSON(w, 403, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]string{"publicKey": pub, "keyId": id, "alg": seal.Alg})
+	})
+	mux.HandleFunc("POST /v1/import/{name}", func(w http.ResponseWriter, r *http.Request) {
+		var rule model.Rule
+		raw, _ := base64.StdEncoding.DecodeString(r.Header.Get("X-Rule"))
+		if err := json.Unmarshal(raw, &rule); err != nil {
+			writeJSON(w, 400, map[string]string{"error": "règle illisible"})
+			return
+		}
+		body := readLimited(r.Body, 64<<10)
+		defer body.Wipe()
+		fake, err := k.ImportOpts(r.PathValue("name"), string(body.Bytes()), rule, AddOpts{Env: r.Header.Get("X-Env"), Profile: r.Header.Get("X-Profile")})
+		if err != nil {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]string{"name": r.PathValue("name"), "fake": fake})
+	})
+	mux.HandleFunc("POST /v1/sessions", func(w http.ResponseWriter, r *http.Request) {
+		ttl, _ := time.ParseDuration(r.URL.Query().Get("ttl"))
+		if ttl <= 0 {
+			ttl = time.Hour
+		}
+		closed := r.URL.Query().Get("closed") == "1"
+		var allow []string
+		for _, a := range strings.Split(r.URL.Query().Get("allow"), ",") {
+			if a = strings.TrimSpace(a); a != "" {
+				allow = append(allow, a)
+			}
+		}
+		s := k.E.NewSessionOpts(r.URL.Query().Get("label"), ttl, closed, allow)
+		mode := "ouverte"
+		if closed {
+			mode = "fermée"
+		}
+		k.E.Audit.Record(audit.Event{Session: s.ID, Result: "admin", Reason: "session " + mode + " (" + s.Label + ")"})
+		writeJSON(w, 200, map[string]any{"session_id": s.ID, "expires": s.Expires.Format(time.RFC3339), "closed": closed, "allow": allow})
+	})
+	mux.HandleFunc("DELETE /v1/sessions/{id}", func(w http.ResponseWriter, r *http.Request) {
+		k.E.Revoke(r.PathValue("id"))
+		k.E.Audit.Record(audit.Event{Session: r.PathValue("id"), Result: "admin", Reason: "session révoquée"})
+		writeJSON(w, 200, map[string]bool{"ok": true})
+	})
+	mux.HandleFunc("GET /v1/ca.pem", func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, k.CAPEM()) })
+	mux.HandleFunc("GET /v1/log", func(w http.ResponseWriter, r *http.Request) {
+		n, _ := strconv.Atoi(r.URL.Query().Get("n"))
+		if n <= 0 {
+			n = 20
+		}
+		b, _ := os.ReadFile(k.AuditPath())
+		lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+		if len(lines) > n {
+			lines = lines[len(lines)-n:]
+		}
+		io.WriteString(w, strings.Join(lines, "\n")+"\n")
+	})
+	return mux
+}
+
+// ServeSocket écoute sur le socket Unix de l'API locale (dossier 0700, socket 0600).
+func (k *Core) ServeSocket() (net.Listener, error) {
+	os.Remove(k.SockPath())
+	l, err := net.Listen("unix", k.SockPath())
+	if err != nil {
+		return nil, err
+	}
+	os.Chmod(k.SockPath(), 0o600)
+	go http.Serve(l, k.Handler())
+	return l, nil
+}

@@ -1,0 +1,397 @@
+// Package proxy : relais HTTP (/relay/<route>/…), proxy HTTP en forme absolue, tunnel CONNECT (aveugle ou intercepté).
+// La vraie valeur n'est posée qu'au dernier moment, sur le fil (injectConn), jamais dans un en-tête Go (string).
+package proxy
+
+import (
+	"bytes"
+	"compress/flate"
+	"compress/gzip"
+	"compress/zlib"
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"github.com/agentproto/consigne/internal/audit"
+	"github.com/agentproto/consigne/internal/engine"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	maxBody   = 8 << 20
+	maxHeader = 32 << 10 // en-têtes < tampon d'écriture 64 Ko : un marqueur n'est jamais coupé entre deux écritures
+	maxDecode = 256 << 20
+)
+
+type Handler struct {
+	E    *engine.Engine
+	Test func(w http.ResponseWriter, r *http.Request) bool // adaptateur d'essai (build testadapter seulement)
+	tr   *http.Transport
+	once sync.Once
+}
+
+type ctxKey int
+
+const (
+	keyInj ctxKey = iota
+	keyPeek
+)
+
+func (h *Handler) transport() *http.Transport {
+	h.once.Do(func() {
+		h.tr = &http.Transport{
+			DisableCompression: true, DisableKeepAlives: true, Proxy: nil, ForceAttemptHTTP2: false,
+			TLSNextProto:          map[string]func(string, *tls.Conn) http.RoundTripper{},
+			DialContext:           h.dialPlain,
+			DialTLSContext:        h.dialTLS,
+			ResponseHeaderTimeout: 90 * time.Second, WriteBufferSize: 64 << 10,
+		}
+	})
+	return h.tr
+}
+
+// NewServer construit le serveur : pas de connexion persistante, Host brut conservé, en-têtes bornés.
+func NewServer(h *Handler) *http.Server {
+	s := &http.Server{Handler: h, ReadHeaderTimeout: 15 * time.Second, MaxHeaderBytes: maxHeader, ErrorLog: log.New(io.Discard, "", 0),
+		ConnContext: func(ctx context.Context, c net.Conn) context.Context { return context.WithValue(ctx, keyPeek, c) }}
+	s.SetKeepAlivesEnabled(false)
+	return s
+}
+
+// PeekListener enveloppe les connexions pour lire le(s) en-tête(s) Host bruts (Go les masque en forme absolue).
+func PeekListener(l net.Listener) net.Listener { return peekListener{l} }
+
+type peekListener struct{ net.Listener }
+
+func (p peekListener) Accept() (net.Conn, error) {
+	c, err := p.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &peekConn{Conn: c}, nil
+}
+
+type peekConn struct {
+	net.Conn
+	mu    sync.Mutex
+	buf   []byte
+	done  bool
+	hosts []string
+}
+
+func (c *peekConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	c.mu.Lock()
+	if !c.done && n > 0 {
+		c.buf = append(c.buf, p[:n]...)
+		if i := bytes.Index(c.buf, []byte("\r\n\r\n")); i >= 0 || len(c.buf) > maxHeader {
+			c.done = true
+			end := len(c.buf)
+			if i >= 0 {
+				end = i
+			}
+			for _, ln := range strings.Split(string(c.buf[:end]), "\r\n")[1:] {
+				if k, v, ok := strings.Cut(ln, ":"); ok && strings.EqualFold(strings.TrimSpace(k), "host") {
+					c.hosts = append(c.hosts, strings.TrimSpace(v))
+				}
+			}
+			c.buf = nil
+		}
+	}
+	c.mu.Unlock()
+	return n, err
+}
+
+func (c *peekConn) rawHosts() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.hosts...)
+}
+
+// ---------- entrée ----------
+
+func refuse(w http.ResponseWriter, status int, reason string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Connection", "close")
+	w.WriteHeader(status)
+	fmt.Fprintf(w, `{"refused":true,"reason":%q}`+"\n", reason)
+}
+
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if h.Test != nil && !r.URL.IsAbs() && strings.HasPrefix(r.URL.Path, "/_test/") && h.Test(w, r) {
+		return
+	}
+	if r.Method == http.MethodConnect {
+		h.connect(w, r)
+		return
+	}
+	sess := engine.SessionID(r.Header)
+	switch {
+	case r.URL.IsAbs():
+		if r.URL.Scheme != "http" {
+			refuse(w, 400, "seul http:// est accepté en forme absolue (utiliser CONNECT pour https)")
+			return
+		}
+		auth := engine.NormAuthority("http", r.URL.Host)
+		if pc, ok := r.Context().Value(keyPeek).(*peekConn); ok {
+			for _, hv := range pc.rawHosts() {
+				if engine.NormAuthority("http", hv) != auth {
+					h.E.Evaluate(denyProbe(sess, auth, r.Method))
+					refuse(w, 400, "Host différent de l'hôte contacté")
+					return
+				}
+			}
+		}
+		h.serve(w, r, sess, "http", auth, targetOf(r.RequestURI))
+	case strings.HasPrefix(r.RequestURI, "/relay/"):
+		rest := strings.TrimPrefix(r.RequestURI, "/relay/")
+		name, target, _ := strings.Cut(rest, "/")
+		if i := strings.IndexByte(name, '?'); i >= 0 {
+			name, target = name[:i], "/?"+name[i+1:]
+		} else {
+			target = "/" + target
+		}
+		rt, ok := h.E.Route(name)
+		if !ok {
+			refuse(w, 404, "route inconnue")
+			return
+		}
+		h.serve(w, r, sess, rt.Scheme, engine.NormAuthority(rt.Scheme, rt.Authority), target)
+	default:
+		refuse(w, 400, "requête de proxy attendue (/relay/<route>/… ou forme absolue)")
+	}
+}
+
+// denyProbe : journalise un refus sans passer par la politique (incohérence d'hôte).
+func denyProbe(sess, auth, method string) *engine.Req {
+	return &engine.Req{Session: "", Authority: auth, Method: method, Header: http.Header{}, Scheme: "http"}
+}
+
+func targetOf(requestURI string) string {
+	if i := strings.Index(requestURI, "://"); i >= 0 {
+		rest := requestURI[i+3:]
+		if j := strings.IndexAny(rest, "/?"); j >= 0 {
+			if rest[j] == '?' {
+				return "/" + rest[j:]
+			}
+			return rest[j:]
+		}
+		return "/"
+	}
+	return requestURI
+}
+
+var hop = map[string]bool{"Connection": true, "Keep-Alive": true, "Proxy-Authenticate": true, "Proxy-Authorization": true, "Proxy-Connection": true, "Te": true, "Trailer": true, "Transfer-Encoding": true, "Upgrade": true, "X-Broker-Session": true, "Content-Length": true, "Accept-Encoding": true, "Host": true}
+
+func cleanHeader(src http.Header) (http.Header, bool) {
+	h := http.Header{}
+	upgrade := strings.EqualFold(src.Get("Upgrade"), "websocket") && strings.Contains(strings.ToLower(src.Get("Connection")), "upgrade")
+	extra := map[string]bool{}
+	for _, c := range strings.Split(src.Get("Connection"), ",") {
+		extra[http.CanonicalHeaderKey(strings.TrimSpace(c))] = true
+	}
+	for k, v := range src {
+		if hop[k] || (extra[k] && !(upgrade && (k == "Upgrade"))) {
+			continue
+		}
+		h[k] = append([]string(nil), v...)
+	}
+	h.Set("Accept-Encoding", "gzip, deflate")
+	if upgrade {
+		h.Set("Connection", "Upgrade")
+		h.Set("Upgrade", "websocket")
+	}
+	return h, upgrade
+}
+
+func hostHeader(scheme, auth string) string {
+	h, p, _ := net.SplitHostPort(auth)
+	if (scheme == "https" && p == "443") || (scheme == "http" && p == "80") {
+		if strings.Contains(h, ":") {
+			return "[" + h + "]"
+		}
+		return h
+	}
+	return auth
+}
+
+func (h *Handler) serve(w http.ResponseWriter, r *http.Request, sess, scheme, auth, target string) {
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxBody+1))
+	if err != nil || len(body) > maxBody {
+		refuse(w, 413, "corps trop gros ou illisible")
+		return
+	}
+	hdr, upgrade := cleanHeader(r.Header)
+	dec := h.E.Evaluate(&engine.Req{Session: sess, Scheme: scheme, Authority: auth, Method: r.Method, Target: target, Header: hdr, Body: body})
+	if !dec.Allow {
+		refuse(w, dec.Status, dec.Reason)
+		return
+	}
+	outScheme := scheme
+	if h.E.PlainUpstream {
+		outScheme = "http"
+	}
+	u, err := url.Parse(outScheme + "://" + auth + target)
+	if err != nil {
+		refuse(w, 400, "chemin invalide")
+		return
+	}
+	ctx := context.WithValue(r.Context(), keyInj, dec.Injections)
+	var rd io.Reader = http.NoBody
+	if len(body) > 0 {
+		rd = bytes.NewReader(body)
+	}
+	out, err := http.NewRequestWithContext(ctx, r.Method, u.String(), rd)
+	if err != nil {
+		refuse(w, 400, "requête invalide")
+		return
+	}
+	out.Header = dec.Header
+	out.Host = hostHeader(outScheme, auth)
+	out.ContentLength = int64(len(body))
+	resp, err := h.transport().RoundTrip(out)
+	if err != nil {
+		h.E.Audit.Record(audit.Event{Session: sess, Host: auth, Method: r.Method, Result: "error", Reason: "transport: " + truncate(err.Error(), 160)})
+		refuse(w, 502, "erreur amont")
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusSwitchingProtocols && upgrade {
+		h.upgrade(w, resp)
+		return
+	}
+	h.relayResponse(w, resp)
+}
+
+func (h *Handler) relayResponse(w http.ResponseWriter, resp *http.Response) {
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	sse := strings.HasPrefix(ct, "text/event-stream")
+	var body io.Reader = resp.Body
+	decoded := false
+	if !sse {
+		encs := []string{}
+		for _, v := range resp.Header.Values("Content-Encoding") {
+			for _, e := range strings.Split(v, ",") {
+				if e = strings.ToLower(strings.TrimSpace(e)); e != "" && e != "identity" {
+					encs = append(encs, e)
+				}
+			}
+		}
+		for i := len(encs) - 1; i >= 0; i-- {
+			var err error
+			switch encs[i] {
+			case "gzip", "x-gzip":
+				body, err = gzip.NewReader(body)
+			case "deflate":
+				br := newPeekReader(body)
+				if br.looksZlib() {
+					body, err = zlib.NewReader(br)
+				} else {
+					body = flate.NewReader(br)
+				}
+			default:
+				err = errors.New("encodage non pris en charge")
+			}
+			if err != nil {
+				refuse(w, 502, "réponse à encodage illisible ou non pris en charge (fail-closed)")
+				return
+			}
+			decoded = true
+		}
+		body = h.E.ScrubReader(io.LimitReader(body, maxDecode))
+	}
+	wh := w.Header()
+	for k, vs := range resp.Header {
+		if hop[k] || k == "Content-Length" || (decoded && k == "Content-Encoding") || (!sse && k == "Content-Encoding" && decoded) {
+			continue
+		}
+		for _, v := range vs {
+			wh.Add(k, h.E.ScrubString(v))
+		}
+	}
+	if !sse {
+		wh.Del("Content-Length")
+	}
+	w.WriteHeader(resp.StatusCode)
+	rc := http.NewResponseController(w)
+	buf := make([]byte, 32<<10)
+	for {
+		n, err := body.Read(buf)
+		if n > 0 {
+			if _, werr := w.Write(buf[:n]); werr != nil {
+				return // l'agent est parti : la fermeture du contexte coupe l'amont
+			}
+			rc.Flush()
+		}
+		if err == io.EOF {
+			return
+		}
+		if err != nil { // coupure amont en cours de flux : l'agent doit le voir (pas de fin « propre »)
+			panic(http.ErrAbortHandler)
+		}
+	}
+}
+
+func (h *Handler) upgrade(w http.ResponseWriter, resp *http.Response) {
+	rwc, ok := resp.Body.(io.ReadWriteCloser)
+	hj, ok2 := w.(http.Hijacker)
+	if !ok || !ok2 {
+		refuse(w, 502, "upgrade impossible")
+		return
+	}
+	conn, brw, err := hj.Hijack()
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	defer rwc.Close()
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "HTTP/1.1 101 Switching Protocols\r\n")
+	for k, vs := range resp.Header {
+		for _, v := range vs {
+			fmt.Fprintf(&sb, "%s: %s\r\n", k, h.E.ScrubString(v))
+		}
+	}
+	sb.WriteString("\r\n")
+	brw.WriteString(sb.String())
+	brw.Flush()
+	done := make(chan struct{}, 2)
+	go func() { io.Copy(rwc, brw); done <- struct{}{} }()
+	go func() { io.Copy(conn, rwc); done <- struct{}{} }()
+	<-done
+}
+
+// peekReader : détecte l'en-tête zlib d'un « deflate » (certains serveurs envoient du deflate brut).
+type peekReader struct {
+	r   io.Reader
+	buf []byte
+}
+
+func newPeekReader(r io.Reader) *peekReader { return &peekReader{r: r} }
+func (p *peekReader) looksZlib() bool {
+	b := make([]byte, 2)
+	n, _ := io.ReadFull(p.r, b)
+	p.buf = b[:n]
+	return n == 2 && b[0]&0x0f == 8 && (int(b[0])<<8|int(b[1]))%31 == 0
+}
+func (p *peekReader) Read(b []byte) (int, error) {
+	if len(p.buf) > 0 {
+		n := copy(b, p.buf)
+		p.buf = p.buf[n:]
+		return n, nil
+	}
+	return p.r.Read(b)
+}
+
+func truncate(s string, n int) string {
+	if len(s) > n {
+		return s[:n]
+	}
+	return s
+}
