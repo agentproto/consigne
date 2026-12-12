@@ -145,6 +145,19 @@ func (k *Core) CreateRequest(secret string, methods, prefixes []string, reason, 
 	k.rs.mu.Lock()
 	defer k.rs.mu.Unlock()
 	k.loadReqs()
+	k.mu.Lock() // le secret existe-t-il ENCORE (renommé ou supprimé entre-temps) ? ordre : demandes puis coffre
+	still := false
+	if k.c != nil {
+		for i := range k.c.Meta.Secrets {
+			if k.c.Meta.Secrets[i].Name == secret {
+				still = true
+			}
+		}
+	}
+	k.mu.Unlock()
+	if !still {
+		return nil, errors.New("secret inconnu (renommé ou supprimé entre-temps)")
+	}
 	pending := 0
 	for _, r := range k.rs.list {
 		if r.Status != "pending" {

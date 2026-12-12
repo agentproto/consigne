@@ -28,6 +28,13 @@ type Rule struct {
 	FillAllowHosts []string `json:"fill_allow_hosts,omitempty"`
 	// FillFieldTypes : types de champ <input> permis (défaut : password).
 	FillFieldTypes []string `json:"fill_field_types,omitempty"`
+	// FillCDP : points DevTools fixés par l'humain (http://127.0.0.1:PORT) ; vide = l'appelant choisit, après
+	// authentification du processus à l'écoute (navigateur connu) sauf FillCDPAny.
+	FillCDP []string `json:"fill_cdp,omitempty"`
+	// FillCDPAny : accepte n'importe quel point CDP en boucle locale sans identifier le processus (explicite, journalisé).
+	FillCDPAny bool `json:"fill_cdp_any,omitempty"`
+	// ExecArgv : autorise la substitution {NOM} dans les arguments (visible dans ps) ; sinon exec n'accepte que --stdin-secret.
+	ExecArgv bool `json:"exec_argv,omitempty"`
 }
 
 // Part : un élément d'un secret composé (ex. identifiant + clé secrète AWS). La valeur stockée est « partie1:partie2[:partie3] ».

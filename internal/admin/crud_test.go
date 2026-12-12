@@ -59,7 +59,7 @@ func TestUpdateRuleAndRotate(t *testing.T) {
 	nr := rule0
 	nr.Methods = nil
 	nr.AllowedOrigins = []string{"https://api2.example.com"}
-	um, err := k.UpdateRule("stripe/acme/test", nr)
+	um, err := k.UpdateRule("stripe/acme/test", nr, true)
 	if err != nil || um.Fake != m.Fake || um.EnvVar != "STRIPE_API_KEY" || len(um.Rule.Methods) != 0 || um.Rule.AllowedOrigins[0] != "https://api2.example.com" {
 		t.Fatalf("%+v %v", um, err)
 	}
@@ -68,10 +68,10 @@ func TestUpdateRuleAndRotate(t *testing.T) {
 	}
 	bad := nr
 	bad.AllowedOrigins = []string{"https://*"}
-	if _, err := k.UpdateRule("stripe/acme/test", bad); err == nil {
+	if _, err := k.UpdateRule("stripe/acme/test", bad, true); err == nil {
 		t.Fatal("joker dangereux accepté")
 	}
-	if _, err := k.UpdateRule("nope", nr); err == nil {
+	if _, err := k.UpdateRule("nope", nr, true); err == nil {
 		t.Fatal("secret inconnu")
 	}
 	rm, err := k.Rotate("stripe/acme/test", []byte("sk_test_ffffffffffffffff"))
@@ -206,7 +206,7 @@ func TestAllowShort(t *testing.T) {
 	// retirer l'option
 	nr := r
 	nr.AllowShort = false
-	if _, err := k.UpdateRule("pin2", nr); err != nil {
+	if _, err := k.UpdateRule("pin2", nr, true); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := k.Rotate("pin2", []byte("12")); err == nil {

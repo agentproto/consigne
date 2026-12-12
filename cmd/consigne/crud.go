@@ -57,7 +57,7 @@ func profileCmd(args []string) {
 		}
 		showProfile(pr, builtin)
 	case "create":
-		fields.bools = append(fields.bools, "force")
+		fields.bools = append(fields.bools, "override-builtin")
 		p := parse("profile create", rest, fields)
 		if len(p.pos) != 1 {
 			die(errors.New("profile create NOM --origin https://hôte [options]"))
@@ -71,13 +71,16 @@ func profileCmd(args []string) {
 		if len(pr.Locations) == 0 {
 			pr.Locations = []model.Location{{Type: "header", Name: "authorization", Scheme: "bearer"}}
 		}
-		if _, builtin := profiles.Get(name); builtin && !p.b["force"] {
-			die(fmt.Errorf("%q est un profil intégré : --force pour le surcharger (rm retire la surcharge)", name))
+		if _, builtin := profiles.Get(name); builtin {
+			if !p.b["override-builtin"] {
+				die(fmt.Errorf("%q est un profil intégré : --override-builtin pour le surcharger (journalisé ; profile rm retire la surcharge)", name))
+			}
+			auditNote(dir, "profil intégré "+name+" surchargé par un profil utilisateur (origines : "+strings.Join(pr.Origins, ",")+")")
 		}
 		saveProfile(dir, pr)
 		fmt.Printf("profil %s créé (%s)\n  consigne add NOM --profile %s\n", name, profiles.Dir(dir), name)
 	case "update":
-		p := parse("profile update", rest, withBools(fields, "clear-path-prefix", "clear-env"))
+		p := parse("profile update", rest, withBools(fields, "clear-path-prefix", "clear-env", "override-builtin"))
 		if len(p.pos) != 1 {
 			die(errors.New("profile update NOM [options]"))
 		}
@@ -88,7 +91,11 @@ func profileCmd(args []string) {
 			if !ok {
 				die(fmt.Errorf("profil inconnu %q (consigne profiles)", name))
 			}
+			if !p.b["override-builtin"] {
+				die(fmt.Errorf("%q est un profil intégré : --override-builtin pour en créer une surcharge utilisateur (journalisé)", name))
+			}
 			pr = b
+			defer auditNote(dir, "profil intégré "+name+" surchargé par un profil utilisateur")
 		} else if err != nil {
 			die(err)
 		}
@@ -129,6 +136,13 @@ func profileCmd(args []string) {
 	default:
 		fmt.Fprintf(os.Stderr, "profile : sous-commande inconnue %q\n\n%s", sub, profileUsage)
 		os.Exit(2)
+	}
+}
+
+// auditNote consigne au journal chaîné (via le démon, s'il tourne) un geste sur les profils ; sans démon : avertissement.
+func auditNote(dir, note string) {
+	if c, _ := callRaw(dir, "POST", "/v1/audit-note", nil, []byte("profil : "+note), false); c != 200 {
+		fmt.Fprintln(os.Stderr, "consigne : démon injoignable ou verrouillé, geste non journalisé :", note)
 	}
 }
 
@@ -340,7 +354,19 @@ func updateSecret(p *parsed) {
 		rule.AllowShort, changed = false, true
 	}
 	if v := p.m["exec-allow"]; len(v) > 0 {
-		rule.ExecAllow, changed = normalizeExecAllow(v), true
+		rule.ExecAllow, changed = normalizeExecAllow(v, p.b["exec-pin"]), true
+	}
+	if p.b["exec-argv"] && p.b["no-exec-argv"] || p.b["fill-cdp-any"] && p.b["no-fill-cdp-any"] {
+		die(errors.New("update : options contradictoires"))
+	}
+	if p.b["exec-argv"] || p.b["no-exec-argv"] {
+		rule.ExecArgv, changed = p.b["exec-argv"], true
+	}
+	if p.b["fill-cdp-any"] || p.b["no-fill-cdp-any"] {
+		rule.FillCDPAny, changed = p.b["fill-cdp-any"], true
+	}
+	if v := p.m["fill-cdp"]; len(v) > 0 {
+		rule.FillCDP, changed = v, true
 	}
 	if p.b["clear-exec-allow"] {
 		rule.ExecAllow, changed = nil, true
@@ -364,7 +390,11 @@ func updateSecret(p *parsed) {
 		die(errors.New("update : aucune option à appliquer"))
 	}
 	rj, _ := json.Marshal(rule)
-	c, b := call(dir, "PUT", "/v1/secrets/"+url.PathEscape(name)+"/rule", map[string]string{"X-Rule": base64.StdEncoding.EncodeToString(rj)}, nil)
+	path := "/v1/secrets/" + url.PathEscape(name) + "/rule"
+	if p.b["widen"] {
+		path += "?widen=1"
+	}
+	c, b := call(dir, "PUT", path, map[string]string{"X-Rule": base64.StdEncoding.EncodeToString(rj)}, nil)
 	if c != 200 {
 		apiErr(c, b)
 	}
@@ -437,7 +467,7 @@ func extrasOf(r model.Rule) string {
 
 // normalizeExecAllow résout la commande de chaque entrée CMD[:ARGS] en chemin absolu (liens résolus) : la liste blanche
 // désigne un fichier précis, pas un nom du PATH.
-func normalizeExecAllow(entries []string) []string {
+func normalizeExecAllow(entries []string, pin bool) []string {
 	var out []string
 	for _, e := range entries {
 		cmd, pre, _ := strings.Cut(e, ":")
@@ -448,10 +478,20 @@ func normalizeExecAllow(entries []string) []string {
 			}
 			cmd, _ = filepath.Abs(p)
 		}
+		if _, _, err := execx.ParseAllow(cmd + ":" + pre); err != nil { // nom AVANT résolution (python3 -> python3.14)
+			die(err)
+		}
 		if r, err := filepath.EvalSymlinks(cmd); err == nil {
 			cmd = r
 		}
 		ne := cmd
+		if pin {
+			h, err := execx.FileSHA256(cmd)
+			if err != nil {
+				die(fmt.Errorf("--exec-pin : %v", err))
+			}
+			ne += "@sha256=" + h
+		}
 		if pre != "" {
 			ne += ":" + pre
 		}

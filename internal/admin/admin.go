@@ -398,11 +398,103 @@ func checkExtras(rule model.Rule) error {
 	if err := cdp.ValidHosts(rule.FillAllowHosts); err != nil {
 		return err
 	}
+	for _, c := range rule.FillCDP {
+		if _, _, err := cdp.ParseEndpoint(c); err != nil {
+			return err
+		}
+	}
 	return cdp.ValidFieldTypes(rule.FillFieldTypes)
 }
 
+func added(old, new []string) []string {
+	var out []string
+	for _, n := range new {
+		found := false
+		for _, o := range old {
+			if o == n {
+				found = true
+			}
+		}
+		if !found {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// Widening : ce que la nouvelle règle permet en plus de l'ancienne (origines, méthodes, chemins, emplacements,
+// exec-allow, fill, drapeaux). Vide = simple rétrécissement ou équivalent. Sans valeur, journalisable.
+func Widening(old, nu model.Rule) []string {
+	var d []string
+	if a := added(old.AllowedOrigins, nu.AllowedOrigins); len(a) > 0 {
+		d = append(d, "origines +"+strings.Join(a, ","))
+	}
+	if len(old.Methods) > 0 {
+		if len(nu.Methods) == 0 {
+			d = append(d, "méthodes : toutes")
+		} else if a := added(old.Methods, nu.Methods); len(a) > 0 {
+			d = append(d, "méthodes +"+strings.Join(a, ","))
+		}
+	}
+	if len(old.PathPrefixes) > 0 {
+		if len(nu.PathPrefixes) == 0 {
+			d = append(d, "chemins : tous")
+		} else {
+			var wider []string
+			for _, np := range nu.PathPrefixes {
+				covered := false
+				for _, op := range old.PathPrefixes {
+					if strings.HasPrefix(np, op) {
+						covered = true
+					}
+				}
+				if !covered {
+					wider = append(wider, np)
+				}
+			}
+			if len(wider) > 0 {
+				d = append(d, "chemins +"+strings.Join(wider, ","))
+			}
+		}
+	}
+	key := func(ls []model.Location) []string {
+		var o []string
+		for _, l := range ls {
+			o = append(o, l.Type+":"+l.Name+":"+l.Scheme+":"+l.User)
+		}
+		return o
+	}
+	if a := added(key(old.Locations), key(nu.Locations)); len(a) > 0 {
+		d = append(d, "emplacements +"+strings.Join(a, ","))
+	}
+	if a := added(old.ExecAllow, nu.ExecAllow); len(a) > 0 {
+		d = append(d, "exec-allow +"+strings.Join(a, ","))
+	}
+	if a := added(old.FillAllowHosts, nu.FillAllowHosts); len(a) > 0 {
+		d = append(d, "fill-allow-host +"+strings.Join(a, ","))
+	}
+	if a := added(old.FillFieldTypes, nu.FillFieldTypes); len(a) > 0 || (len(old.FillFieldTypes) > 0 && len(nu.FillFieldTypes) == 0 && len(nu.FillAllowHosts) > 0) {
+		d = append(d, "fill-field-types +"+strings.Join(a, ","))
+	}
+	if a := added(old.FillCDP, nu.FillCDP); len(a) > 0 {
+		d = append(d, "fill-cdp +"+strings.Join(a, ","))
+	}
+	for _, f := range []struct {
+		o, n bool
+		name string
+	}{{old.AllowShort, nu.AllowShort, "allow-short"}, {old.AllowPrivate, nu.AllowPrivate, "allow-private"}, {old.ExecArgv, nu.ExecArgv, "exec-argv"}, {old.FillCDPAny, nu.FillCDPAny, "fill-cdp-any"}} {
+		if !f.o && f.n {
+			d = append(d, f.name)
+		}
+	}
+	if nu.MaxOccurrences > old.MaxOccurrences && old.MaxOccurrences > 0 {
+		d = append(d, "occurrences max")
+	}
+	return d
+}
+
 // UpdateRule remplace la règle d'un secret existant. La valeur, le faux jeton et le profil ne changent pas.
-func (k *Core) UpdateRule(name string, rule model.Rule) (model.SecretMeta, error) {
+func (k *Core) UpdateRule(name string, rule model.Rule, widen bool) (model.SecretMeta, error) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	var none model.SecretMeta
@@ -420,12 +512,20 @@ func (k *Core) UpdateRule(name string, rule model.Rule) (model.SecretMeta, error
 		if rule.MaxOccurrences == 0 {
 			rule.MaxOccurrences = 1
 		}
+		diff := Widening(m.Rule, rule)
+		if len(diff) > 0 && !widen {
+			return none, errors.New("la modification ÉLARGIT la règle (" + strings.Join(diff, " ; ") + ") : --widen pour la confirmer")
+		}
 		m.Rule = rule
 		meta := *m
 		if err := k.v.Save(k.c); err != nil {
 			return none, err
 		}
-		k.E.Audit.Record(audit.Event{Result: "admin", Secret: name, Reason: "règle modifiée"})
+		if len(diff) > 0 {
+			k.E.Audit.Record(audit.Event{Result: "rule-widen", Secret: name, Reason: cleanText("élargissement : "+strings.Join(diff, " ; "), 480)})
+		} else {
+			k.E.Audit.Record(audit.Event{Result: "admin", Secret: name, Reason: "règle modifiée (sans élargissement)"})
+		}
 		return meta, k.rebuildLocked()
 	}
 	return none, errors.New("secret inconnu : " + name)
@@ -440,11 +540,12 @@ func (k *Core) Rename(oldName, newName string) error {
 	if oldName == newName {
 		return errors.New("ancien et nouveau noms identiques")
 	}
+	k.rs.mu.Lock() // pendant TOUT le renommage : aucune demande ne peut naître sur l'ancien nom entre-temps
+	defer k.rs.mu.Unlock()
+	k.loadReqs()
 	if err := k.renameLocked(oldName, newName); err != nil {
 		return err
 	}
-	k.rs.mu.Lock() // hors k.mu : l'ordre des verrous est rs.mu puis k.mu ailleurs
-	k.loadReqs()
 	n := 0
 	for _, r := range k.rs.list {
 		if r.Secret == oldName && r.Status == "pending" {
@@ -455,7 +556,6 @@ func (k *Core) Rename(oldName, newName string) error {
 	if n > 0 {
 		k.saveReqs()
 	}
-	k.rs.mu.Unlock()
 	return nil
 }
 
@@ -531,10 +631,23 @@ func (k *Core) Rotate(name string, value []byte) (model.SecretMeta, error) {
 }
 
 func (k *Core) Remove(name string) error {
+	k.rs.mu.Lock() // ordre des verrous : demandes puis coffre
+	defer k.rs.mu.Unlock()
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	if k.v == nil {
 		return errors.New("coffre verrouillé")
+	}
+	k.loadReqs()
+	nreq := 0
+	for _, r := range k.rs.list { // une demande en attente ne doit pas s'appliquer plus tard à un NOUVEAU secret de même nom
+		if r.Secret == name && r.Status == "pending" {
+			r.Status, r.Note, r.Decided = "denied", "secret supprimé", time.Now().UTC().Format(time.RFC3339)
+			nreq++
+		}
+	}
+	if nreq > 0 {
+		k.saveReqs()
 	}
 	var keep []model.SecretMeta
 	for _, m := range k.c.Meta.Secrets {
@@ -677,7 +790,7 @@ func (k *Core) Handler() http.Handler {
 			writeJSON(w, 400, map[string]string{"error": "règle illisible"})
 			return
 		}
-		m, err := k.UpdateRule(r.PathValue("name"), rule)
+		m, err := k.UpdateRule(r.PathValue("name"), rule, r.URL.Query().Get("widen") == "1")
 		if err != nil {
 			writeJSON(w, 400, map[string]string{"error": err.Error()})
 			return
@@ -691,6 +804,15 @@ func (k *Core) Handler() http.Handler {
 			return
 		}
 		writeJSON(w, 200, map[string]string{"name": to, "was": r.PathValue("name")})
+	})
+	mux.HandleFunc("POST /v1/audit-note", func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(io.LimitReader(r.Body, 512))
+		if len(b) == 0 {
+			writeJSON(w, 400, map[string]string{"error": "note vide"})
+			return
+		}
+		k.E.Audit.Record(audit.Event{Result: "admin", Reason: cleanText(string(b), 300)})
+		writeJSON(w, 200, map[string]bool{"ok": true})
 	})
 	mux.HandleFunc("POST /v1/exec", func(w http.ResponseWriter, r *http.Request) {
 		var req ExecReq

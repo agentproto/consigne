@@ -56,7 +56,8 @@ Secrets  (la valeur se lit sur l'entrée standard, sans écho ; jamais dans les 
   update   NOM [--origin URL…] [--method M…] [--path-prefix P…] [--location …] [--user LOGIN]
                [--allow-write | --read-only] [--allow-private | --deny-private]   modifie la règle, jamais la valeur
   add ... --allow-short                            autorise une valeur de moins de 8 octets (explicite par secret, visible dans list, journalisé)
-  add/update ... --exec-allow CMD[:ARGS] --fill-allow-host H… [--fill-field-types T…]   garde-fous d'exec et de fill (voir plus bas)
+  add/update ... --exec-allow CMD[:ARGS|:ARGS {SECRET}] [--exec-pin] [--exec-argv] --fill-allow-host H… [--fill-field-types T…] [--fill-cdp URL | --fill-cdp-any]
+                                                   garde-fous d'exec et de fill (voir plus bas) ; update qui ÉLARGIT la règle exige --widen (journalisé)
   rotate   NOM                                     nouvelle valeur sur l'entrée standard ; règle et variable inchangées
   rename   ANCIEN NOUVEAU                          même valeur, règle et faux jeton ; refuse si NOUVEAU existe ; journalisé
   Les noms peuvent avoir la forme service/compte/environnement (stripe/acme/test, google/alice@example.com/password) :
@@ -65,13 +66,13 @@ Secrets  (la valeur se lit sur l'entrée standard, sans écho ; jamais dans les 
 Profils fournisseurs utilisateur  (<état>/profiles.d/NOM.json, 0600 ; surchargent le catalogue intégré du même nom)
   profile create NOM --origin https://hôte… [--method M…] [--path-prefix P…] [--location header:NOM:SCHÉMA] [--env VAR]
                      [--fake-prefix P…] [--title T] [--note T]
-  profile list | show NOM | update NOM … | rm NOM [--force]
+  profile list | show NOM | update NOM … | rm NOM [--force]   (surcharger un nom intégré : --override-builtin, journalisé)
 
 Saisie guidée (la valeur ne passe jamais par l'agent)
   exec     --secret NOM [--secret …] [--stdin-secret NOM [--stdin-newline]] [--timeout 60s] -- COMMANDE ARGS…
            le courtier lance la commande, remplace {NOM} dans les ARGUMENTS (jamais dans l'environnement), filtre la sortie
-           (valeur, url, base64, hex, shell → ***) et renvoie le code de sortie. Exige --exec-allow sur le secret. Limite : la
-           valeur est visible dans la table des processus (ps) pendant l'appel ; préférer --stdin-secret quand la commande le permet.
+           (valeur, url, base64, hex, shell… → ***) et renvoie le code de sortie. Exige --exec-allow sur le secret ; {NOM} dans les
+           arguments exige aussi --exec-argv (valeur visible dans ps pendant l'appel) : préférer --stdin-secret.
   fill     --secret NOM --cdp http://127.0.0.1:PORT --selector 'input[type=password]' [--page-url-prefix URL]
            écrit le secret dans un champ de la page (Chrome DevTools) si l'hôte de la page est dans --fill-allow-host du secret
            et le champ du bon type (password par défaut). Ne relit ni n'affiche jamais la valeur.
@@ -515,9 +516,17 @@ func ruleFrom(p *parsed) (model.Rule, *profiles.Profile) {
 	rule.MaxOccurrences = 1
 	rule.AllowPrivate = p.b["allow-private"]
 	rule.AllowShort = p.b["allow-short"]
-	rule.ExecAllow = normalizeExecAllow(p.m["exec-allow"])
+	rule.ExecAllow = normalizeExecAllow(p.m["exec-allow"], p.b["exec-pin"])
+	rule.ExecArgv = p.b["exec-argv"]
 	rule.FillAllowHosts = p.m["fill-allow-host"]
 	rule.FillFieldTypes = p.m["fill-field-types"]
+	rule.FillCDP = p.m["fill-cdp"]
+	rule.FillCDPAny = p.b["fill-cdp-any"]
+	if prof != nil && prof.Source == profiles.SourceUser {
+		if _, builtin := profiles.Get(prof.Name); builtin {
+			fmt.Fprintf(os.Stderr, "ATTENTION : le profil %q est une SURCHARGE utilisateur du profil intégré (origines : %s)\n", prof.Name, strings.Join(prof.Origins, ", "))
+		}
+	}
 	return rule, prof
 }
 
@@ -580,13 +589,13 @@ func table(rows [][]string) {
 }
 
 func client(cmd string, args []string) {
-	addSpec := spec{strs: []string{"env", "sealed-file", "profile", "user"}, multis: []string{"origin", "location", "path-prefix", "method", "exec-allow", "fill-allow-host", "fill-field-types"}, bools: []string{"allow-write", "allow-private", "read-only", "allow-short", "json"}}
+	addSpec := spec{strs: []string{"env", "sealed-file", "profile", "user"}, multis: []string{"origin", "location", "path-prefix", "method", "exec-allow", "fill-allow-host", "fill-field-types", "fill-cdp"}, bools: []string{"allow-write", "allow-private", "read-only", "allow-short", "exec-argv", "exec-pin", "fill-cdp-any", "json"}}
 	var p *parsed
 	switch cmd {
 	case "add", "import":
 		p = parse(cmd, args, addSpec)
 	case "update":
-		p = parse(cmd, args, spec{strs: []string{"user"}, multis: []string{"origin", "location", "path-prefix", "method", "exec-allow", "fill-allow-host", "fill-field-types"}, bools: []string{"allow-write", "allow-private", "deny-private", "read-only", "allow-short", "deny-short", "clear-exec-allow", "clear-fill", "json"}})
+		p = parse(cmd, args, spec{strs: []string{"user"}, multis: []string{"origin", "location", "path-prefix", "method", "exec-allow", "fill-allow-host", "fill-field-types", "fill-cdp"}, bools: []string{"allow-write", "allow-private", "deny-private", "read-only", "allow-short", "deny-short", "exec-argv", "no-exec-argv", "exec-pin", "fill-cdp-any", "no-fill-cdp-any", "clear-exec-allow", "clear-fill", "widen", "json"}})
 	case "exec":
 		p = parse(cmd, args, spec{strs: []string{"stdin-secret", "timeout"}, multis: []string{"secret"}, bools: []string{"stdin-newline", "json"}})
 	case "fill":

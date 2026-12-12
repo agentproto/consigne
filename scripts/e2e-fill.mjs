@@ -51,6 +51,16 @@ try {
   r = fill('test/nofill/pwd', 'input[type=password]'); ok('refus : secret sans --fill-allow-host', r.code !== 0, r.out.trim());
   r = fill('test/page/pwd', '#user'); ok('refus : champ de type text', r.code !== 0 && /champ refusé/.test(r.out), r.out.trim()); ok('… sans fuite', !r.out.includes(CANARY));
   r = fill('test/page/pwd', 'input[type=password]'); ok('fill : champ mot de passe rempli', r.code === 0 && /rempli|field_type/.test(r.out), r.out.trim()); ok('la sortie de l\'agent ne contient pas la valeur', !r.out.includes(CANARY) && !r.out.includes(Buffer.from(CANARY).toString('base64')));
+  { // faux point CDP lancé par un script (pas un navigateur) : la valeur ne doit jamais lui parvenir
+    let upgraded = false, hits = 0;
+    const fake = http.createServer((q, r) => { hits++; r.setHeader('content-type', 'application/json'); r.end(JSON.stringify([{ type: 'page', url: PAGE, webSocketDebuggerUrl: `ws://127.0.0.1:${fake.address().port}/x` }])); });
+    fake.on('upgrade', (q, sock) => { upgraded = true; sock.destroy(); });
+    await new Promise((res) => fake.listen(0, '127.0.0.1', res));
+    const r2 = cons(['fill', '--secret', 'test/page/pwd', '--cdp', `http://127.0.0.1:${fake.address().port}`, '--selector', 'input[type=password]']);
+    ok('refus : faux point CDP (processus à l\'écoute non reconnu comme navigateur)', r2.code !== 0 && /non authentifié|navigateur/.test(r2.out) && !upgraded, r2.out.trim());
+    ok('… le faux point n\'a même pas reçu de requête', hits === 0);
+    fake.close();
+  }
   // observateur : soumettre le formulaire (action de l'opérateur du test, pas de l'agent) et lire ce que la page a reçu
   const ws = new WebSocket(tgt.webSocketDebuggerUrl); await new Promise((res) => (ws.onopen = res));
   ws.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { expression: 'document.forms[0].submit()' } })); await sleep(1500); ws.close();

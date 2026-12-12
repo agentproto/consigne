@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/agentproto/consigne/internal/audit"
@@ -36,13 +37,16 @@ type ExecResp struct {
 
 const maxOut = 8 << 20
 
+// capSlack : marge capturée au-delà de maxOut pour filtrer AVANT de tronquer (une valeur à cheval sur la limite).
+const capSlack = 256 << 10
+
 type capBuf struct {
 	b     bytes.Buffer
 	trunc bool
 }
 
 func (c *capBuf) Write(p []byte) (int, error) {
-	if room := maxOut - c.b.Len(); len(p) > room {
+	if room := maxOut + capSlack - c.b.Len(); len(p) > room {
 		c.trunc = true
 		if room > 0 {
 			c.b.Write(p[:room])
@@ -70,6 +74,37 @@ func cmdLine(argv []string) string {
 func (k *Core) denyExec(names []string, argv []string, why string) error {
 	k.E.Audit.Record(audit.Event{Result: "exec-denied", Secret: strings.Join(names, ","), Reason: why + " : " + cmdLine(argv)})
 	return errors.New("exec refusé : " + why)
+}
+
+func contains(l []string, x string) bool {
+	for _, v := range l {
+		if v == x {
+			return true
+		}
+	}
+	return false
+}
+
+// execCheck : la commande, ses arguments et le binaire sont-ils permis par la règle ? Renvoie la raison du refus, ou "".
+func execCheck(rule model.Rule, name, path string, args []string, inArgv bool, valueLen int) string {
+	if valueLen < execx.MinValueLen {
+		return "valeur de moins de 8 octets : le filtrage de sortie par motifs n'est pas fiable (exec refusé pour " + name + ")"
+	}
+	if inArgv && !rule.ExecArgv {
+		return "substitution {NOM} dans les arguments non activée pour " + name + " (visible dans ps ; --exec-argv, ou --stdin-secret)"
+	}
+	e, ok := execx.Match(rule.ExecAllow, path, args, realPath)
+	if !ok {
+		return "commande ou arguments hors liste blanche pour " + name
+	}
+	if e.Pin != "" {
+		if h, err := execx.FileSHA256(path); err != nil || h != e.Pin {
+			return "empreinte du binaire différente de celle de la liste blanche pour " + name
+		}
+	} else if err := execx.CheckBinary(path); err != nil {
+		return "binaire non sûr pour " + name + " : " + err.Error() + " (--exec-pin pour épingler son empreinte)"
+	}
+	return ""
 }
 
 // Exec lance la commande avec les valeurs substituées dans les arguments (ou sur l'entrée standard), sous la liste
@@ -141,8 +176,8 @@ func (k *Core) Exec(req ExecReq) (ExecResp, error) {
 			denyWhy = "secret composé non pris en charge : " + n
 		case len(meta.Rule.ExecAllow) == 0:
 			denyWhy = "aucune liste blanche exec pour " + n + " (consigne update " + n + " --exec-allow CMD[:ARGS])"
-		case !execx.Allowed(meta.Rule.ExecAllow, path, req.Argv[1:], realPath):
-			denyWhy = "commande ou préfixe d'arguments hors liste blanche pour " + n
+		default:
+			denyWhy = execCheck(meta.Rule, n, path, req.Argv[1:], contains(req.Secrets, n), len(k.c.Values[n].Bytes()))
 		}
 		if denyWhy != "" {
 			break
@@ -178,7 +213,11 @@ func (k *Core) Exec(req ExecReq) (ExecResp, error) {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, path, args[1:]...)
 	cmd.Dir = os.TempDir()
-	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME"), "LANG=C.UTF-8"}
+	// PATH fixe : un binaire autorisé qui lance un sous-programme par son nom ne prend pas un dossier choisi par l'agent.
+	cmd.Env = []string{"PATH=/usr/bin:/bin:/usr/sbin:/sbin", "HOME=" + os.Getenv("HOME"), "LANG=C.UTF-8"}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) } // tout le groupe, pas seulement l'enfant
+	cmd.WaitDelay = 3 * time.Second
 	if req.StdinSecret != "" {
 		in := append([]byte(nil), values[req.StdinSecret]...)
 		if req.StdinNL {
@@ -209,7 +248,18 @@ func (k *Core) Exec(req ExecReq) (ExecResp, error) {
 			code = -2
 		}
 	}
-	resp = ExecResp{ExitCode: code, Stdout: string(execx.Redact(so.b.Bytes(), all)), Stderr: string(execx.Redact(se.b.Bytes(), all)), Truncate: so.trunc || se.trunc}
+	cut := func(b []byte, trunc bool) (string, bool) { // filtrer d'abord, tronquer ensuite
+		r := execx.Redact(b, all)
+		if len(r) > maxOut {
+			return string(r[:maxOut]), true
+		}
+		return string(r), trunc
+	}
+	var t1, t2 bool
+	resp = ExecResp{ExitCode: code}
+	resp.Stdout, t1 = cut(so.b.Bytes(), so.trunc)
+	resp.Stderr, t2 = cut(se.b.Bytes(), se.trunc)
+	resp.Truncate = t1 || t2
 	if runErr != nil && code < 0 {
 		resp.Stderr += "\n" + string(execx.Redact([]byte(runErr.Error()), all))
 	}
@@ -268,7 +318,21 @@ func (k *Core) Fill(req FillReq) (FillResp, error) {
 	case len(meta.Rule.FillAllowHosts) == 0:
 		return deny("aucun hôte de page autorisé pour ce secret (consigne update " + req.Secret + " --fill-allow-host HÔTE)")
 	}
-	res, err := cdp.Fill(cdp.Request{CDP: req.CDP, Selector: req.Selector, PageURLPrefix: req.PageURLPrefix, AllowHosts: meta.Rule.FillAllowHosts, FieldTypes: meta.Rule.FillFieldTypes, Value: val})
+	endpoint := req.CDP
+	var verify func(host, port string) error
+	switch {
+	case len(meta.Rule.FillCDP) > 0: // point fixé par l'humain dans la règle : l'appelant ne choisit pas
+		if endpoint == "" {
+			endpoint = meta.Rule.FillCDP[0]
+		}
+		if !contains(meta.Rule.FillCDP, strings.TrimRight(endpoint, "/")) {
+			return deny("point CDP hors de ceux que la règle fixe (fill-cdp)")
+		}
+	case meta.Rule.FillCDPAny: // option explicite : aucun contrôle du processus
+	default: // l'appelant choisit : le processus à l'écoute doit être un navigateur connu, avant tout envoi de la valeur
+		verify = cdp.VerifyListener
+	}
+	res, err := cdp.Fill(cdp.Request{CDP: endpoint, Selector: req.Selector, PageURLPrefix: req.PageURLPrefix, AllowHosts: meta.Rule.FillAllowHosts, FieldTypes: meta.Rule.FillFieldTypes, Value: val, Verify: verify})
 	if err != nil {
 		msg := string(execx.Redact([]byte(err.Error()), [][]byte{val}))
 		k.E.Audit.Record(audit.Event{Result: "fill-denied", Secret: req.Secret, Host: res.Origin, Reason: cleanText(msg, 200)})

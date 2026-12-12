@@ -51,8 +51,15 @@ func Dial(wsURL string, timeout time.Duration) (*Conn, error) {
 	k := base64.StdEncoding.EncodeToString(key)
 	nc.SetDeadline(time.Now().Add(timeout))
 	fmt.Fprintf(nc, "GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n", u.RequestURI(), u.Host, k)
-	br := bufio.NewReader(nc)
-	status, err := br.ReadString('\n')
+	br := bufio.NewReaderSize(nc, 4096)
+	readLine := func() (string, error) { // ligne bornée : un faux serveur ne fait pas grossir la mémoire du démon
+		l, err := br.ReadSlice('\n')
+		if err != nil {
+			return "", errors.New("cdp : en-tête de poignée de main trop long ou tronqué")
+		}
+		return string(l), nil
+	}
+	status, err := readLine()
 	if err != nil || !strings.Contains(status, " 101 ") {
 		nc.Close()
 		return nil, errors.New("cdp : poignée de main WebSocket refusée")
@@ -60,11 +67,11 @@ func Dial(wsURL string, timeout time.Duration) (*Conn, error) {
 	sum := sha1.Sum([]byte(k + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
 	want := base64.StdEncoding.EncodeToString(sum[:])
 	ok := false
-	for {
-		l, err := br.ReadString('\n')
-		if err != nil {
+	for n := 0; ; n++ {
+		l, err := readLine()
+		if err != nil || n > 64 {
 			nc.Close()
-			return nil, err
+			return nil, errors.New("cdp : poignée de main invalide (en-têtes)")
 		}
 		if l = strings.TrimRight(l, "\r\n"); l == "" {
 			break
@@ -107,13 +114,20 @@ func (c *Conn) writeFrame(op byte, p []byte) error {
 // readMessage lit un message complet (texte), répond aux ping, échoue sur close.
 func (c *Conn) readMessage() ([]byte, error) {
 	var msg []byte
+	started := false // un message fragmenté est en cours
 	for {
 		var hd [2]byte
 		if _, err := io.ReadFull(c.r, hd[:]); err != nil {
 			return nil, err
 		}
 		fin, op, masked := hd[0]&0x80 != 0, hd[0]&0x0f, hd[1]&0x80 != 0
+		if masked || hd[0]&0x70 != 0 {
+			return nil, errors.New("cdp : trame serveur invalide (masquée ou bits réservés)")
+		}
 		n := uint64(hd[1] & 0x7f)
+		if op >= 0x8 && (!fin || n > 125) {
+			return nil, errors.New("cdp : trame de contrôle invalide")
+		}
 		switch n {
 		case 126:
 			var e [2]byte
@@ -131,18 +145,9 @@ func (c *Conn) readMessage() ([]byte, error) {
 		if n > maxMsg || uint64(len(msg))+n > maxMsg {
 			return nil, errors.New("cdp : message trop grand")
 		}
-		var mask [4]byte
-		if masked {
-			io.ReadFull(c.r, mask[:])
-		}
 		p := make([]byte, n)
 		if _, err := io.ReadFull(c.r, p); err != nil {
 			return nil, err
-		}
-		if masked {
-			for i := range p {
-				p[i] ^= mask[i%4]
-			}
 		}
 		switch op {
 		case 0x8:
@@ -153,6 +158,15 @@ func (c *Conn) readMessage() ([]byte, error) {
 		case 0xA:
 			continue
 		}
+		switch {
+		case op == 0 && !started:
+			return nil, errors.New("cdp : continuation sans trame initiale")
+		case op != 0 && started:
+			return nil, errors.New("cdp : nouvelle trame de données au milieu d'un message fragmenté")
+		case op != 0 && op != 1 && op != 2:
+			return nil, errors.New("cdp : opcode inconnu")
+		}
+		started = true
 		msg = append(msg, p...)
 		if fin {
 			return msg, nil
