@@ -25,6 +25,7 @@ type ExecReq struct {
 	StdinNL     bool     `json:"stdin_newline,omitempty"`
 	Argv        []string `json:"argv"`
 	Timeout     string   `json:"timeout,omitempty"`
+	via         string   // « agent » si l'appel vient de agent.sock
 }
 
 // ExecResp : sortie FILTRÉE (valeurs et formes usuelles remplacées par ***).
@@ -71,8 +72,8 @@ func cmdLine(argv []string) string {
 	return cleanText(s, 320)
 }
 
-func (k *Core) denyExec(names []string, argv []string, why string) error {
-	k.E.Audit.Record(audit.Event{Result: "exec-denied", Secret: strings.Join(names, ","), Reason: why + " : " + cmdLine(argv)})
+func (k *Core) denyExec(via string, names []string, argv []string, why string) error {
+	k.E.Audit.Record(audit.Event{Via: via, Result: "exec-denied", Secret: strings.Join(names, ","), Reason: why + " : " + cmdLine(argv)})
 	return errors.New("exec refusé : " + why)
 }
 
@@ -86,7 +87,7 @@ func contains(l []string, x string) bool {
 }
 
 // execCheck : la commande, ses arguments et le binaire sont-ils permis par la règle ? Renvoie la raison du refus, ou "".
-func execCheck(rule model.Rule, name, path string, args []string, inArgv bool, valueLen int) string {
+func execCheck(rule model.Rule, name, path string, args []string, inArgv bool, valueLen int, agent bool) string {
 	if valueLen < execx.MinValueLen {
 		return "valeur de moins de 8 octets : le filtrage de sortie par motifs n'est pas fiable (exec refusé pour " + name + ")"
 	}
@@ -96,6 +97,11 @@ func execCheck(rule model.Rule, name, path string, args []string, inArgv bool, v
 	e, ok := execx.Match(rule.ExecAllow, path, args, realPath)
 	if !ok {
 		return "commande ou arguments hors liste blanche pour " + name
+	}
+	// Voie agent : la commande tourne sous l'UID du démon. Aucun argument libre : exactement le préfixe de la règle,
+	// suivi au plus du seul marqueur {NOM} (forme --exec-allow 'CMD:ARGS {SECRET}').
+	if agent && !e.Exact && len(args) != len(e.Prefix) {
+		return "voie agent : la règle de " + name + " doit fixer les arguments exacts (préfixe complet, ou préfixe + {SECRET}) ; arguments libres refusés"
 	}
 	if e.Pin != "" {
 		if h, err := execx.FileSHA256(path); err != nil || h != e.Pin {
@@ -129,7 +135,7 @@ func (k *Core) Exec(req ExecReq) (ExecResp, error) {
 		dedup[n] = true
 	}
 	if strings.Contains(req.Argv[0], "{") {
-		return resp, k.denyExec(names, req.Argv, "pas de {NOM} dans le nom de la commande")
+		return resp, k.denyExec(req.via, names, req.Argv, "pas de {NOM} dans le nom de la commande")
 	}
 	timeout := 60 * time.Second
 	if req.Timeout != "" {
@@ -139,15 +145,24 @@ func (k *Core) Exec(req ExecReq) (ExecResp, error) {
 		}
 		timeout = d
 	}
+	if req.via == viaAgent {
+		if timeout > agentMaxExec {
+			timeout = agentMaxExec
+		}
+		if !k.acquireAgentSlot() {
+			return resp, k.denyExec(req.via, names, req.Argv, "trop d'exec/fill simultanés par la voie agent")
+		}
+		defer k.releaseAgentSlot()
+	}
 	// Chemin résolu par le démon (le PATH de l'appelant ne compte pas) ; seuls les chemins absolus ou du PATH du démon.
 	path := req.Argv[0]
 	if !filepath.IsAbs(path) {
 		if strings.Contains(path, "/") {
-			return resp, k.denyExec(names, req.Argv, "chemin relatif refusé")
+			return resp, k.denyExec(req.via, names, req.Argv, "chemin relatif refusé")
 		}
 		p, err := exec.LookPath(path)
 		if err != nil {
-			return resp, k.denyExec(names, req.Argv, "commande introuvable")
+			return resp, k.denyExec(req.via, names, req.Argv, "commande introuvable")
 		}
 		path = p
 	}
@@ -177,7 +192,7 @@ func (k *Core) Exec(req ExecReq) (ExecResp, error) {
 		case len(meta.Rule.ExecAllow) == 0:
 			denyWhy = "aucune liste blanche exec pour " + n + " (consigne update " + n + " --exec-allow CMD[:ARGS])"
 		default:
-			denyWhy = execCheck(meta.Rule, n, path, req.Argv[1:], contains(req.Secrets, n), len(k.c.Values[n].Bytes()))
+			denyWhy = execCheck(meta.Rule, n, path, req.Argv[1:], contains(req.Secrets, n), len(k.c.Values[n].Bytes()), req.via == viaAgent)
 		}
 		if denyWhy != "" {
 			break
@@ -196,11 +211,11 @@ func (k *Core) Exec(req ExecReq) (ExecResp, error) {
 	}
 	defer wipe()
 	if denyWhy != "" {
-		return resp, k.denyExec(names, req.Argv, denyWhy)
+		return resp, k.denyExec(req.via, names, req.Argv, denyWhy)
 	}
 	for _, n := range req.Secrets {
 		if execx.Placeholders(req.Argv, n) == 0 {
-			return resp, k.denyExec(names, req.Argv, "{"+n+"} absent des arguments")
+			return resp, k.denyExec(req.via, names, req.Argv, "{"+n+"} absent des arguments")
 		}
 	}
 	argSecrets := map[string][]byte{}
@@ -212,7 +227,14 @@ func (k *Core) Exec(req ExecReq) (ExecResp, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, path, args[1:]...)
-	cmd.Dir = os.TempDir()
+	// Dossier de travail privé : vide, 0700, propriété du démon, supprimé après l'exec. Jamais /tmp : un outil qui lit
+	// le dossier courant (python -m, node, npm, make, .env…) n'y trouve rien de planté par un autre utilisateur.
+	cwd, cerr := os.MkdirTemp(k.Dir, "exec-cwd-")
+	if cerr != nil {
+		return resp, errors.New("exec : dossier de travail impossible à créer")
+	}
+	defer os.RemoveAll(cwd)
+	cmd.Dir = cwd
 	// PATH fixe : un binaire autorisé qui lance un sous-programme par son nom ne prend pas un dossier choisi par l'agent.
 	cmd.Env = []string{"PATH=/usr/bin:/bin:/usr/sbin:/sbin", "HOME=" + os.Getenv("HOME"), "LANG=C.UTF-8"}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -263,7 +285,7 @@ func (k *Core) Exec(req ExecReq) (ExecResp, error) {
 	if runErr != nil && code < 0 {
 		resp.Stderr += "\n" + string(execx.Redact([]byte(runErr.Error()), all))
 	}
-	k.E.Audit.Record(audit.Event{Result: "exec", Secret: strings.Join(names, ","), Reason: fmt.Sprintf("%s -> %s (sortie %d)", cmdLine(req.Argv), path, code)})
+	k.E.Audit.Record(audit.Event{Via: req.via, Result: "exec", Secret: strings.Join(names, ","), Reason: fmt.Sprintf("%s -> %s (sortie %d)", cmdLine(req.Argv), path, code)})
 	return resp, nil
 }
 
@@ -273,6 +295,7 @@ type FillReq struct {
 	CDP           string `json:"cdp"`
 	Selector      string `json:"selector"`
 	PageURLPrefix string `json:"page_url_prefix,omitempty"`
+	via           string
 }
 
 // FillResp : jamais la valeur.
@@ -307,7 +330,7 @@ func (k *Core) Fill(req FillReq) (FillResp, error) {
 		}
 	}()
 	deny := func(why string) (FillResp, error) {
-		k.E.Audit.Record(audit.Event{Result: "fill-denied", Secret: req.Secret, Reason: cleanText(why, 200)})
+		k.E.Audit.Record(audit.Event{Via: req.via, Result: "fill-denied", Secret: req.Secret, Reason: cleanText(why, 200)})
 		return out, errors.New("fill refusé : " + why)
 	}
 	switch {
@@ -317,6 +340,14 @@ func (k *Core) Fill(req FillReq) (FillResp, error) {
 		return deny("secret composé non pris en charge")
 	case len(meta.Rule.FillAllowHosts) == 0:
 		return deny("aucun hôte de page autorisé pour ce secret (consigne update " + req.Secret + " --fill-allow-host HÔTE)")
+	case req.via == viaAgent && (len(meta.Rule.FillCDP) == 0 || meta.Rule.FillCDPAny):
+		return deny("voie agent : la règle doit fixer la cible CDP (--fill-cdp) et ne pas être en --fill-cdp-any")
+	}
+	if req.via == viaAgent {
+		if !k.acquireAgentSlot() {
+			return deny("trop d'exec/fill simultanés par la voie agent")
+		}
+		defer k.releaseAgentSlot()
 	}
 	endpoint := req.CDP
 	var verify func(host, port string) error
@@ -335,9 +366,9 @@ func (k *Core) Fill(req FillReq) (FillResp, error) {
 	res, err := cdp.Fill(cdp.Request{CDP: endpoint, Selector: req.Selector, PageURLPrefix: req.PageURLPrefix, AllowHosts: meta.Rule.FillAllowHosts, FieldTypes: meta.Rule.FillFieldTypes, Value: val, Verify: verify})
 	if err != nil {
 		msg := string(execx.Redact([]byte(err.Error()), [][]byte{val}))
-		k.E.Audit.Record(audit.Event{Result: "fill-denied", Secret: req.Secret, Host: res.Origin, Reason: cleanText(msg, 200)})
+		k.E.Audit.Record(audit.Event{Via: req.via, Result: "fill-denied", Secret: req.Secret, Host: res.Origin, Reason: cleanText(msg, 200)})
 		return out, errors.New("fill : " + msg)
 	}
-	k.E.Audit.Record(audit.Event{Result: "fill", Secret: req.Secret, Host: res.Origin, Reason: "champ " + res.Type + " rempli via CDP (valeur non lue)"})
+	k.E.Audit.Record(audit.Event{Via: req.via, Result: "fill", Secret: req.Secret, Host: res.Origin, Reason: "champ " + res.Type + " rempli via CDP (valeur non lue)"})
 	return FillResp{Origin: res.Origin, Type: res.Type}, nil
 }

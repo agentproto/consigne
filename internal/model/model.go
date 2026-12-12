@@ -52,6 +52,7 @@ const (
 
 // SecretMeta : tout ce qui n'est pas la valeur.
 type SecretMeta struct {
+	ID      string `json:"id,omitempty"` // identifiant interne stable (survit au renommage) ; sert à la portée des sessions
 	Name    string `json:"name"`
 	Fake    string `json:"fake"` // secret simple : le faux jeton ; secret composé : celui de la première partie
 	EnvVar  string `json:"env_var,omitempty"`

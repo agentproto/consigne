@@ -21,7 +21,7 @@ func newEng(t *testing.T, buf *bytes.Buffer) (*Engine, string) {
 	e.Unknown = "closed"
 	e.SetRoutes(map[string]Route{}, map[string]string{"good.test": "127.0.0.1"})
 	v := []byte(real)
-	e.Install([]*model.Secret{{SecretMeta: model.SecretMeta{Name: "K", Fake: fake, Rule: model.Rule{
+	e.Install([]*model.Secret{{SecretMeta: model.SecretMeta{ID: "idK", Name: "K", Fake: fake, Rule: model.Rule{
 		AllowedOrigins: []string{"good.test:80"}, Locations: []model.Location{{Type: "header", Name: "authorization", Scheme: "bearer"}}, MaxOccurrences: 1, Methods: []string{"GET"}}},
 		Value: secmem.FromBytes(v), Patterns: MakePatterns(v)}})
 	return e, e.NewSession("t", time.Minute).ID
@@ -176,5 +176,22 @@ func TestClosedSession(t *testing.T) {
 	}
 	if d := e.Evaluate(req(closed, "good.test:80", "GET", "/", bearer(fake), "")); !d.Allow {
 		t.Fatal("session fermée : injection normale doit fonctionner")
+	}
+}
+
+// Une session limitée à d'autres secrets ne fait pas injecter la valeur : le faux jeton de K n'y est pas reconnu.
+func TestSessionScope(t *testing.T) {
+	var buf bytes.Buffer
+	e, _ := newEng(t, &buf)
+	in := e.NewSessionScoped("t", time.Minute, false, nil, []string{"idK"}).ID
+	out := e.NewSessionScoped("t", time.Minute, false, nil, []string{"idAutre"}).ID
+	if d := e.Evaluate(req(in, "good.test:80", "GET", "/x", bearer(fake), "")); !d.Allow || len(d.Injections) != 1 {
+		t.Fatalf("session portant K : %+v", d)
+	}
+	if d := e.Evaluate(req(out, "good.test:80", "GET", "/x", bearer(fake), "")); len(d.Injections) != 0 {
+		t.Fatalf("la valeur de K est injectée dans une session qui ne le porte pas : %+v", d)
+	}
+	if d := e.Evaluate(req(e.NewSessionScoped("t", time.Minute, false, nil, []string{}).ID, "good.test:80", "GET", "/x", bearer(fake), "")); len(d.Injections) != 0 {
+		t.Fatal("portée vide : aucun secret attendu")
 	}
 }

@@ -30,6 +30,11 @@ type Session struct {
 	Closed bool
 	// Allow : exceptions en session fermée (hôte, hôte:port ou *.suffixe) ; relayées sans déchiffrement.
 	Allow []string
+	// Secrets : identifiants (SecretMeta.ID) des secrets que la session peut utiliser (nil = tous). Les autres faux jetons
+	// ne sont pas reconnus. Un identifiant survit au renommage mais pas à une suppression suivie d'une recréation.
+	Secrets map[string]bool
+	// Strict : les tunnels aveugles de la session refusent les adresses privées et de lien local.
+	Strict bool
 }
 
 type Engine struct {
@@ -83,6 +88,11 @@ func (e *Engine) Lock() {
 	}
 	e.secrets = map[string]*model.Secret{}
 	e.locked = true
+	for id, s := range e.sessions { // verrouiller révoque les sessions à portée (voie agent) : pas de résurrection au déverrouillage
+		if s.Secrets != nil {
+			delete(e.sessions, id)
+		}
+	}
 	if e.CA != nil {
 		e.CA.Wipe()
 		e.CA = nil
@@ -134,13 +144,83 @@ func (e *Engine) NewSession(label string, ttl time.Duration) *Session {
 }
 
 func (e *Engine) NewSessionOpts(label string, ttl time.Duration, closed bool, allow []string) *Session {
+	return e.NewSessionScoped(label, ttl, closed, allow, nil)
+}
+
+// NewSessionScoped : comme NewSessionOpts, limitée à ces identifiants de secrets (nil = tous). Purge les sessions
+// expirées ou révoquées.
+func (e *Engine) NewSessionScoped(label string, ttl time.Duration, closed bool, allow []string, secrets []string) *Session {
 	b := make([]byte, 16)
 	rand.Read(b)
 	s := &Session{ID: "sess_" + hex.EncodeToString(b), Label: label, Expires: time.Now().Add(ttl), Closed: closed, Allow: allow}
+	if secrets != nil {
+		s.Secrets = map[string]bool{}
+		for _, n := range secrets {
+			s.Secrets[n] = true
+		}
+	}
 	e.mu.Lock()
+	now := time.Now()
+	for id, o := range e.sessions {
+		if o.Revoked || now.After(o.Expires) {
+			delete(e.sessions, id)
+		}
+	}
 	e.sessions[s.ID] = s
 	e.mu.Unlock()
 	return s
+}
+
+// SessionScope : la portée (identifiants de secrets) d'une session, ou nil si elle est sans portée ou inconnue.
+func (e *Engine) SessionScope(id string) map[string]bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if s := e.sessions[id]; s != nil {
+		return s.Secrets
+	}
+	return nil
+}
+
+// SetStrict marque une session : ses tunnels aveugles refusent les adresses privées et locales.
+func (e *Engine) SetStrict(id string) {
+	e.mu.Lock()
+	if s := e.sessions[id]; s != nil {
+		s.Strict = true
+	}
+	e.mu.Unlock()
+}
+
+// SessionStrict : la session impose-t-elle le refus des adresses privées ?
+func (e *Engine) SessionStrict(id string) bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	s := e.sessions[id]
+	return s != nil && s.Strict
+}
+
+// RevokeScoped révoque les sessions limitées qui portent ce secret (suppression du secret).
+func (e *Engine) RevokeScoped(secretID string) []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var ids []string
+	for id, s := range e.sessions {
+		if s.Secrets != nil && s.Secrets[secretID] {
+			s.Revoked = true
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+// RevokeAll révoque toutes les sessions listées.
+func (e *Engine) RevokeIDs(ids []string) {
+	e.mu.Lock()
+	for _, id := range ids {
+		if s := e.sessions[id]; s != nil {
+			s.Revoked = true
+		}
+	}
+	e.mu.Unlock()
 }
 
 func (e *Engine) Revoke(id string) {

@@ -42,13 +42,13 @@ func (h *Handler) connect(w http.ResponseWriter, r *http.Request) {
 		h.E.Audit.Record(audit.Event{Session: sess, Host: auth, Method: "CONNECT", Result: "deny", Reason: "hôte sans règle (session fermée)"})
 		refuse(w, 403, "hôte sans règle (session fermée)")
 	default:
-		h.blind(w, r, auth)
+		h.blind(w, r, auth, sess)
 	}
 }
 
 // blind : tunnel non déchiffré (hôte sans règle en mode « ouvert »).
-func (h *Handler) blind(w http.ResponseWriter, r *http.Request, auth string) {
-	up, err := h.dialRaw(r.Context(), auth, h.E.Unknown == "closed")
+func (h *Handler) blind(w http.ResponseWriter, r *http.Request, auth, sess string) {
+	up, err := h.dialRaw(r.Context(), auth, h.E.Unknown == "closed" || h.E.SessionStrict(sess))
 	if err != nil {
 		refuse(w, 502, "destination injoignable ou refusée")
 		return

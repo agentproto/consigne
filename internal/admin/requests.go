@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"github.com/agentproto/consigne/internal/audit"
 	"github.com/agentproto/consigne/internal/model"
 	"net/http"
@@ -350,7 +351,18 @@ type agentSecret struct {
 
 // AgentHandler : sous-ensemble volontairement minimal de l'API : état, liste sans valeurs ni faux jetons, journal, demandes.
 // Ni déverrouillage, ni ajout, ni suppression, ni décision sur une demande.
-func (k *Core) AgentHandler() http.Handler {
+func (k *Core) AgentHandler() http.Handler { return k.agentMux(false) }
+
+// PublicAgentHandler : la voie ouverte à tout utilisateur local (agent.sock en 0666) : LISTE BLANCHE stricte. Rien d'autre
+// que run (session de faux jetons), exec, fill, une liste de noms réduite et un état minimal. Ni journal (il
+// contient des empreintes de sessions et des noms), ni demandes d'accès, ni détail des règles.
+func (k *Core) PublicAgentHandler() http.Handler {
+	mux := http.NewServeMux()
+	k.registerAgentUse(mux, true)
+	return limitBody(k.onlyUIDs(mux))
+}
+
+func (k *Core) agentMux(public bool) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/status", func(w http.ResponseWriter, r *http.Request) {
 		chain := map[string]any{"ok": true}
@@ -432,5 +444,144 @@ func (k *Core) AgentHandler() http.Handler {
 		}
 		k.guarded(w, 200, req)
 	})
-	return mux
+	k.registerAgentUse(mux, false)
+	return limitBody(mux)
+}
+
+// limitBody borne tous les corps de requête (le routeur n'en lit aucun lui-même).
+func limitBody(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Body = http.MaxBytesReader(w, r.Body, 512<<10)
+		h.ServeHTTP(w, r)
+	})
+}
+
+// publicRequests : demandes d'accès par la voie publique, limitées par UID : le pair doit être identifié, au plus
+// maxAgentReqUID demandes en attente par UID, l'UID est inscrit dans la demande (étiquette « client », vue par l'humain) et
+// seul l'UID demandeur en relit l'état.
+func (k *Core) publicRequests(mux *http.ServeMux) {
+	mux.HandleFunc("POST /v1/requests", func(w http.ResponseWriter, r *http.Request) {
+		p := peerOf(r)
+		if !p.OK {
+			k.logAgent(true, audit.Event{Result: "agent-denied", Method: r.Method, Reason: "POST /v1/requests : pair non identifié"})
+			k.guarded(w, 403, map[string]string{"error": "pair non identifié"})
+			return
+		}
+		var in struct {
+			Secret       string   `json:"secret"`
+			Methods      []string `json:"methods"`
+			PathPrefixes []string `json:"path_prefixes"`
+			Reason       string   `json:"reason"`
+		}
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&in); err != nil {
+			k.guarded(w, 400, map[string]string{"error": "requête illisible (champs : secret, methods, path_prefixes, reason)"})
+			return
+		}
+		// ordre des verrous : demandes puis état agent ; on ne tient jamais agent en appelant GetRequest
+		k.as.mu.Lock()
+		var mine []string
+		for id, uid := range k.as.reqOwner {
+			if uid == p.UID {
+				mine = append(mine, id)
+			}
+		}
+		k.as.mu.Unlock()
+		pending := 0
+		for _, id := range mine {
+			if rq, ok := k.GetRequest(id); ok && rq.Status == "pending" {
+				pending++
+			} else {
+				k.as.mu.Lock()
+				delete(k.as.reqOwner, id)
+				k.as.mu.Unlock()
+			}
+		}
+		if pending >= maxAgentReqUID {
+			k.logAgent(true, audit.Event{Peer: p.String(), Result: "agent-denied", Reason: "POST /v1/requests : trop de demandes en attente pour cet utilisateur"})
+			k.guarded(w, 429, map[string]string{"error": fmt.Sprintf("%d demandes en attente au plus par utilisateur", maxAgentReqUID)})
+			return
+		}
+		req, err := k.CreateRequest(in.Secret, in.Methods, in.PathPrefixes, in.Reason, fmt.Sprintf("uid=%d", p.UID))
+		if err != nil {
+			k.guarded(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		k.as.mu.Lock()
+		if k.as.reqOwner == nil {
+			k.as.reqOwner = map[string]int{}
+		}
+		if owner, taken := k.as.reqOwner[req.ID]; taken && owner != p.UID {
+			k.as.mu.Unlock() // la même demande est déjà en attente pour un autre utilisateur : on ne la lui rattache pas
+			k.guarded(w, 409, map[string]string{"error": "une demande identique est déjà en attente"})
+			return
+		}
+		k.as.reqOwner[req.ID] = p.UID
+		k.as.mu.Unlock()
+		k.logAgent(false, audit.Event{Peer: p.String(), Result: "agent-call", Secret: cleanText(in.Secret, 200), Reason: "POST /v1/requests -> 200"})
+		k.guarded(w, 200, req)
+	})
+	mux.HandleFunc("GET /v1/requests/{id}", func(w http.ResponseWriter, r *http.Request) {
+		p := peerOf(r)
+		k.as.mu.Lock()
+		uid, mine := k.as.reqOwner[r.PathValue("id")]
+		k.as.mu.Unlock()
+		req, ok := k.GetRequest(r.PathValue("id"))
+		if !ok || !mine || !p.OK || p.UID != uid {
+			k.guarded(w, 404, map[string]string{"error": "demande inconnue"})
+			return
+		}
+		k.guarded(w, 200, req)
+	})
+}
+
+// registerPublicReads : les deux seules lectures de la voie publique, réduites au nécessaire pour lancer un processus.
+func (k *Core) registerPublicReads(mux *http.ServeMux) {
+	k.publicRequests(mux)
+	mux.HandleFunc("GET /v1/status", func(w http.ResponseWriter, r *http.Request) {
+		k.guarded(w, 200, map[string]any{"locked": !k.Unlocked()})
+	})
+	mux.HandleFunc("GET /v1/secrets", func(w http.ResponseWriter, r *http.Request) {
+		type pub struct {
+			Name    string   `json:"name"`
+			EnvVars []string `json:"env_vars,omitempty"`
+		}
+		out := []pub{}
+		for _, m := range k.List() {
+			p := pub{Name: m.Name}
+			if m.EnvVar != "" {
+				p.EnvVars = append(p.EnvVars, m.EnvVar)
+			}
+			for _, pt := range m.Parts {
+				if pt.EnvVar != "" {
+					p.EnvVars = append(p.EnvVars, pt.EnvVar)
+				}
+			}
+			out = append(out, p)
+		}
+		k.guarded(w, 200, out)
+	})
+}
+
+// onlyUIDs : si serve --agent-uid est posé, refuse (journalisé) tout pair hors de la liste, ou inconnu.
+func (k *Core) onlyUIDs(h http.Handler) http.Handler {
+	if len(k.AgentUIDs) == 0 {
+		return h
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := peerOf(r)
+		ok := false
+		for _, u := range k.AgentUIDs {
+			if p.OK && p.UID == u {
+				ok = true
+			}
+		}
+		if !ok {
+			k.logAgent(true, audit.Event{Peer: p.String(), Result: "agent-denied", Method: r.Method, Reason: "utilisateur hors de la liste --agent-uid"})
+			k.guarded(w, 403, map[string]string{"error": "utilisateur non autorisé"})
+			return
+		}
+		h.ServeHTTP(w, r)
+	})
 }

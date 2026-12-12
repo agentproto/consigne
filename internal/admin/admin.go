@@ -2,11 +2,13 @@
 package admin
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"github.com/agentproto/consigne/internal/audit"
 	"github.com/agentproto/consigne/internal/ca"
 	"github.com/agentproto/consigne/internal/cdp"
@@ -27,6 +29,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -41,24 +44,228 @@ type Core struct {
 	// AutoLock : durée après laquelle le coffre se reverrouille seul (0 = jamais).
 	AutoLock time.Duration
 	rs       reqStore
+	as       agentState
+	// AgentSockDir : si non vide, agent.sock est créé dans ce dossier (0711 par défaut sous l'état), en 0666, pour
+	// qu'un autre utilisateur du système l'atteigne ; rien d'autre n'y est placé. Vide = <état>/agent.sock en 0600.
+	AgentSockDir string
+	// AgentAllowHosts / AgentMaxTTL : fixés par l'humain au démarrage ; la session de la voie agent ne peut qu'en dépendre.
+	AgentAllowHosts []string
+	AgentMaxTTL     time.Duration
+	// AgentUIDs : si non vide, seuls ces UID (pair du socket public) peuvent s'en servir.
+	AgentUIDs []int
 }
 
+// AgentSockPath : le socket PRIVÉ des agents (MCP) : <état>/agent.sock, 0600, dans l'état en 0700.
 func (k *Core) AgentSockPath() string { return filepath.Join(k.Dir, "agent.sock") }
+
+// PublicSockPath : le socket public (0666), seul dans AgentSockDir ; vide si aucune voie publique.
+func (k *Core) PublicSockPath() string {
+	if k.AgentSockDir == "" {
+		return ""
+	}
+	return filepath.Join(k.AgentSockDir, "agent.sock")
+}
 
 func secmemFailures() int64 { return secmem.MlockFailures() }
 
 func atoi(s string) (int, error) { return strconv.Atoi(s) }
 
-// ServeAgentSocket écoute sur le socket des agents (API minimale, voir AgentHandler).
+// ServeAgentSocket écoute sur le socket privé des agents <état>/agent.sock (0600) : API de l'intégration MCP.
 func (k *Core) ServeAgentSocket() (net.Listener, error) {
 	os.Remove(k.AgentSockPath())
 	l, err := net.Listen("unix", k.AgentSockPath())
 	if err != nil {
 		return nil, err
 	}
-	os.Chmod(k.AgentSockPath(), 0o600)
-	go http.Serve(l, k.AgentHandler())
+	if err := os.Chmod(k.AgentSockPath(), 0o600); err != nil {
+		l.Close()
+		return nil, err
+	}
+	k.serveHTTP(l, k.AgentHandler())
 	return l, nil
+}
+
+// ServePublicAgentSocket écoute sur le socket PUBLIC (0666), seul dans AgentSockDir : liste blanche stricte de routes
+// (PublicAgentHandler). Le dossier est créé ou contrôlé sans suivre de lien et sans fenêtre de droits.
+func (k *Core) ServePublicAgentSocket() (net.Listener, error) {
+	if k.AgentSockDir == "" {
+		return nil, errors.New("pas de dossier public")
+	}
+	if err := prepareSockDir(k.AgentSockDir, k.Dir); err != nil {
+		return nil, err
+	}
+	p := k.PublicSockPath()
+	if st, err := os.Lstat(p); err == nil {
+		if st.Mode()&os.ModeSocket == 0 {
+			return nil, errors.New(p + " existe et n'est pas un socket : refus de l'écraser")
+		}
+		os.Remove(p)
+	}
+	old := syscall.Umask(0o077) // le socket naît 0600 : jamais plus ouvert que voulu pendant la création
+	l, err := net.Listen("unix", p)
+	syscall.Umask(old)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.Chmod(p, 0o666); err != nil {
+		l.Close()
+		return nil, err
+	}
+	k.serveHTTP(&limitListener{Listener: l, sem: make(chan struct{}, maxAgentConns)}, k.PublicAgentHandler())
+	return l, nil
+}
+
+const maxAgentConns = 64
+
+// limitListener plafonne les connexions simultanées (pas de dépendance externe : x/net/netutil est exclu).
+type limitListener struct {
+	net.Listener
+	sem chan struct{}
+}
+
+func (l *limitListener) Accept() (net.Conn, error) {
+	l.sem <- struct{}{}
+	c, err := l.Listener.Accept()
+	if err != nil {
+		<-l.sem
+		return nil, err
+	}
+	return &limitConn{Conn: c, rel: func() { <-l.sem }}, nil
+}
+
+type limitConn struct {
+	net.Conn
+	once sync.Once
+	rel  func()
+}
+
+func (c *limitConn) Close() error { c.once.Do(c.rel); return c.Conn.Close() }
+
+type peerKey struct{}
+
+// Peer : UID et PID de l'appelant sur le socket (connus seulement sur un socket Unix).
+type Peer struct {
+	UID, PID int
+	OK       bool
+}
+
+func peerOf(r *http.Request) Peer { p, _ := r.Context().Value(peerKey{}).(Peer); return p }
+
+func (p Peer) String() string {
+	if !p.OK {
+		return ""
+	}
+	return fmt.Sprintf("uid=%d pid=%d", p.UID, p.PID)
+}
+
+func (k *Core) serveHTTP(l net.Listener, h http.Handler) {
+	srv := &http.Server{
+		Handler:           h,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      3 * time.Minute, // un exec dure jusqu'à 60 s par la voie agent
+		IdleTimeout:       30 * time.Second,
+		MaxHeaderBytes:    16 << 10,
+		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
+			inner := c
+			if lc, ok := c.(*limitConn); ok {
+				inner = lc.Conn
+			}
+			uid, pid, ok := peerCred(inner)
+			return context.WithValue(ctx, peerKey{}, Peer{uid, pid, ok})
+		},
+	}
+	go srv.Serve(l)
+}
+
+// prepareSockDir crée ou contrôle le dossier du socket public : jamais un lien symbolique, propriété du démon, parents
+// non inscriptibles par d'autres (sauf sticky), contenu limité à agent.sock. Mode 0711 appliqué sur le descripteur.
+func prepareSockDir(dir, state string) error {
+	dir = filepath.Clean(dir)
+	if !filepath.IsAbs(dir) {
+		return errors.New("dossier public : chemin absolu requis")
+	}
+	if samePath(dir, state) {
+		return errors.New("dossier public : ne peut pas être le dossier d'état")
+	}
+	parent := filepath.Dir(dir)
+	pst, err := os.Stat(parent)
+	if err != nil {
+		return fmt.Errorf("dossier public : parent illisible : %w", err)
+	}
+	if !pst.IsDir() {
+		return errors.New("dossier public : le parent n'est pas un dossier")
+	}
+	if pst.Mode().Perm()&0o022 != 0 && pst.Mode()&os.ModeSticky == 0 {
+		return errors.New("dossier public : le parent " + parent + " est inscriptible par le groupe ou les autres (sans sticky) : refus")
+	}
+	if ps, ok := pst.Sys().(*syscall.Stat_t); ok && pst.Mode().Perm()&0o022 != 0 && int(ps.Uid) != os.Getuid() && ps.Uid != 0 {
+		return errors.New("dossier public : parent sticky d'un autre utilisateur")
+	}
+	if os.Getenv("CONSIGNE_TRUST_SOCK") != "1" { // toute la chaîne de parents, comme le fait la CLI (dev : CONSIGNE_TRUST_SOCK=1)
+		rp, err := filepath.EvalSymlinks(parent)
+		if err != nil {
+			return err
+		}
+		for d := rp; ; d = filepath.Dir(d) {
+			ds, err := os.Stat(d)
+			if err != nil {
+				return err
+			}
+			if sys, ok := ds.Sys().(*syscall.Stat_t); ok && ds.Mode().Perm()&0o022 != 0 && !(ds.Mode()&os.ModeSticky != 0 && (sys.Uid == 0 || int(sys.Uid) == os.Getuid())) {
+				return errors.New("dossier public : l'ancêtre " + d + " est inscriptible par d'autres : refus")
+			}
+			if filepath.Dir(d) == d {
+				break
+			}
+		}
+	}
+	if _, err := os.Lstat(dir); os.IsNotExist(err) {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			return fmt.Errorf("dossier public : %w", err)
+		}
+	}
+	st, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+		return errors.New("dossier public : lien symbolique ou non-dossier : refus")
+	}
+	f, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_DIRECTORY, 0)
+	if err != nil {
+		return fmt.Errorf("dossier public : %w", err)
+	}
+	defer f.Close()
+	fst, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if sys, ok := fst.Sys().(*syscall.Stat_t); !ok || int(sys.Uid) != os.Getuid() {
+		return errors.New("dossier public : n'appartient pas à l'utilisateur du démon : refus")
+	}
+	if err := f.Chmod(0o711); err != nil { // traversable, non listable
+		return fmt.Errorf("dossier public : %w", err)
+	}
+	ents, err := f.ReadDir(-1)
+	if err != nil {
+		return err
+	}
+	for _, e := range ents {
+		if e.Name() != "agent.sock" {
+			return errors.New("dossier public : contient autre chose que agent.sock (" + cleanText(e.Name(), 40) + ") : refus")
+		}
+	}
+	return nil
+}
+
+func samePath(a, b string) bool {
+	ra, e1 := filepath.EvalSymlinks(a)
+	rb, e2 := filepath.EvalSymlinks(b)
+	if e1 != nil || e2 != nil {
+		return filepath.Clean(a) == filepath.Clean(b)
+	}
+	return ra == rb
 }
 
 func (k *Core) VaultPath() string { return filepath.Join(k.Dir, "vault.sbv") }
@@ -134,6 +341,18 @@ func (k *Core) Unlock(pass []byte) error {
 			return err
 		}
 	}
+	fill := false
+	for i := range k.c.Meta.Secrets { // coffres antérieurs : identifiants stables ajoutés au premier déverrouillage
+		if k.c.Meta.Secrets[i].ID == "" {
+			k.c.Meta.Secrets[i].ID, fill = newSecretID(), true
+		}
+	}
+	if fill {
+		if err := k.v.Save(k.c); err != nil {
+			k.lockLocked()
+			return err
+		}
+	}
 	if err := k.rebuildLocked(); err != nil {
 		k.lockLocked()
 		return err
@@ -143,6 +362,33 @@ func (k *Core) Unlock(pass []byte) error {
 		k.timer = time.AfterFunc(k.AutoLock, func() { k.Lock() })
 	}
 	return nil
+}
+
+// scopeIDs : noms de secrets -> identifiants stables (la portée d'une session est par identifiant). nil = tous les secrets.
+func (k *Core) scopeIDs(names []string) ([]string, error) {
+	if names == nil {
+		return nil, nil
+	}
+	byName := map[string]string{}
+	for _, m := range k.List() {
+		byName[m.Name] = m.ID
+	}
+	ids := []string{}
+	for _, n := range names {
+		id, ok := byName[n]
+		if !ok {
+			return nil, errors.New("secret inconnu : " + cleanText(n, 80))
+		}
+		ids = append(ids, id)
+	}
+	return ids, nil
+}
+
+// newSecretID : identifiant interne aléatoire d'un secret (portée des sessions de la voie agent).
+func newSecretID() string {
+	b := make([]byte, 12)
+	rand.Read(b)
+	return hex.EncodeToString(b)
 }
 
 func (k *Core) rebuildLocked() error {
@@ -197,6 +443,9 @@ func (k *Core) lockLocked() {
 		k.timer.Stop()
 		k.timer = nil
 	}
+	k.as.mu.Lock()
+	k.as.sessions = nil // verrouiller révoque aussi les sessions de la voie agent
+	k.as.mu.Unlock()
 	k.E.Lock() // efface valeurs, motifs et AC en mémoire (audité)
 	if k.c != nil {
 		k.c.Wipe()
@@ -349,9 +598,13 @@ func (k *Core) putLocked(name string, value []byte, rule model.Rule, o AddOpts, 
 		}
 		meta.Fake = faketoken.New(fk, name, value, hints...)
 	}
+	meta.ID = newSecretID()
 	replaced := false
 	for i := range k.c.Meta.Secrets {
 		if k.c.Meta.Secrets[i].Name == name {
+			if k.c.Meta.Secrets[i].ID != "" {
+				meta.ID = k.c.Meta.Secrets[i].ID // remplacement/rotation : même secret, même identifiant
+			}
 			k.c.Meta.Secrets[i] = meta
 			replaced = true
 		}
@@ -653,6 +906,8 @@ func (k *Core) Remove(name string) error {
 	for _, m := range k.c.Meta.Secrets {
 		if m.Name != name {
 			keep = append(keep, m)
+		} else if m.ID != "" {
+			k.dropAgentSessions(k.E.RevokeScoped(m.ID)) // les sessions qui portaient ce secret ne survivent pas à sa suppression
 		}
 	}
 	k.c.Meta.Secrets = keep
@@ -927,7 +1182,20 @@ func (k *Core) Handler() http.Handler {
 				allow = append(allow, a)
 			}
 		}
-		s := k.E.NewSessionOpts(r.URL.Query().Get("label"), ttl, closed, allow)
+		var only []string
+		if v := r.URL.Query().Get("secrets"); v != "" {
+			for _, n := range strings.Split(v, ",") {
+				if n = strings.TrimSpace(n); n != "" {
+					only = append(only, n)
+				}
+			}
+		}
+		ids, err := k.scopeIDs(only)
+		if err != nil {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		s := k.E.NewSessionScoped(r.URL.Query().Get("label"), ttl, closed, allow, ids)
 		mode := "ouverte"
 		if closed {
 			mode = "fermée"
