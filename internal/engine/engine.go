@@ -171,6 +171,16 @@ func (e *Engine) NewSessionScoped(label string, ttl time.Duration, closed bool, 
 	return s
 }
 
+// SessionScope : la portée (identifiants de secrets) d'une session, ou nil si elle est sans portée ou inconnue.
+func (e *Engine) SessionScope(id string) map[string]bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if s := e.sessions[id]; s != nil {
+		return s.Secrets
+	}
+	return nil
+}
+
 // SetStrict marque une session : ses tunnels aveugles refusent les adresses privées et locales.
 func (e *Engine) SetStrict(id string) {
 	e.mu.Lock()
@@ -189,14 +199,17 @@ func (e *Engine) SessionStrict(id string) bool {
 }
 
 // RevokeScoped révoque les sessions limitées qui portent ce secret (suppression du secret).
-func (e *Engine) RevokeScoped(secretID string) {
+func (e *Engine) RevokeScoped(secretID string) []string {
 	e.mu.Lock()
-	for _, s := range e.sessions {
+	defer e.mu.Unlock()
+	var ids []string
+	for id, s := range e.sessions {
 		if s.Secrets != nil && s.Secrets[secretID] {
 			s.Revoked = true
+			ids = append(ids, id)
 		}
 	}
-	e.mu.Unlock()
+	return ids
 }
 
 // RevokeAll révoque toutes les sessions listées.

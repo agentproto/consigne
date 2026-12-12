@@ -202,6 +202,24 @@ func prepareSockDir(dir, state string) error {
 	if ps, ok := pst.Sys().(*syscall.Stat_t); ok && pst.Mode().Perm()&0o022 != 0 && int(ps.Uid) != os.Getuid() && ps.Uid != 0 {
 		return errors.New("dossier public : parent sticky d'un autre utilisateur")
 	}
+	if os.Getenv("CONSIGNE_TRUST_SOCK") != "1" { // toute la chaîne de parents, comme le fait la CLI (dev : CONSIGNE_TRUST_SOCK=1)
+		rp, err := filepath.EvalSymlinks(parent)
+		if err != nil {
+			return err
+		}
+		for d := rp; ; d = filepath.Dir(d) {
+			ds, err := os.Stat(d)
+			if err != nil {
+				return err
+			}
+			if sys, ok := ds.Sys().(*syscall.Stat_t); ok && ds.Mode().Perm()&0o022 != 0 && !(ds.Mode()&os.ModeSticky != 0 && (sys.Uid == 0 || int(sys.Uid) == os.Getuid())) {
+				return errors.New("dossier public : l'ancêtre " + d + " est inscriptible par d'autres : refus")
+			}
+			if filepath.Dir(d) == d {
+				break
+			}
+		}
+	}
 	if _, err := os.Lstat(dir); os.IsNotExist(err) {
 		if err := os.Mkdir(dir, 0o700); err != nil {
 			return fmt.Errorf("dossier public : %w", err)
@@ -344,6 +362,26 @@ func (k *Core) Unlock(pass []byte) error {
 		k.timer = time.AfterFunc(k.AutoLock, func() { k.Lock() })
 	}
 	return nil
+}
+
+// scopeIDs : noms de secrets -> identifiants stables (la portée d'une session est par identifiant). nil = tous les secrets.
+func (k *Core) scopeIDs(names []string) ([]string, error) {
+	if names == nil {
+		return nil, nil
+	}
+	byName := map[string]string{}
+	for _, m := range k.List() {
+		byName[m.Name] = m.ID
+	}
+	ids := []string{}
+	for _, n := range names {
+		id, ok := byName[n]
+		if !ok {
+			return nil, errors.New("secret inconnu : " + cleanText(n, 80))
+		}
+		ids = append(ids, id)
+	}
+	return ids, nil
 }
 
 // newSecretID : identifiant interne aléatoire d'un secret (portée des sessions de la voie agent).
@@ -869,7 +907,7 @@ func (k *Core) Remove(name string) error {
 		if m.Name != name {
 			keep = append(keep, m)
 		} else if m.ID != "" {
-			k.E.RevokeScoped(m.ID) // les sessions qui portaient ce secret ne survivent pas à sa suppression
+			k.dropAgentSessions(k.E.RevokeScoped(m.ID)) // les sessions qui portaient ce secret ne survivent pas à sa suppression
 		}
 	}
 	k.c.Meta.Secrets = keep
@@ -1152,7 +1190,12 @@ func (k *Core) Handler() http.Handler {
 				}
 			}
 		}
-		s := k.E.NewSessionScoped(r.URL.Query().Get("label"), ttl, closed, allow, only)
+		ids, err := k.scopeIDs(only)
+		if err != nil {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		s := k.E.NewSessionScoped(r.URL.Query().Get("label"), ttl, closed, allow, ids)
 		mode := "ouverte"
 		if closed {
 			mode = "fermée"

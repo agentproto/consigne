@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/agentproto/consigne/internal/engine"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -232,6 +233,13 @@ func TestPublicDirSafety(t *testing.T) {
 	if err := prepareSockDir(filepath.Join(open, "pub"), state); err == nil {
 		t.Fatal("parent inscriptible accepté")
 	}
+	// grand-parent inscriptible par tous : refusé aussi (le dossier pourrait être renommé)
+	gp := filepath.Join(base, "gp")
+	os.MkdirAll(filepath.Join(gp, "sous"), 0o700)
+	os.Chmod(gp, 0o777)
+	if err := prepareSockDir(filepath.Join(gp, "sous", "pub"), state); err == nil {
+		t.Fatal("ancêtre inscriptible accepté")
+	}
 	// dossier d'état refusé, relatif refusé, contenu étranger refusé
 	if err := prepareSockDir(state, state); err == nil {
 		t.Fatal("dossier d'état accepté")
@@ -429,5 +437,129 @@ func TestAgentRequiresExactArgsAndFixedCDP(t *testing.T) {
 	rr = post("/v1/fill", FillReq{Secret: "any", CDP: "http://127.0.0.1:9", Selector: "input"})
 	if rr.Code != 400 || !strings.Contains(rr.Body.String(), "fixer la cible CDP") {
 		t.Fatalf("fill-cdp-any par agent : %d %s", rr.Code, rr.Body)
+	}
+}
+
+// N2 : exec tourne dans un dossier privé du démon (0700), jamais /tmp, supprimé ensuite.
+func TestExecPrivateCwd(t *testing.T) {
+	pwd := "/bin/pwd"
+	if _, err := os.Stat(pwd); err != nil {
+		t.Skip("pwd absent")
+	}
+	k := newCore(t)
+	r := rule0
+	r.ExecAllow = []string{pwd}
+	k.AddOpts("cwd/test", []byte("valeur-assez-longue"), r, AddOpts{})
+	resp, err := k.Exec(ExecReq{StdinSecret: "cwd/test", Argv: []string{pwd}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := strings.TrimSpace(resp.Stdout)
+	if !strings.HasPrefix(got, realPath(k.Dir)+"/exec-cwd-") || strings.HasPrefix(got, "/tmp") {
+		t.Fatalf("dossier de travail : %q", got)
+	}
+	ents, _ := os.ReadDir(k.Dir)
+	for _, e := range ents {
+		if strings.HasPrefix(e.Name(), "exec-cwd-") {
+			t.Fatalf("dossier de travail non supprimé : %s", e.Name())
+		}
+	}
+}
+
+// N3 : une session d'administration limitée (secrets=) est indexée par identifiant stable ; elle injecte le bon secret.
+func TestAdminSessionScopeByName(t *testing.T) {
+	k := newCore(t)
+	mk, _ := k.AddOpts("svc/a", []byte("0123456789abcdef"), rule0, AddOpts{})
+	mo, _ := k.AddOpts("svc/b", []byte("fedcba9876543210"), rule0, AddOpts{})
+	do := func(q string) *httptest.ResponseRecorder {
+		rr := httptest.NewRecorder()
+		k.Handler().ServeHTTP(rr, httptest.NewRequest("POST", "/v1/sessions?closed=1&secrets="+q, nil))
+		return rr
+	}
+	if rr := do("nope"); rr.Code != 400 {
+		t.Fatalf("secret inconnu : %d", rr.Code)
+	}
+	rr := do("svc/a")
+	if rr.Code != 200 {
+		t.Fatalf("%d %s", rr.Code, rr.Body)
+	}
+	var out struct {
+		ID string `json:"session_id"`
+	}
+	json.Unmarshal(rr.Body.Bytes(), &out)
+	ev := func(fake string) *engine.Decision {
+		return k.E.Evaluate(&engine.Req{Session: out.ID, Scheme: "https", Authority: "api.example.com:443", Method: "GET", Target: "/x", Header: http.Header{"Authorization": {"Bearer " + fake}}})
+	}
+	if d := ev(mk.Fake); !d.Allow || len(d.Injections) != 1 {
+		t.Fatalf("secret de la portée non injecté : %+v", d)
+	}
+	if d := ev(mo.Fake); len(d.Injections) != 0 {
+		t.Fatalf("secret hors portée injecté : %+v", d)
+	}
+}
+
+// N4 : demandes d'accès par la voie publique, par UID ; N5 : plafond de sessions par UID.
+func TestPublicRequestsPerUID(t *testing.T) {
+	k := newCore(t)
+	k.AddOpts("svc/a", []byte("0123456789abcdef"), rule0, AddOpts{})
+	do := func(uid int, m, p, body string) *httptest.ResponseRecorder {
+		rr := httptest.NewRecorder()
+		req := httptest.NewRequest(m, p, strings.NewReader(body))
+		if uid >= 0 {
+			req = req.WithContext(context.WithValue(req.Context(), peerKey{}, Peer{UID: uid, PID: 1, OK: true}))
+		}
+		k.PublicAgentHandler().ServeHTTP(rr, req)
+		return rr
+	}
+	body := `{"secret":"svc/a","methods":["POST"],"reason":"besoin de test"}`
+	if rr := do(-1, "POST", "/v1/requests", body); rr.Code != 403 {
+		t.Fatalf("pair inconnu : %d", rr.Code)
+	}
+	rr := do(501, "POST", "/v1/requests", body)
+	if rr.Code != 200 || !strings.Contains(rr.Body.String(), "uid=501") {
+		t.Fatalf("%d %s", rr.Code, rr.Body)
+	}
+	var rq Request
+	json.Unmarshal(rr.Body.Bytes(), &rq)
+	if r2 := do(501, "GET", "/v1/requests/"+rq.ID, ""); r2.Code != 200 {
+		t.Fatalf("relecture par le demandeur : %d", r2.Code)
+	}
+	if r2 := do(502, "GET", "/v1/requests/"+rq.ID, ""); r2.Code != 404 {
+		t.Fatalf("relecture par un autre utilisateur : %d", r2.Code)
+	}
+	for i := 1; i < maxAgentReqUID; i++ {
+		do(501, "POST", "/v1/requests", fmt.Sprintf(`{"secret":"svc/a","methods":["POST"],"path_prefixes":["/p%d"],"reason":"x"}`, i))
+	}
+	if r2 := do(501, "POST", "/v1/requests", `{"secret":"svc/a","methods":["POST"],"path_prefixes":["/zz"],"reason":"x"}`); r2.Code != 429 {
+		t.Fatalf("plafond par UID : %d", r2.Code)
+	}
+	if r2 := do(502, "POST", "/v1/requests", body); r2.Code != 409 {
+		t.Fatalf("demande identique d'un autre UID : %d", r2.Code)
+	}
+	if r2 := do(502, "POST", "/v1/requests", `{"secret":"svc/a","methods":["PUT"],"reason":"x"}`); r2.Code != 200 {
+		t.Fatalf("un autre UID n'est pas pénalisé : %d", r2.Code)
+	}
+	// sessions : plafond par UID, fermeture réservée à l'UID qui l'a ouverte (pair inconnu refusé)
+	var ids []string
+	for i := 0; i < maxAgentPerUID+1; i++ {
+		r3 := do(700, "POST", "/v1/run/session", `{}`)
+		if i < maxAgentPerUID && r3.Code != 200 {
+			t.Fatalf("session %d : %d %s", i, r3.Code, r3.Body)
+		}
+		if i == maxAgentPerUID && r3.Code != 400 {
+			t.Fatalf("plafond de sessions par UID : %d", r3.Code)
+		}
+		var o RunResp
+		json.Unmarshal(r3.Body.Bytes(), &o)
+		ids = append(ids, o.SessionID)
+	}
+	if r3 := do(701, "DELETE", "/v1/run/session/"+ids[0], ""); r3.Code != 404 {
+		t.Fatalf("fermeture par un autre UID : %d", r3.Code)
+	}
+	if r3 := do(-1, "DELETE", "/v1/run/session/"+ids[0], ""); r3.Code != 404 {
+		t.Fatalf("fermeture par un pair inconnu : %d", r3.Code)
+	}
+	if r3 := do(700, "DELETE", "/v1/run/session/"+ids[0], ""); r3.Code != 200 {
+		t.Fatalf("fermeture par le propriétaire : %d", r3.Code)
 	}
 }

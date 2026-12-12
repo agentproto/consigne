@@ -16,7 +16,18 @@ func checkEnvName(n string) error {
 	if !envNameRe.MatchString(n) || len(n) > 64 {
 		return errors.New("nom de variable invalide : " + clipName(n))
 	}
-	for _, p := range []string{"LD_", "DYLD_", "PYTHON", "PERL", "GIT_", "SSL_", "CONSIGNE_", "NODE_OPTIONS", "NODE_PATH", "NODE_EXTRA", "NODE_TLS", "RUBY", "JAVA_", "_JAVA", "BASH_", "SHELL", "CURL_", "REQUESTS_", "XDG_", "GOFLAGS", "GOPROXY", "GOROOT", "LC_"} {
+	// Liste blanche : un faux jeton porte un nom de secret (…_KEY, …_TOKEN…). Tout autre nom est refusé ; la liste noire
+	// qui suit reste en défense de surface.
+	okSuffix := false
+	for _, suf := range []string{"_KEY", "_TOKEN", "_SECRET", "_PASSWORD", "_PASS", "_PAT", "_ID", "_APIKEY", "_CREDENTIALS"} {
+		if strings.HasSuffix(n, suf) {
+			okSuffix = true
+		}
+	}
+	if !okSuffix {
+		return errors.New("nom de variable hors liste blanche (…_KEY, …_TOKEN, …_SECRET, …_PASSWORD, …_PASS, …_PAT, …_ID) : " + clipName(n))
+	}
+	for _, p := range []string{"LD_", "DYLD_", "PYTHON", "PERL", "GIT_", "SSL_", "CONSIGNE_", "NODE_OPTIONS", "NODE_PATH", "NODE_EXTRA", "NODE_TLS", "RUBY", "JAVA_", "_JAVA", "BASH_", "SHELL", "CURL_", "REQUESTS_", "XDG_", "SSH_", "AWS_CONFIG", "AWS_SHARED", "AWS_WEB", "DOCKER_", "KUBE", "NPM_CONFIG", "RUSTC", "CARGO_", "ZDOTDIR", "LESS", "ELECTRON", "MAVEN", "GRADLE", "GEM_", "BUNDLE_", "PIP_", "GOFLAGS", "GOPROXY", "GOROOT", "LC_"} {
 		if strings.HasPrefix(n, p) {
 			return errors.New("variable réservée refusée : " + n)
 		}

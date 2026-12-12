@@ -456,27 +456,51 @@ func serve(p *parsed) {
 var agentMode bool
 var agentSockPath string
 
-// agentSockFor : CONSIGNE_AGENT_SOCK si le socket est de confiance, sinon <état>/agent.sock (privé), sinon le socket
-// public <état>.pub/agent.sock. Un socket dont le propriétaire ou les dossiers parents ne sont pas de confiance est écarté.
-func agentSockFor(dir string) string {
+var errNoSock = errors.New("aucun agent.sock trouvé")
+
+// resolveAgentSock : CONSIGNE_AGENT_SOCK, sinon <état>/agent.sock (privé), sinon <état>.pub/agent.sock (public). Un socket dont
+// le propriétaire ou les dossiers parents ne sont pas de confiance n'est JAMAIS utilisé : erreur, pas de repli. Seule
+// l'option explicite CONSIGNE_TRUST_SOCK=1 (développement) saute le contrôle, avec un avertissement.
+func resolveAgentSock(dir string) (string, error) {
+	trust := os.Getenv("CONSIGNE_TRUST_SOCK") == "1"
+	check := func(c string) error {
+		if trust {
+			fmt.Fprintf(os.Stderr, "consigne : attention, CONSIGNE_TRUST_SOCK=1 : socket %s non contrôlé\n", c)
+			return nil
+		}
+		return trustSock(c, dir)
+	}
 	if s := os.Getenv("CONSIGNE_AGENT_SOCK"); s != "" {
-		if err := trustSock(s, dir); err != nil {
-			fmt.Fprintf(os.Stderr, "consigne : CONSIGNE_AGENT_SOCK ignoré (%v)\n", err)
-		} else {
-			fmt.Fprintf(os.Stderr, "consigne : attention, socket des agents imposé par CONSIGNE_AGENT_SOCK=%s\n", s)
-			return s
+		if err := check(s); err != nil {
+			return "", fmt.Errorf("CONSIGNE_AGENT_SOCK refusé (%v)", err)
 		}
+		fmt.Fprintf(os.Stderr, "consigne : attention, socket des agents imposé par CONSIGNE_AGENT_SOCK=%s\n", s)
+		return s, nil
 	}
+	var why []string
 	for _, c := range []string{filepath.Join(dir, "agent.sock"), filepath.Join(filepath.Clean(dir)+".pub", "agent.sock")} {
-		if _, err := os.Lstat(c); err == nil {
-			if err := trustSock(c, dir); err != nil {
-				fmt.Fprintf(os.Stderr, "consigne : socket %s écarté (%v)\n", c, err)
-				continue
-			}
-			return c
+		if _, err := os.Lstat(c); err != nil {
+			continue
 		}
+		if err := check(c); err != nil {
+			why = append(why, fmt.Sprintf("%s écarté (%v)", c, err))
+			continue
+		}
+		return c, nil
 	}
-	return filepath.Join(filepath.Clean(dir)+".pub", "agent.sock")
+	if len(why) > 0 {
+		return "", errors.New("aucun socket de confiance : " + strings.Join(why, " ; ") + " (développement : CONSIGNE_TRUST_SOCK=1)")
+	}
+	return "", errNoSock
+}
+
+// agentSockFor : comme resolveAgentSock, fatal si aucun socket n'est de confiance.
+func agentSockFor(dir string) string {
+	p, err := resolveAgentSock(dir)
+	if err != nil {
+		die(err)
+	}
+	return p
 }
 
 // trustSock : le socket est un vrai socket (pas un lien), appartient à l'utilisateur appelant, à root ou au propriétaire du
@@ -547,8 +571,10 @@ func pickTransport(p *parsed, cmd string) {
 		if err == nil {
 			c.Close()
 		} else if errors.Is(err, os.ErrPermission) {
-			if _, serr := os.Lstat(agentSockFor(dir)); serr == nil {
+			if _, rerr := resolveAgentSock(dir); rerr == nil {
 				want = true // admin.sock appartient à un autre utilisateur : on prend la voie agent
+			} else if !errors.Is(rerr, errNoSock) {
+				die(rerr) // un socket existe mais n'est pas de confiance : on n'en prend pas un autre en silence
 			}
 		}
 	}

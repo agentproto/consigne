@@ -227,7 +227,14 @@ func (k *Core) Exec(req ExecReq) (ExecResp, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, path, args[1:]...)
-	cmd.Dir = os.TempDir()
+	// Dossier de travail privé : vide, 0700, propriété du démon, supprimé après l'exec. Jamais /tmp : un outil qui lit
+	// le dossier courant (python -m, node, npm, make, .env…) n'y trouve rien de planté par un autre utilisateur.
+	cwd, cerr := os.MkdirTemp(k.Dir, "exec-cwd-")
+	if cerr != nil {
+		return resp, errors.New("exec : dossier de travail impossible à créer")
+	}
+	defer os.RemoveAll(cwd)
+	cmd.Dir = cwd
 	// PATH fixe : un binaire autorisé qui lance un sous-programme par son nom ne prend pas un dossier choisi par l'agent.
 	cmd.Env = []string{"PATH=/usr/bin:/bin:/usr/sbin:/sbin", "HOME=" + os.Getenv("HOME"), "LANG=C.UTF-8"}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}

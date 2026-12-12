@@ -54,6 +54,8 @@ const (
 	maxAgentTTL      = 8 * time.Hour
 	defaultAgentTTL  = time.Hour
 	maxAgentSessions = 32
+	maxAgentPerUID   = 8
+	maxAgentReqUID   = 5
 	maxAgentBusy     = 4
 	agentMaxExec     = 60 * time.Second
 )
@@ -67,8 +69,9 @@ type agentState struct {
 	mu       sync.Mutex
 	sessions map[string]agentSess
 	busy     int
-	denied   rateWin // refus : 30/min
-	calls    rateWin // appels acceptés : 120/min
+	reqOwner map[string]int // demande d'accès -> UID du demandeur (voie publique)
+	denied   rateWin        // refus : 30/min
+	calls    rateWin        // appels acceptés : 120/min
 }
 
 // rateWin : fenêtre d'une minute au-delà d'un plafond, les lignes sont résumées plutôt qu'écrites une à une.
@@ -76,6 +79,15 @@ type rateWin struct {
 	start   time.Time
 	count   int
 	dropped int
+}
+
+// dropAgentSessions oublie des sessions agent révoquées (suppression d'un secret) : la place est libérée.
+func (k *Core) dropAgentSessions(ids []string) {
+	k.as.mu.Lock()
+	for _, id := range ids {
+		delete(k.as.sessions, id)
+	}
+	k.as.mu.Unlock()
 }
 
 func (k *Core) acquireAgentSlot() bool {
@@ -134,7 +146,16 @@ func (k *Core) agentSession(req RunReq, peer Peer) (RunResp, error) {
 		}
 	}
 	full := len(k.as.sessions) >= maxAgentSessions
+	mine := 0
+	for _, as := range k.as.sessions {
+		if peer.OK && as.peer.OK && as.peer.UID == peer.UID {
+			mine++
+		}
+	}
 	k.as.mu.Unlock()
+	if peer.OK && mine >= maxAgentPerUID {
+		return out, fmt.Errorf("trop de sessions ouvertes par cet utilisateur (%d au plus)", maxAgentPerUID)
+	}
 	if full {
 		return out, fmt.Errorf("trop de sessions agent ouvertes (%d au plus) : fermez-en une", maxAgentSessions)
 	}
@@ -201,7 +222,7 @@ func (k *Core) AgentEndSession(id string) bool { return k.agentEnd(id, Peer{}) }
 func (k *Core) agentEnd(id string, peer Peer) bool {
 	k.as.mu.Lock()
 	as, ok := k.as.sessions[id]
-	if ok && as.peer.OK && peer.OK && as.peer.UID != peer.UID {
+	if ok && as.peer.OK && (!peer.OK || as.peer.UID != peer.UID) {
 		ok = false // une session ne se ferme que par l'utilisateur qui l'a ouverte
 	}
 	if ok {
