@@ -9,7 +9,9 @@ import (
 	"errors"
 	"github.com/agentproto/consigne/internal/audit"
 	"github.com/agentproto/consigne/internal/ca"
+	"github.com/agentproto/consigne/internal/cdp"
 	"github.com/agentproto/consigne/internal/engine"
+	"github.com/agentproto/consigne/internal/execx"
 	"github.com/agentproto/consigne/internal/faketoken"
 	"github.com/agentproto/consigne/internal/model"
 	"github.com/agentproto/consigne/internal/profiles"
@@ -171,7 +173,7 @@ func (k *Core) rebuildLocked() error {
 		if strings.HasPrefix(o, "http://") {
 			sch = "http"
 		}
-		routes[strings.ToLower(m.Name)] = engine.Route{Scheme: sch, Authority: strings.TrimPrefix(strings.TrimPrefix(o, "https://"), "http://")}
+		routes[RouteKey(m.Name)] = engine.Route{Scheme: sch, Authority: strings.TrimPrefix(strings.TrimPrefix(o, "https://"), "http://")}
 	}
 	k.E.SetRoutesOnly(routes)
 	if k.c.CAKey != nil && k.E.CA == nil {
@@ -208,17 +210,28 @@ func (k *Core) lockLocked() {
 
 func (k *Core) Unlocked() bool { k.mu.Lock(); defer k.mu.Unlock(); return k.v != nil && k.v.Unlocked() }
 
+// nameRe : nom de secret. Forme libre « service/compte/environnement » : segments séparés par « / » (aucun vide, ni « . »
+// ni « .. »), chacun en [A-Za-z0-9_.@+-] ; 128 caractères au plus. Le nom n'est jamais un chemin de fichier (le coffre
+// est un seul fichier) ni une variable d'environnement (--env est explicite) ; dans le relais, « / » devient « ~ ».
 var nameRe = func(s string) bool {
-	if s == "" || len(s) > 64 {
+	if s == "" || len(s) > 128 {
 		return false
 	}
-	for _, c := range s {
-		if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_' || c == '-') {
+	for _, seg := range strings.Split(s, "/") {
+		if seg == "" || seg == "." || seg == ".." {
 			return false
+		}
+		for _, c := range seg {
+			if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || strings.ContainsRune("_-.@+", c)) {
+				return false
+			}
 		}
 	}
 	return true
 }
+
+// RouteKey : clé de relais d'un secret (/relay/<clé>/…) : minuscules, « / » remplacé par « ~ » (absent des noms).
+func RouteKey(name string) string { return strings.ToLower(strings.ReplaceAll(name, "/", "~")) }
 
 // Add ajoute ou remplace un secret simple. value est effacée par l'appelant.
 func (k *Core) Add(name string, value []byte, rule model.Rule, env string) (string, error) {
@@ -249,6 +262,21 @@ func validOrigin(o string) error {
 	return nil
 }
 
+func checkValue(value []byte, allowShort bool) error {
+	if len(value) > 16<<10 || len(value) < 8 && !(allowShort && len(value) >= 1) {
+		if allowShort {
+			return errors.New("valeur : 1 à 16384 octets (--allow-short)")
+		}
+		return errors.New("valeur : 8 à 16384 octets (--allow-short pour une valeur plus courte)")
+	}
+	for _, b := range value {
+		if b == '\r' || b == '\n' || b == 0 {
+			return errors.New("valeur : CR, LF et NUL interdits")
+		}
+	}
+	return nil
+}
+
 // AddOpts ajoute ou remplace un secret, simple ou composé (profil à signature : valeur « partie1:partie2[:partie3] »).
 func (k *Core) AddOpts(name string, value []byte, rule model.Rule, o AddOpts) (model.SecretMeta, error) {
 	k.mu.Lock()
@@ -258,32 +286,28 @@ func (k *Core) AddOpts(name string, value []byte, rule model.Rule, o AddOpts) (m
 		return none, errors.New("coffre verrouillé")
 	}
 	if !nameRe(name) {
-		return none, errors.New("nom invalide ([A-Za-z0-9_-], 64 max)")
+		return none, errors.New("nom invalide (segments [A-Za-z0-9_.@+-] séparés par « / », 128 max ; ex. stripe/acme/test)")
 	}
-	if len(value) < 8 || len(value) > 16<<10 {
-		return none, errors.New("valeur : 8 à 16384 octets")
-	}
-	for _, b := range value {
-		if b == '\r' || b == '\n' || b == 0 {
-			return none, errors.New("valeur : CR, LF et NUL interdits")
-		}
+	if err := checkValue(value, rule.AllowShort); err != nil {
+		return none, err
 	}
 	var prof *profiles.Profile
 	if o.Profile != "" {
-		p, ok := profiles.Get(o.Profile)
+		p, ok := profiles.GetIn(k.Dir, o.Profile)
 		if !ok {
 			return none, errors.New("profil inconnu : " + o.Profile)
 		}
 		prof = &p
 	}
+	return k.putLocked(name, value, rule, o, prof, "secret ajouté")
+}
+
+// putLocked : crée ou remplace le secret (k.mu tenu, coffre déverrouillé, nom et valeur déjà vérifiés).
+func (k *Core) putLocked(name string, value []byte, rule model.Rule, o AddOpts, prof *profiles.Profile, what string) (model.SecretMeta, error) {
+	var none model.SecretMeta
 	signed := prof != nil && prof.Sign != ""
-	if len(rule.AllowedOrigins) == 0 || (len(rule.Locations) == 0 && !signed) {
-		return none, errors.New("règle : au moins une origine et un emplacement")
-	}
-	for _, og := range rule.AllowedOrigins {
-		if err := validOrigin(og); err != nil {
-			return none, err
-		}
+	if err := checkRule(rule, signed); err != nil {
+		return none, err
 	}
 	if rule.MaxOccurrences == 0 {
 		rule.MaxOccurrences = 1
@@ -305,7 +329,7 @@ func (k *Core) AddOpts(name string, value []byte, rule model.Rule, o AddOpts) (m
 		}
 		for i := 0; i < n; i++ {
 			pv := model.PartBytes(value, i)
-			if len(pv) < 8 {
+			if len(pv) < 8 && !rule.AllowShort {
 				return none, errors.New("valeur : la partie « " + prof.Parts[i].Name + " » est vide ou trop courte (8 caractères minimum)")
 			}
 			var hints []string
@@ -340,7 +364,10 @@ func (k *Core) AddOpts(name string, value []byte, rule model.Rule, o AddOpts) (m
 	if err := k.v.Save(k.c); err != nil {
 		return none, err
 	}
-	reason := "secret ajouté"
+	reason := what
+	if rule.AllowShort && len(value) < 8 {
+		reason += " (valeur courte, --allow-short)"
+	}
 	if meta.Profile != "" {
 		reason += " (profil " + meta.Profile + ")"
 	}
@@ -348,11 +375,279 @@ func (k *Core) AddOpts(name string, value []byte, rule model.Rule, o AddOpts) (m
 	return meta, k.rebuildLocked()
 }
 
+// checkRule valide une règle (origines, emplacements) pour un secret ; signed : secret à re-signature (pas d'emplacement).
+func checkRule(rule model.Rule, signed bool) error {
+	if len(rule.AllowedOrigins) == 0 || (len(rule.Locations) == 0 && !signed) {
+		return errors.New("règle : au moins une origine et un emplacement")
+	}
+	for _, og := range rule.AllowedOrigins {
+		if err := validOrigin(og); err != nil {
+			return err
+		}
+	}
+	return checkExtras(rule)
+}
+
+// checkExtras valide les garde-fous exec et fill de la règle.
+func checkExtras(rule model.Rule) error {
+	for _, e := range rule.ExecAllow {
+		if _, _, err := execx.ParseAllow(e); err != nil {
+			return err
+		}
+	}
+	if err := cdp.ValidHosts(rule.FillAllowHosts); err != nil {
+		return err
+	}
+	for _, c := range rule.FillCDP {
+		if _, _, err := cdp.ParseEndpoint(c); err != nil {
+			return err
+		}
+	}
+	return cdp.ValidFieldTypes(rule.FillFieldTypes)
+}
+
+func added(old, new []string) []string {
+	var out []string
+	for _, n := range new {
+		found := false
+		for _, o := range old {
+			if o == n {
+				found = true
+			}
+		}
+		if !found {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// Widening : ce que la nouvelle règle permet en plus de l'ancienne (origines, méthodes, chemins, emplacements,
+// exec-allow, fill, drapeaux). Vide = simple rétrécissement ou équivalent. Sans valeur, journalisable.
+func Widening(old, nu model.Rule) []string {
+	var d []string
+	if a := added(old.AllowedOrigins, nu.AllowedOrigins); len(a) > 0 {
+		d = append(d, "origines +"+strings.Join(a, ","))
+	}
+	if len(old.Methods) > 0 {
+		if len(nu.Methods) == 0 {
+			d = append(d, "méthodes : toutes")
+		} else if a := added(old.Methods, nu.Methods); len(a) > 0 {
+			d = append(d, "méthodes +"+strings.Join(a, ","))
+		}
+	}
+	if len(old.PathPrefixes) > 0 {
+		if len(nu.PathPrefixes) == 0 {
+			d = append(d, "chemins : tous")
+		} else {
+			var wider []string
+			for _, np := range nu.PathPrefixes {
+				covered := false
+				for _, op := range old.PathPrefixes {
+					if strings.HasPrefix(np, op) {
+						covered = true
+					}
+				}
+				if !covered {
+					wider = append(wider, np)
+				}
+			}
+			if len(wider) > 0 {
+				d = append(d, "chemins +"+strings.Join(wider, ","))
+			}
+		}
+	}
+	key := func(ls []model.Location) []string {
+		var o []string
+		for _, l := range ls {
+			o = append(o, l.Type+":"+l.Name+":"+l.Scheme+":"+l.User)
+		}
+		return o
+	}
+	if a := added(key(old.Locations), key(nu.Locations)); len(a) > 0 {
+		d = append(d, "emplacements +"+strings.Join(a, ","))
+	}
+	if a := added(old.ExecAllow, nu.ExecAllow); len(a) > 0 {
+		d = append(d, "exec-allow +"+strings.Join(a, ","))
+	}
+	if a := added(old.FillAllowHosts, nu.FillAllowHosts); len(a) > 0 {
+		d = append(d, "fill-allow-host +"+strings.Join(a, ","))
+	}
+	if a := added(old.FillFieldTypes, nu.FillFieldTypes); len(a) > 0 || (len(old.FillFieldTypes) > 0 && len(nu.FillFieldTypes) == 0 && len(nu.FillAllowHosts) > 0) {
+		d = append(d, "fill-field-types +"+strings.Join(a, ","))
+	}
+	if a := added(old.FillCDP, nu.FillCDP); len(a) > 0 {
+		d = append(d, "fill-cdp +"+strings.Join(a, ","))
+	}
+	for _, f := range []struct {
+		o, n bool
+		name string
+	}{{old.AllowShort, nu.AllowShort, "allow-short"}, {old.AllowPrivate, nu.AllowPrivate, "allow-private"}, {old.ExecArgv, nu.ExecArgv, "exec-argv"}, {old.FillCDPAny, nu.FillCDPAny, "fill-cdp-any"}} {
+		if !f.o && f.n {
+			d = append(d, f.name)
+		}
+	}
+	if nu.MaxOccurrences > old.MaxOccurrences && old.MaxOccurrences > 0 {
+		d = append(d, "occurrences max")
+	}
+	return d
+}
+
+// UpdateRule remplace la règle d'un secret existant. La valeur, le faux jeton et le profil ne changent pas.
+func (k *Core) UpdateRule(name string, rule model.Rule, widen bool) (model.SecretMeta, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	var none model.SecretMeta
+	if k.v == nil || !k.v.Unlocked() {
+		return none, errors.New("coffre verrouillé")
+	}
+	for i := range k.c.Meta.Secrets {
+		m := &k.c.Meta.Secrets[i]
+		if m.Name != name {
+			continue
+		}
+		if err := checkRule(rule, m.Sign != ""); err != nil {
+			return none, err
+		}
+		if rule.MaxOccurrences == 0 {
+			rule.MaxOccurrences = 1
+		}
+		diff := Widening(m.Rule, rule)
+		if len(diff) > 0 && !widen {
+			return none, errors.New("la modification ÉLARGIT la règle (" + strings.Join(diff, " ; ") + ") : --widen pour la confirmer")
+		}
+		m.Rule = rule
+		meta := *m
+		if err := k.v.Save(k.c); err != nil {
+			return none, err
+		}
+		if len(diff) > 0 {
+			k.E.Audit.Record(audit.Event{Result: "rule-widen", Secret: name, Reason: cleanText("élargissement : "+strings.Join(diff, " ; "), 480)})
+		} else {
+			k.E.Audit.Record(audit.Event{Result: "admin", Secret: name, Reason: "règle modifiée (sans élargissement)"})
+		}
+		return meta, k.rebuildLocked()
+	}
+	return none, errors.New("secret inconnu : " + name)
+}
+
+// Rename renomme un secret : même valeur, même règle, même faux jeton (il ne dépend pas du nom stocké). Refuse si le
+// nouveau nom existe. Les demandes d'accès en attente suivent le nouveau nom. Journalisé.
+func (k *Core) Rename(oldName, newName string) error {
+	if !nameRe(newName) {
+		return errors.New("nom invalide (segments [A-Za-z0-9_.@+-] séparés par « / », 128 max ; ex. stripe/acme/test)")
+	}
+	if oldName == newName {
+		return errors.New("ancien et nouveau noms identiques")
+	}
+	k.rs.mu.Lock() // pendant TOUT le renommage : aucune demande ne peut naître sur l'ancien nom entre-temps
+	defer k.rs.mu.Unlock()
+	k.loadReqs()
+	if err := k.renameLocked(oldName, newName); err != nil {
+		return err
+	}
+	n := 0
+	for _, r := range k.rs.list {
+		if r.Secret == oldName && r.Status == "pending" {
+			r.Secret = newName
+			n++
+		}
+	}
+	if n > 0 {
+		k.saveReqs()
+	}
+	return nil
+}
+
+func (k *Core) renameLocked(oldName, newName string) error {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.v == nil || !k.v.Unlocked() {
+		return errors.New("coffre verrouillé")
+	}
+	idx := -1
+	for i, m := range k.c.Meta.Secrets {
+		if m.Name == newName {
+			return errors.New("le secret existe déjà : " + newName)
+		}
+		if m.Name == oldName {
+			idx = i
+		}
+	}
+	if idx < 0 {
+		return errors.New("secret inconnu : " + oldName)
+	}
+	val, ok := k.c.Values[oldName]
+	if !ok {
+		return errors.New("secret sans valeur : " + oldName)
+	}
+	k.c.Meta.Secrets[idx].Name = newName
+	k.c.Values[newName] = val
+	delete(k.c.Values, oldName)
+	if err := k.v.Save(k.c); err != nil {
+		k.c.Meta.Secrets[idx].Name = oldName
+		k.c.Values[oldName] = val
+		delete(k.c.Values, newName)
+		return err
+	}
+	k.E.Audit.Record(audit.Event{Result: "admin", Secret: newName, Reason: "secret renommé (ancien nom : " + oldName + ")"})
+	return k.rebuildLocked()
+}
+
+// Rotate remplace la valeur d'un secret existant ; la règle, la variable et le profil restent. Le faux jeton est dérivé
+// du nom et de la forme de la valeur : il reste le même si la forme (longueur, préfixe) ne change pas.
+func (k *Core) Rotate(name string, value []byte) (model.SecretMeta, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	var none model.SecretMeta
+	if k.v == nil || !k.v.Unlocked() {
+		return none, errors.New("coffre verrouillé")
+	}
+	for _, m := range k.c.Meta.Secrets {
+		if m.Name != name {
+			continue
+		}
+		if err := checkValue(value, m.Rule.AllowShort); err != nil {
+			return none, err
+		}
+		var prof *profiles.Profile
+		if m.Profile != "" {
+			if p, ok := profiles.GetIn(k.Dir, m.Profile); ok && p.Sign == m.Sign {
+				prof = &p
+			}
+		}
+		if m.Sign != "" && (prof == nil || len(prof.Parts) < len(m.Parts)) { // profil disparu ou modifié : on se fie aux parties stockées
+			prof = &profiles.Profile{Name: m.Profile, Sign: m.Sign}
+			for _, pt := range m.Parts {
+				prof.Parts = append(prof.Parts, profiles.PartDef{Name: pt.Name, Env: pt.EnvVar})
+			}
+		}
+		if m.Sign == "" && prof == nil && m.Profile != "" {
+			prof = &profiles.Profile{Name: m.Profile, Env: m.EnvVar}
+		}
+		return k.putLocked(name, value, m.Rule, AddOpts{Env: m.EnvVar, Profile: m.Profile}, prof, "valeur remplacée (rotation)")
+	}
+	return none, errors.New("secret inconnu : " + name)
+}
+
 func (k *Core) Remove(name string) error {
+	k.rs.mu.Lock() // ordre des verrous : demandes puis coffre
+	defer k.rs.mu.Unlock()
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	if k.v == nil {
 		return errors.New("coffre verrouillé")
+	}
+	k.loadReqs()
+	nreq := 0
+	for _, r := range k.rs.list { // une demande en attente ne doit pas s'appliquer plus tard à un NOUVEAU secret de même nom
+		if r.Secret == name && r.Status == "pending" {
+			r.Status, r.Note, r.Decided = "denied", "secret supprimé", time.Now().UTC().Format(time.RFC3339)
+			nreq++
+		}
+	}
+	if nreq > 0 {
+		k.saveReqs()
 	}
 	var keep []model.SecretMeta
 	for _, m := range k.c.Meta.Secrets {
@@ -415,13 +710,21 @@ func (k *Core) ImportOpts(name, sealed string, rule model.Rule, o AddOpts) (stri
 }
 
 // List : métadonnées publiques (jamais de valeur).
-func (k *Core) List() []model.SecretMeta {
+func (k *Core) List() []model.SecretMeta { return k.ListPrefix("") }
+
+// ListPrefix : métadonnées publiques des secrets dont le nom commence par prefix (« stripe/ »).
+func (k *Core) ListPrefix(prefix string) []model.SecretMeta {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	if k.c == nil {
 		return nil
 	}
-	out := append([]model.SecretMeta(nil), k.c.Meta.Secrets...)
+	var out []model.SecretMeta
+	for _, m := range k.c.Meta.Secrets {
+		if strings.HasPrefix(m.Name, prefix) {
+			out = append(out, m)
+		}
+	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
 }
@@ -473,7 +776,80 @@ func (k *Core) Handler() http.Handler {
 		k.Lock()
 		writeJSON(w, 200, map[string]any{"locked": true})
 	})
-	mux.HandleFunc("GET /v1/secrets", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, k.List()) })
+	mux.HandleFunc("GET /v1/secrets", func(w http.ResponseWriter, r *http.Request) {
+		out := k.ListPrefix(r.URL.Query().Get("prefix"))
+		if out == nil {
+			out = []model.SecretMeta{}
+		}
+		writeJSON(w, 200, out)
+	})
+	mux.HandleFunc("PUT /v1/secrets/{name}/rule", func(w http.ResponseWriter, r *http.Request) {
+		var rule model.Rule
+		raw, _ := base64.StdEncoding.DecodeString(r.Header.Get("X-Rule"))
+		if err := json.Unmarshal(raw, &rule); err != nil {
+			writeJSON(w, 400, map[string]string{"error": "règle illisible"})
+			return
+		}
+		m, err := k.UpdateRule(r.PathValue("name"), rule, r.URL.Query().Get("widen") == "1")
+		if err != nil {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"name": m.Name, "rule": m.Rule})
+	})
+	mux.HandleFunc("POST /v1/secrets/{name}/rename", func(w http.ResponseWriter, r *http.Request) {
+		to := r.URL.Query().Get("to")
+		if err := k.Rename(r.PathValue("name"), to); err != nil {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]string{"name": to, "was": r.PathValue("name")})
+	})
+	mux.HandleFunc("POST /v1/audit-note", func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(io.LimitReader(r.Body, 512))
+		if len(b) == 0 {
+			writeJSON(w, 400, map[string]string{"error": "note vide"})
+			return
+		}
+		k.E.Audit.Record(audit.Event{Result: "admin", Reason: cleanText(string(b), 300)})
+		writeJSON(w, 200, map[string]bool{"ok": true})
+	})
+	mux.HandleFunc("POST /v1/exec", func(w http.ResponseWriter, r *http.Request) {
+		var req ExecReq
+		if json.NewDecoder(io.LimitReader(r.Body, 256<<10)).Decode(&req) != nil {
+			writeJSON(w, 400, map[string]string{"error": "requête illisible"})
+			return
+		}
+		resp, err := k.Exec(req)
+		if err != nil {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, resp)
+	})
+	mux.HandleFunc("POST /v1/fill", func(w http.ResponseWriter, r *http.Request) {
+		var req FillReq
+		if json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req) != nil {
+			writeJSON(w, 400, map[string]string{"error": "requête illisible"})
+			return
+		}
+		resp, err := k.Fill(req)
+		if err != nil {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, resp)
+	})
+	mux.HandleFunc("POST /v1/secrets/{name}/rotate", func(w http.ResponseWriter, r *http.Request) {
+		val := readLimited(r.Body, 16<<10)
+		defer val.Wipe()
+		m, err := k.Rotate(r.PathValue("name"), val.Bytes())
+		if err != nil {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"name": m.Name, "fake": m.Fake, "parts": m.Parts})
+	})
 	mux.HandleFunc("POST /v1/secrets/{name}", func(w http.ResponseWriter, r *http.Request) {
 		var rule model.Rule
 		raw, _ := base64.StdEncoding.DecodeString(r.Header.Get("X-Rule"))

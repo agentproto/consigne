@@ -15,14 +15,14 @@ import (
 	"strings"
 )
 
-func listProfiles(asJSON bool) {
-	all := profiles.All()
+func listProfiles(dir string, asJSON bool) {
+	all := profiles.AllIn(dir)
 	if asJSON {
 		b, _ := json.MarshalIndent(all, "", "  ")
 		fmt.Println(string(b))
 		return
 	}
-	rows := [][]string{{"PROFIL", "ORIGINES", "MÉTHODES", "EMPLACEMENT / SIGNATURE", "VARIABLE(S)"}}
+	rows := [][]string{{"PROFIL", "SOURCE", "ORIGINES", "MÉTHODES", "EMPLACEMENT / SIGNATURE", "VARIABLE(S)"}}
 	for _, p := range all {
 		meth := strings.Join(p.Methods, "+")
 		where := ""
@@ -40,7 +40,7 @@ func listProfiles(asJSON bool) {
 		if len(p.PathPrefixes) > 0 {
 			meth += " " + strings.Join(p.PathPrefixes, ",")
 		}
-		rows = append(rows, []string{p.Name, strings.Join(p.Origins, ","), meth, strings.TrimSpace(where), strings.TrimSpace(vars)})
+		rows = append(rows, []string{p.Name, p.Source, strings.Join(p.Origins, ","), meth, strings.TrimSpace(where), strings.TrimSpace(vars)})
 	}
 	table(rows)
 	fmt.Println("\nconsigne add NOM --profile PROFIL      (--allow-write lève la limite des méthodes ; --read-only = GET/HEAD)")

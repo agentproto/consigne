@@ -28,9 +28,11 @@ type Server struct {
 	Backend Backend
 	Version string
 	Log     io.Writer // diagnostics (jamais de valeur) ; peut être nil
-	mu      sync.Mutex
-	client  string
-	inited  bool
+	// StateDir : dossier d'état, pour fusionner les profils utilisateur (profiles.d) au catalogue ; vide = intégrés seuls.
+	StateDir string
+	mu       sync.Mutex
+	client   string
+	inited   bool
 }
 
 type rpcReq struct {
@@ -273,10 +275,11 @@ func (s *Server) call(r rpcReq) any {
 			Signature string   `json:"signature,omitempty"`
 			Env       []string `json:"env_vars"`
 			Note      string   `json:"note"`
+			Source    string   `json:"source"`
 		}
 		var out []pv
-		for _, x := range profiles.All() {
-			v := pv{x.Name, x.Title, x.Origins, x.Methods, x.PathPrefixes, x.Sign, nil, x.Note}
+		for _, x := range profiles.AllIn(s.StateDir) {
+			v := pv{x.Name, x.Title, x.Origins, x.Methods, x.PathPrefixes, x.Sign, nil, x.Note, x.Source}
 			if x.Env != "" {
 				v.Env = []string{x.Env}
 			}

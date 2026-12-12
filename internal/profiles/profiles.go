@@ -7,6 +7,12 @@ import (
 	"sort"
 )
 
+// Sources d'un profil.
+const (
+	SourceBuiltin = "builtin"
+	SourceUser    = "user"
+)
+
 // PartDef décrit une partie d'un secret composé (profils à signature).
 type PartDef struct {
 	Name       string `json:"name"`
@@ -29,6 +35,7 @@ type Profile struct {
 	Sign         string           `json:"sign,omitempty"`          // model.SignAWS | model.SignOVH
 	Parts        []PartDef        `json:"parts,omitempty"`
 	Note         string           `json:"note"`
+	Source       string           `json:"source,omitempty"` // builtin | user (renseigné par All/Get, jamais stocké)
 }
 
 var ro = []string{"GET", "HEAD"}
@@ -66,21 +73,67 @@ var catalog = []Profile{
 		Note: "le courtier recalcule la signature SigV4 (HMAC-SHA256) avec la vraie clé ; l'agent signe avec de fausses clés ; GET/HEAD par défaut (--allow-write ou --method POST pour les API en POST) ; corps aws-chunked non pris en charge ; stdin : 2 ou 3 lignes"},
 }
 
-// All : les profils, dans l'ordre du catalogue.
-func All() []Profile { return append([]Profile(nil), catalog...) }
+// Builtin : le catalogue intégré, dans l'ordre du catalogue.
+func Builtin() []Profile {
+	out := make([]Profile, len(catalog))
+	for i, p := range catalog {
+		p.Source = SourceBuiltin
+		out[i] = p
+	}
+	return out
+}
 
-// Names : noms triés.
-func Names() []string {
+// All : le catalogue intégré (sans profils utilisateur ; voir AllIn).
+func All() []Profile { return Builtin() }
+
+// Names : noms triés du catalogue intégré.
+func Names() []string { return NamesIn("") }
+
+// Get : un profil du catalogue intégré (voir GetIn pour la fusion avec les profils utilisateur).
+func Get(name string) (Profile, bool) {
+	for _, p := range Builtin() {
+		if p.Name == name {
+			return p, true
+		}
+	}
+	return Profile{}, false
+}
+
+// AllIn : catalogue intégré fusionné avec les profils utilisateur du dossier d'état dir ; un profil utilisateur de même
+// nom remplace l'intégré (à sa place). Les fichiers illisibles ou invalides sont ignorés (jamais un échec d'ajout).
+func AllIn(dir string) []Profile {
+	out := Builtin()
+	if dir == "" {
+		return out
+	}
+	us, _ := ListUser(dir)
+	idx := map[string]int{}
+	for i, p := range out {
+		idx[p.Name] = i
+	}
+	for _, u := range us {
+		if i, ok := idx[u.Name]; ok {
+			out[i] = u
+		} else {
+			out = append(out, u)
+		}
+	}
+	return out
+}
+
+// NamesIn : noms triés du catalogue fusionné.
+func NamesIn(dir string) []string {
 	var n []string
-	for _, p := range catalog {
+	for _, p := range AllIn(dir) {
 		n = append(n, p.Name)
 	}
 	sort.Strings(n)
 	return n
 }
 
-func Get(name string) (Profile, bool) {
-	for _, p := range catalog {
+// GetIn : un profil du catalogue fusionné.
+func GetIn(dir, name string) (Profile, bool) {
+	for _, p := range AllIn(dir) {
 		if p.Name == name {
 			return p, true
 		}

@@ -1,0 +1,562 @@
+package main
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+
+	"github.com/agentproto/consigne/internal/execx"
+	"github.com/agentproto/consigne/internal/model"
+	"github.com/agentproto/consigne/internal/profiles"
+)
+
+// ---------- consigne profile … : profils fournisseurs utilisateur (<état>/profiles.d/NOM.json) ----------
+
+const profileUsage = `profile create NOM --origin https://hôte [--origin …] [--method M…] [--path-prefix /p/…]
+                   [--location header:NOM:SCHÉMA[:UTILISATEUR]] [--env VAR] [--fake-prefix P…] [--title T] [--note T]
+profile list [--json]            profile show NOM [--json]
+profile update NOM [mêmes options]   remplace les champs fournis (--clear-path-prefix, --clear-env les vident)
+profile rm NOM [--force]         refuse un profil purement intégré ; refuse si un secret l'utilise (sauf --force)
+`
+
+func profileCmd(args []string) {
+	if len(args) == 0 {
+		fmt.Fprint(os.Stderr, profileUsage)
+		os.Exit(2)
+	}
+	sub, rest := args[0], args[1:]
+	fields := spec{strs: []string{"env", "title", "note"}, multis: []string{"origin", "method", "path-prefix", "location", "fake-prefix"}, bools: []string{"json"}}
+	switch sub {
+	case "list", "ls":
+		p := parse("profile list", rest, spec{bools: []string{"json"}})
+		listProfiles(p.dir(), p.wantJSON())
+	case "show":
+		p := parse("profile show", rest, spec{bools: []string{"json"}})
+		if len(p.pos) != 1 {
+			die(errors.New("profile show NOM"))
+		}
+		pr, ok := profiles.GetIn(p.dir(), p.pos[0])
+		if !ok {
+			die(fmt.Errorf("profil inconnu %q (consigne profiles)", p.pos[0]))
+		}
+		_, builtin := profiles.Get(pr.Name)
+		if p.wantJSON() {
+			out := struct {
+				profiles.Profile
+				OverridesBuiltin bool `json:"overrides_builtin,omitempty"`
+			}{pr, builtin && pr.Source == profiles.SourceUser}
+			b, _ := json.MarshalIndent(out, "", "  ")
+			fmt.Println(string(b))
+			return
+		}
+		showProfile(pr, builtin)
+	case "create":
+		fields.bools = append(fields.bools, "override-builtin")
+		p := parse("profile create", rest, fields)
+		if len(p.pos) != 1 {
+			die(errors.New("profile create NOM --origin https://hôte [options]"))
+		}
+		dir, name := p.dir(), p.pos[0]
+		if _, err := profiles.LoadUser(dir, name); err == nil {
+			die(fmt.Errorf("le profil %q existe déjà (consigne profile update %s …)", name, name))
+		}
+		pr := profiles.Profile{Name: name, Methods: []string{"GET", "HEAD", "OPTIONS"}}
+		applyProfileFlags(&pr, p, false)
+		if len(pr.Locations) == 0 {
+			pr.Locations = []model.Location{{Type: "header", Name: "authorization", Scheme: "bearer"}}
+		}
+		if _, builtin := profiles.Get(name); builtin {
+			if !p.b["override-builtin"] {
+				die(fmt.Errorf("%q est un profil intégré : --override-builtin pour le surcharger (journalisé ; profile rm retire la surcharge)", name))
+			}
+			auditNote(dir, "profil intégré "+name+" surchargé par un profil utilisateur (origines : "+strings.Join(pr.Origins, ",")+")")
+		}
+		saveProfile(dir, pr)
+		fmt.Printf("profil %s créé (%s)\n  consigne add NOM --profile %s\n", name, profiles.Dir(dir), name)
+	case "update":
+		p := parse("profile update", rest, withBools(fields, "clear-path-prefix", "clear-env", "override-builtin"))
+		if len(p.pos) != 1 {
+			die(errors.New("profile update NOM [options]"))
+		}
+		dir, name := p.dir(), p.pos[0]
+		pr, err := profiles.LoadUser(dir, name)
+		if errors.Is(err, profiles.ErrNotFound) {
+			b, ok := profiles.Get(name) // surcharge d'un profil intégré : on part de sa copie
+			if !ok {
+				die(fmt.Errorf("profil inconnu %q (consigne profiles)", name))
+			}
+			if !p.b["override-builtin"] {
+				die(fmt.Errorf("%q est un profil intégré : --override-builtin pour en créer une surcharge utilisateur (journalisé)", name))
+			}
+			pr = b
+			defer auditNote(dir, "profil intégré "+name+" surchargé par un profil utilisateur")
+		} else if err != nil {
+			die(err)
+		}
+		if !changesAnything(p) {
+			die(errors.New("profile update : aucune option à appliquer"))
+		}
+		if pr.Sign != "" && (len(p.m["location"]) > 0 || p.s["env"] != "" || len(p.m["fake-prefix"]) > 0 || p.b["clear-env"]) {
+			die(errors.New("profil à signature : --location, --env et --fake-prefix sans objet (seuls origines, méthodes, chemins, titre et note changent)"))
+		}
+		applyProfileFlags(&pr, p, true)
+		saveProfile(dir, pr)
+		fmt.Printf("profil %s mis à jour (les secrets déjà créés gardent leur règle : consigne update NOM …)\n", name)
+	case "rm", "remove", "delete":
+		p := parse("profile rm", rest, spec{bools: []string{"force", "json"}})
+		if len(p.pos) != 1 {
+			die(errors.New("profile rm NOM [--force]"))
+		}
+		dir, name := p.dir(), p.pos[0]
+		if _, err := profiles.LoadUser(dir, name); errors.Is(err, profiles.ErrNotFound) {
+			if _, ok := profiles.Get(name); ok {
+				die(fmt.Errorf("%q est un profil intégré : il ne se supprime pas", name))
+			}
+			die(fmt.Errorf("profil inconnu %q", name))
+		}
+		if users, err := secretsUsing(dir, name); err != nil && !p.b["force"] {
+			die(fmt.Errorf("impossible de vérifier les secrets qui l'utilisent (%v) ; --force pour supprimer quand même", err))
+		} else if len(users) > 0 && !p.b["force"] {
+			die(fmt.Errorf("profil utilisé par : %s ; --force pour supprimer quand même (les secrets gardent leur règle)", strings.Join(users, ", ")))
+		}
+		if err := profiles.RemoveUser(dir, name); err != nil {
+			die(err)
+		}
+		if _, ok := profiles.Get(name); ok {
+			fmt.Printf("surcharge du profil %s supprimée : le profil intégré redevient actif\n", name)
+		} else {
+			fmt.Printf("profil %s supprimé\n", name)
+		}
+	default:
+		fmt.Fprintf(os.Stderr, "profile : sous-commande inconnue %q\n\n%s", sub, profileUsage)
+		os.Exit(2)
+	}
+}
+
+// auditNote consigne au journal chaîné (via le démon, s'il tourne) un geste sur les profils ; sans démon : avertissement.
+func auditNote(dir, note string) {
+	if c, _ := callRaw(dir, "POST", "/v1/audit-note", nil, []byte("profil : "+note), false); c != 200 {
+		fmt.Fprintln(os.Stderr, "consigne : démon injoignable ou verrouillé, geste non journalisé :", note)
+	}
+}
+
+func withBools(s spec, b ...string) spec {
+	s.bools = append(append([]string(nil), s.bools...), b...)
+	return s
+}
+
+func changesAnything(p *parsed) bool {
+	for _, k := range []string{"origin", "method", "path-prefix", "location", "fake-prefix"} {
+		if len(p.m[k]) > 0 {
+			return true
+		}
+	}
+	for _, k := range []string{"env", "title", "note"} {
+		if _, ok := p.s[k]; ok {
+			return true
+		}
+	}
+	return p.b["clear-path-prefix"] || p.b["clear-env"]
+}
+
+// applyProfileFlags remplace les champs fournis. Le nom du profil ne change jamais.
+func applyProfileFlags(pr *profiles.Profile, p *parsed, update bool) {
+	if v := p.m["origin"]; len(v) > 0 {
+		pr.Origins = v
+	}
+	if v := p.m["method"]; len(v) > 0 {
+		pr.Methods = nil
+		for _, m := range v {
+			pr.Methods = append(pr.Methods, strings.ToUpper(m))
+		}
+	}
+	if v := p.m["path-prefix"]; len(v) > 0 {
+		pr.PathPrefixes = v
+	}
+	if p.b["clear-path-prefix"] {
+		pr.PathPrefixes = nil
+	}
+	if v := p.m["location"]; len(v) > 0 {
+		pr.Locations = parseLocations(v)
+	}
+	if v, ok := p.s["env"]; ok {
+		pr.Env = v
+	}
+	if p.b["clear-env"] {
+		pr.Env = ""
+	}
+	if v := p.m["fake-prefix"]; len(v) > 0 {
+		pr.FakePrefixes = v
+	}
+	if v, ok := p.s["title"]; ok {
+		pr.Title = v
+	}
+	if v, ok := p.s["note"]; ok {
+		pr.Note = v
+	}
+	if pr.Title == "" {
+		pr.Title = pr.Name
+	}
+	pr.Source = ""
+}
+
+func saveProfile(dir string, pr profiles.Profile) {
+	if err := profiles.SaveUser(dir, pr); err != nil {
+		die(err)
+	}
+}
+
+func showProfile(p profiles.Profile, builtin bool) {
+	src := p.Source
+	if builtin && p.Source == profiles.SourceUser {
+		src += " (surcharge le profil intégré)"
+	}
+	fmt.Printf("profil    : %s  [%s]\ntitre     : %s\norigines  : %s\nméthodes  : %s\n", p.Name, src, p.Title, strings.Join(p.Origins, ", "), orDash(strings.Join(p.Methods, ", ")))
+	fmt.Printf("chemins   : %s\n", orDash(strings.Join(p.PathPrefixes, ", ")))
+	var locs []string
+	for _, l := range p.Locations {
+		s := "header:" + l.Name + ":" + l.Scheme
+		if l.User != "" {
+			s += ":" + l.User
+		}
+		locs = append(locs, s)
+	}
+	if p.Sign != "" {
+		locs = append(locs, "re-signature "+p.Sign)
+	}
+	fmt.Printf("emplacement : %s\n", orDash(strings.Join(locs, ", ")))
+	env := p.Env
+	for _, d := range p.Parts {
+		env += " $" + d.Env
+	}
+	fmt.Printf("variable  : %s\npréfixes du faux jeton : %s\nnote      : %s\n", orDash(strings.TrimSpace(env)), orDash(strings.Join(p.FakePrefixes, ", ")), orDash(p.Note))
+}
+
+func orDash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
+}
+
+// secretsUsing : noms des secrets créés avec ce profil (démon déverrouillé requis).
+func secretsUsing(dir, profile string) ([]string, error) {
+	c, b := callQuiet(dir, "GET", "/v1/status")
+	if c != 200 {
+		return nil, errors.New("démon injoignable")
+	}
+	var st struct{ Locked bool }
+	json.Unmarshal(b, &st)
+	if st.Locked {
+		return nil, errors.New("coffre verrouillé")
+	}
+	ms, err := fetchSecrets(dir, "")
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, m := range ms {
+		if m.Profile == profile {
+			out = append(out, m.Name)
+		}
+	}
+	return out, nil
+}
+
+func fetchSecrets(dir, prefix string) ([]model.SecretMeta, error) {
+	c, b := callQuiet(dir, "GET", "/v1/secrets?prefix="+url.QueryEscape(prefix))
+	if c != 200 {
+		return nil, fmt.Errorf("HTTP %d", c)
+	}
+	var ms []model.SecretMeta
+	if err := json.Unmarshal(b, &ms); err != nil {
+		return nil, err
+	}
+	return ms, nil
+}
+
+func findSecret(dir, name string) model.SecretMeta {
+	c, b := call(dir, "GET", "/v1/secrets?prefix="+url.QueryEscape(name), nil, nil)
+	if c != 200 {
+		apiErr(c, b)
+	}
+	var ms []model.SecretMeta
+	json.Unmarshal(b, &ms)
+	for _, m := range ms {
+		if m.Name == name {
+			return m
+		}
+	}
+	die(fmt.Errorf("secret inconnu : %s (consigne list)", name))
+	return model.SecretMeta{}
+}
+
+// ---------- consigne update NOM : modifie la règle d'un secret, jamais sa valeur ----------
+
+func updateSecret(p *parsed) {
+	if len(p.pos) != 1 {
+		die(errors.New("update NOM [--origin URL…] [--method M…] [--path-prefix P…] [--location header:NOM:SCHÉMA] [--user LOGIN] [--allow-write | --read-only] [--allow-private | --deny-private]"))
+	}
+	if p.b["allow-write"] && (p.b["read-only"] || len(p.m["method"]) > 0) || p.b["read-only"] && len(p.m["method"]) > 0 {
+		die(errors.New("update : --allow-write, --read-only et --method s'excluent"))
+	}
+	if p.b["allow-private"] && p.b["deny-private"] {
+		die(errors.New("update : --allow-private et --deny-private s'excluent"))
+	}
+	dir, name := p.dir(), p.pos[0]
+	m := findSecret(dir, name)
+	rule, changed := m.Rule, false
+	if v := p.m["origin"]; len(v) > 0 {
+		rule.AllowedOrigins, changed = v, true
+	}
+	if v := p.m["path-prefix"]; len(v) > 0 {
+		rule.PathPrefixes, changed = v, true
+	}
+	if v := p.m["location"]; len(v) > 0 {
+		if m.Sign != "" {
+			die(errors.New("--location : sans objet pour un secret à signature"))
+		}
+		rule.Locations, changed = parseLocations(v), true
+	}
+	if u := p.s["user"]; u != "" {
+		rule.Locations = append([]model.Location(nil), rule.Locations...)
+		for i := range rule.Locations {
+			if s := rule.Locations[i].Scheme; s == "userraw" || s == "basic" {
+				rule.Locations[i].User = u
+			}
+		}
+		changed = true
+	}
+	switch {
+	case len(p.m["method"]) > 0:
+		rule.Methods, changed = nil, true
+		for _, x := range p.m["method"] {
+			rule.Methods = append(rule.Methods, strings.ToUpper(x))
+		}
+	case p.b["allow-write"]:
+		rule.Methods, changed = nil, true // toutes les méthodes
+	case p.b["read-only"]:
+		rule.Methods, changed = []string{"GET", "HEAD"}, true
+	}
+	if p.b["allow-short"] && p.b["deny-short"] {
+		die(errors.New("update : --allow-short et --deny-short s'excluent"))
+	}
+	if p.b["allow-short"] {
+		rule.AllowShort, changed = true, true
+	}
+	if p.b["deny-short"] {
+		rule.AllowShort, changed = false, true
+	}
+	if v := p.m["exec-allow"]; len(v) > 0 {
+		rule.ExecAllow, changed = normalizeExecAllow(v, p.b["exec-pin"]), true
+	}
+	if p.b["exec-argv"] && p.b["no-exec-argv"] || p.b["fill-cdp-any"] && p.b["no-fill-cdp-any"] {
+		die(errors.New("update : options contradictoires"))
+	}
+	if p.b["exec-argv"] || p.b["no-exec-argv"] {
+		rule.ExecArgv, changed = p.b["exec-argv"], true
+	}
+	if p.b["fill-cdp-any"] || p.b["no-fill-cdp-any"] {
+		rule.FillCDPAny, changed = p.b["fill-cdp-any"], true
+	}
+	if v := p.m["fill-cdp"]; len(v) > 0 {
+		rule.FillCDP, changed = v, true
+	}
+	if p.b["clear-exec-allow"] {
+		rule.ExecAllow, changed = nil, true
+	}
+	if v := p.m["fill-allow-host"]; len(v) > 0 {
+		rule.FillAllowHosts, changed = v, true
+	}
+	if v := p.m["fill-field-types"]; len(v) > 0 {
+		rule.FillFieldTypes, changed = v, true
+	}
+	if p.b["clear-fill"] {
+		rule.FillAllowHosts, rule.FillFieldTypes, changed = nil, nil, true
+	}
+	if p.b["allow-private"] {
+		rule.AllowPrivate, changed = true, true
+	}
+	if p.b["deny-private"] {
+		rule.AllowPrivate, changed = false, true
+	}
+	if !changed {
+		die(errors.New("update : aucune option à appliquer"))
+	}
+	rj, _ := json.Marshal(rule)
+	path := "/v1/secrets/" + url.PathEscape(name) + "/rule"
+	if p.b["widen"] {
+		path += "?widen=1"
+	}
+	c, b := call(dir, "PUT", path, map[string]string{"X-Rule": base64.StdEncoding.EncodeToString(rj)}, nil)
+	if c != 200 {
+		apiErr(c, b)
+	}
+	if p.wantJSON() {
+		fmt.Print(string(b))
+		return
+	}
+	fmt.Printf("règle de %s mise à jour (la valeur n'a pas changé)\n  origines : %s\n  droits   : %s%s\n", name, strings.Join(rule.AllowedOrigins, ", "), rightsOf(rule.Methods), extrasOf(rule))
+	if len(rule.PathPrefixes) > 0 {
+		fmt.Printf("  chemins  : %s\n", strings.Join(rule.PathPrefixes, ", "))
+	}
+}
+
+// ---------- consigne rotate NOM : nouvelle valeur sur l'entrée standard, même règle ----------
+
+func rotateSecret(p *parsed) {
+	if len(p.pos) != 1 {
+		die(errors.New("rotate NOM   (nouvelle valeur sur l'entrée standard, jamais en argument)"))
+	}
+	dir, name := p.dir(), p.pos[0]
+	m := findSecret(dir, name)
+	var prof *profiles.Profile
+	if m.Sign != "" { // secret composé : une ligne par partie
+		pr, ok := profiles.GetIn(dir, m.Profile)
+		if !ok || pr.Sign != m.Sign || len(pr.Parts) < len(m.Parts) {
+			pr = profiles.Profile{Name: m.Profile, Sign: m.Sign}
+			for _, pt := range m.Parts {
+				pr.Parts = append(pr.Parts, profiles.PartDef{Name: pt.Name, Env: pt.EnvVar, Desc: "valeur de cette partie"})
+			}
+		}
+		prof = &pr
+	}
+	val := readValue(prof)
+	c, b := call(dir, "POST", "/v1/secrets/"+url.PathEscape(name)+"/rotate", nil, val)
+	for i := range val {
+		val[i] = 0
+	}
+	if c != 200 {
+		apiErr(c, b)
+	}
+	if p.wantJSON() {
+		fmt.Print(string(b))
+		return
+	}
+	var r struct {
+		Fake  string
+		Parts []model.Part
+	}
+	json.Unmarshal(b, &r)
+	fmt.Printf("valeur de %s remplacée (règle inchangée)\n", name)
+	if len(r.Parts) == 0 {
+		fmt.Printf("  nouveau faux jeton : %s\n", r.Fake)
+	}
+}
+
+// extrasOf : mentions visibles dans « list » et « update » (valeur courte, exec, fill).
+func extrasOf(r model.Rule) string {
+	var out string
+	if r.AllowShort {
+		out += " · valeur courte permise"
+	}
+	if len(r.ExecAllow) > 0 {
+		out += " · exec"
+	}
+	if len(r.FillAllowHosts) > 0 {
+		out += " · fill"
+	}
+	return out
+}
+
+// normalizeExecAllow résout la commande de chaque entrée CMD[:ARGS] en chemin absolu (liens résolus) : la liste blanche
+// désigne un fichier précis, pas un nom du PATH.
+func normalizeExecAllow(entries []string, pin bool) []string {
+	var out []string
+	for _, e := range entries {
+		cmd, pre, _ := strings.Cut(e, ":")
+		if !filepath.IsAbs(cmd) {
+			p, err := exec.LookPath(cmd)
+			if err != nil {
+				die(fmt.Errorf("--exec-allow : commande introuvable : %s", cmd))
+			}
+			cmd, _ = filepath.Abs(p)
+		}
+		if _, _, err := execx.ParseAllow(cmd + ":" + pre); err != nil { // nom AVANT résolution (python3 -> python3.14)
+			die(err)
+		}
+		if r, err := filepath.EvalSymlinks(cmd); err == nil {
+			cmd = r
+		}
+		ne := cmd
+		if pin {
+			h, err := execx.FileSHA256(cmd)
+			if err != nil {
+				die(fmt.Errorf("--exec-pin : %v", err))
+			}
+			ne += "@sha256=" + h
+		}
+		if pre != "" {
+			ne += ":" + pre
+		}
+		if _, _, err := execx.ParseAllow(ne); err != nil {
+			die(err)
+		}
+		out = append(out, ne)
+	}
+	return out
+}
+
+// ---------- consigne exec : la valeur est substituée par le courtier, jamais vue de l'appelant ----------
+
+func execSecret(p *parsed) {
+	if !p.hasSep || len(p.rem) == 0 || len(p.pos) > 0 {
+		die(errors.New("exec --secret NOM [--secret …] [--stdin-secret NOM [--stdin-newline]] [--timeout 60s] -- COMMANDE ARGS… ({NOM} dans les arguments)"))
+	}
+	req := map[string]any{"secrets": p.m["secret"], "argv": p.rem, "stdin_secret": p.s["stdin-secret"], "stdin_newline": p.b["stdin-newline"], "timeout": p.s["timeout"]}
+	body, _ := json.Marshal(req)
+	c, b := call(p.dir(), "POST", "/v1/exec", map[string]string{"Content-Type": "application/json"}, body)
+	if c != 200 {
+		apiErr(c, b)
+	}
+	var r struct {
+		ExitCode  int    `json:"exit_code"`
+		Stdout    string `json:"stdout"`
+		Stderr    string `json:"stderr"`
+		Truncated bool   `json:"truncated"`
+	}
+	json.Unmarshal(b, &r)
+	if p.b["json"] {
+		fmt.Print(string(b))
+	} else {
+		os.Stdout.WriteString(r.Stdout)
+		os.Stderr.WriteString(r.Stderr)
+		if r.Truncated {
+			fmt.Fprintln(os.Stderr, "consigne : sortie tronquée (8 Mio)")
+		}
+	}
+	code := r.ExitCode
+	if code < 0 { // démarrage impossible (-1) ou délai dépassé (-2)
+		code = 124
+	}
+	os.Exit(code)
+}
+
+// ---------- consigne fill : écrit un secret dans un champ de la page (CDP), sans jamais le renvoyer ----------
+
+func fillSecret(p *parsed) {
+	if p.s["secret"] == "" || p.s["cdp"] == "" || p.s["selector"] == "" || len(p.pos) > 0 {
+		die(errors.New("fill --secret NOM --cdp http://127.0.0.1:PORT --selector 'input[type=password]' [--page-url-prefix URL]"))
+	}
+	body, _ := json.Marshal(map[string]string{"secret": p.s["secret"], "cdp": p.s["cdp"], "selector": p.s["selector"], "page_url_prefix": p.s["page-url-prefix"]})
+	c, b := call(p.dir(), "POST", "/v1/fill", map[string]string{"Content-Type": "application/json"}, body)
+	if c != 200 {
+		apiErr(c, b)
+	}
+	if p.wantJSON() {
+		fmt.Print(string(b))
+		return
+	}
+	var r struct {
+		Origin string `json:"origin"`
+		Type   string `json:"field_type"`
+	}
+	json.Unmarshal(b, &r)
+	fmt.Printf("champ %s rempli sur %s (valeur non affichée, non relue)\n", r.Type, r.Origin)
+}
