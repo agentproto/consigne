@@ -7,8 +7,11 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 
+	"github.com/agentproto/consigne/internal/execx"
 	"github.com/agentproto/consigne/internal/model"
 	"github.com/agentproto/consigne/internal/profiles"
 )
@@ -327,6 +330,30 @@ func updateSecret(p *parsed) {
 	case p.b["read-only"]:
 		rule.Methods, changed = []string{"GET", "HEAD"}, true
 	}
+	if p.b["allow-short"] && p.b["deny-short"] {
+		die(errors.New("update : --allow-short et --deny-short s'excluent"))
+	}
+	if p.b["allow-short"] {
+		rule.AllowShort, changed = true, true
+	}
+	if p.b["deny-short"] {
+		rule.AllowShort, changed = false, true
+	}
+	if v := p.m["exec-allow"]; len(v) > 0 {
+		rule.ExecAllow, changed = normalizeExecAllow(v), true
+	}
+	if p.b["clear-exec-allow"] {
+		rule.ExecAllow, changed = nil, true
+	}
+	if v := p.m["fill-allow-host"]; len(v) > 0 {
+		rule.FillAllowHosts, changed = v, true
+	}
+	if v := p.m["fill-field-types"]; len(v) > 0 {
+		rule.FillFieldTypes, changed = v, true
+	}
+	if p.b["clear-fill"] {
+		rule.FillAllowHosts, rule.FillFieldTypes, changed = nil, nil, true
+	}
 	if p.b["allow-private"] {
 		rule.AllowPrivate, changed = true, true
 	}
@@ -345,7 +372,7 @@ func updateSecret(p *parsed) {
 		fmt.Print(string(b))
 		return
 	}
-	fmt.Printf("règle de %s mise à jour (la valeur n'a pas changé)\n  origines : %s\n  droits   : %s\n", name, strings.Join(rule.AllowedOrigins, ", "), rightsOf(rule.Methods))
+	fmt.Printf("règle de %s mise à jour (la valeur n'a pas changé)\n  origines : %s\n  droits   : %s%s\n", name, strings.Join(rule.AllowedOrigins, ", "), rightsOf(rule.Methods), extrasOf(rule))
 	if len(rule.PathPrefixes) > 0 {
 		fmt.Printf("  chemins  : %s\n", strings.Join(rule.PathPrefixes, ", "))
 	}
@@ -391,4 +418,105 @@ func rotateSecret(p *parsed) {
 	if len(r.Parts) == 0 {
 		fmt.Printf("  nouveau faux jeton : %s\n", r.Fake)
 	}
+}
+
+// extrasOf : mentions visibles dans « list » et « update » (valeur courte, exec, fill).
+func extrasOf(r model.Rule) string {
+	var out string
+	if r.AllowShort {
+		out += " · valeur courte permise"
+	}
+	if len(r.ExecAllow) > 0 {
+		out += " · exec"
+	}
+	if len(r.FillAllowHosts) > 0 {
+		out += " · fill"
+	}
+	return out
+}
+
+// normalizeExecAllow résout la commande de chaque entrée CMD[:ARGS] en chemin absolu (liens résolus) : la liste blanche
+// désigne un fichier précis, pas un nom du PATH.
+func normalizeExecAllow(entries []string) []string {
+	var out []string
+	for _, e := range entries {
+		cmd, pre, _ := strings.Cut(e, ":")
+		if !filepath.IsAbs(cmd) {
+			p, err := exec.LookPath(cmd)
+			if err != nil {
+				die(fmt.Errorf("--exec-allow : commande introuvable : %s", cmd))
+			}
+			cmd, _ = filepath.Abs(p)
+		}
+		if r, err := filepath.EvalSymlinks(cmd); err == nil {
+			cmd = r
+		}
+		ne := cmd
+		if pre != "" {
+			ne += ":" + pre
+		}
+		if _, _, err := execx.ParseAllow(ne); err != nil {
+			die(err)
+		}
+		out = append(out, ne)
+	}
+	return out
+}
+
+// ---------- consigne exec : la valeur est substituée par le courtier, jamais vue de l'appelant ----------
+
+func execSecret(p *parsed) {
+	if !p.hasSep || len(p.rem) == 0 || len(p.pos) > 0 {
+		die(errors.New("exec --secret NOM [--secret …] [--stdin-secret NOM [--stdin-newline]] [--timeout 60s] -- COMMANDE ARGS… ({NOM} dans les arguments)"))
+	}
+	req := map[string]any{"secrets": p.m["secret"], "argv": p.rem, "stdin_secret": p.s["stdin-secret"], "stdin_newline": p.b["stdin-newline"], "timeout": p.s["timeout"]}
+	body, _ := json.Marshal(req)
+	c, b := call(p.dir(), "POST", "/v1/exec", map[string]string{"Content-Type": "application/json"}, body)
+	if c != 200 {
+		apiErr(c, b)
+	}
+	var r struct {
+		ExitCode  int    `json:"exit_code"`
+		Stdout    string `json:"stdout"`
+		Stderr    string `json:"stderr"`
+		Truncated bool   `json:"truncated"`
+	}
+	json.Unmarshal(b, &r)
+	if p.b["json"] {
+		fmt.Print(string(b))
+	} else {
+		os.Stdout.WriteString(r.Stdout)
+		os.Stderr.WriteString(r.Stderr)
+		if r.Truncated {
+			fmt.Fprintln(os.Stderr, "consigne : sortie tronquée (8 Mio)")
+		}
+	}
+	code := r.ExitCode
+	if code < 0 { // démarrage impossible (-1) ou délai dépassé (-2)
+		code = 124
+	}
+	os.Exit(code)
+}
+
+// ---------- consigne fill : écrit un secret dans un champ de la page (CDP), sans jamais le renvoyer ----------
+
+func fillSecret(p *parsed) {
+	if p.s["secret"] == "" || p.s["cdp"] == "" || p.s["selector"] == "" || len(p.pos) > 0 {
+		die(errors.New("fill --secret NOM --cdp http://127.0.0.1:PORT --selector 'input[type=password]' [--page-url-prefix URL]"))
+	}
+	body, _ := json.Marshal(map[string]string{"secret": p.s["secret"], "cdp": p.s["cdp"], "selector": p.s["selector"], "page_url_prefix": p.s["page-url-prefix"]})
+	c, b := call(p.dir(), "POST", "/v1/fill", map[string]string{"Content-Type": "application/json"}, body)
+	if c != 200 {
+		apiErr(c, b)
+	}
+	if p.wantJSON() {
+		fmt.Print(string(b))
+		return
+	}
+	var r struct {
+		Origin string `json:"origin"`
+		Type   string `json:"field_type"`
+	}
+	json.Unmarshal(b, &r)
+	fmt.Printf("champ %s rempli sur %s (valeur non affichée, non relue)\n", r.Type, r.Origin)
 }

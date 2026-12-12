@@ -170,3 +170,46 @@ func TestRename(t *testing.T) {
 		t.Fatal("valeur de 7 octets acceptée (minimum 8)")
 	}
 }
+
+func TestAllowShort(t *testing.T) {
+	k := newCore(t)
+	if _, err := k.AddOpts("pin", []byte("1234"), rule0, AddOpts{}); err == nil || !strings.Contains(err.Error(), "--allow-short") {
+		t.Fatalf("valeur courte acceptée sans option : %v", err)
+	}
+	if _, err := k.AddOpts("pin", []byte("1234567"), rule0, AddOpts{}); err == nil {
+		t.Fatal("7 octets acceptés sans option")
+	}
+	if _, err := k.AddOpts("pin", []byte("12345678"), rule0, AddOpts{}); err != nil {
+		t.Fatalf("8 octets refusés : %v", err)
+	}
+	r := rule0
+	r.AllowShort = true
+	if _, err := k.AddOpts("pin2", nil, r, AddOpts{}); err == nil {
+		t.Fatal("valeur vide acceptée")
+	}
+	m, err := k.AddOpts("pin2", []byte("1234"), r, AddOpts{})
+	if err != nil || !m.Rule.AllowShort {
+		t.Fatalf("%+v %v", m, err)
+	}
+	if got := k.ListPrefix("pin2"); len(got) != 1 || !got[0].Rule.AllowShort {
+		t.Fatal("règle non visible dans list")
+	}
+	if !strings.Contains(logBuf.String(), "--allow-short") {
+		t.Fatalf("pas de trace au journal : %s", logBuf.String())
+	}
+	if _, err := k.Rotate("pin2", []byte("98765")); err != nil {
+		t.Fatalf("rotation courte refusée : %v", err)
+	}
+	if _, err := k.Rotate("pin", []byte("123")); err == nil {
+		t.Fatal("rotation courte acceptée sans option")
+	}
+	// retirer l'option
+	nr := r
+	nr.AllowShort = false
+	if _, err := k.UpdateRule("pin2", nr); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := k.Rotate("pin2", []byte("12")); err == nil {
+		t.Fatal("option retirée mais valeur courte acceptée")
+	}
+}

@@ -19,6 +19,15 @@ type Rule struct {
 	Locations      []Location `json:"locations"`
 	MaxOccurrences int        `json:"max_occurrences"`
 	AllowPrivate   bool       `json:"allow_private,omitempty"` // autorise une destination en adresse privée/locale
+	AllowShort     bool       `json:"allow_short,omitempty"`   // autorise une valeur de moins de 8 octets (explicite, journalisé)
+	// ExecAllow : liste blanche de « consigne exec » : « /chemin/absolu[:préfixe d'arguments séparés par des espaces] ».
+	// Vide = exec refusé pour ce secret.
+	ExecAllow []string `json:"exec_allow,omitempty"`
+	// FillAllowHosts : hôtes (hôte, hôte:port ou *.domaine) des pages où « consigne fill » peut écrire ce secret.
+	// Vide = fill refusé.
+	FillAllowHosts []string `json:"fill_allow_hosts,omitempty"`
+	// FillFieldTypes : types de champ <input> permis (défaut : password).
+	FillFieldTypes []string `json:"fill_field_types,omitempty"`
 }
 
 // Part : un élément d'un secret composé (ex. identifiant + clé secrète AWS). La valeur stockée est « partie1:partie2[:partie3] ».

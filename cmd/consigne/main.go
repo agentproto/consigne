@@ -55,6 +55,8 @@ Secrets  (la valeur se lit sur l'entrée standard, sans écho ; jamais dans les 
   list [PRÉFIXE] | rm NOM | seal-key               list stripe/ filtre par préfixe ; seal-key : clé publique à laquelle sceller les secrets à envoyer
   update   NOM [--origin URL…] [--method M…] [--path-prefix P…] [--location …] [--user LOGIN]
                [--allow-write | --read-only] [--allow-private | --deny-private]   modifie la règle, jamais la valeur
+  add ... --allow-short                            autorise une valeur de moins de 8 octets (explicite par secret, visible dans list, journalisé)
+  add/update ... --exec-allow CMD[:ARGS] --fill-allow-host H… [--fill-field-types T…]   garde-fous d'exec et de fill (voir plus bas)
   rotate   NOM                                     nouvelle valeur sur l'entrée standard ; règle et variable inchangées
   rename   ANCIEN NOUVEAU                          même valeur, règle et faux jeton ; refuse si NOUVEAU existe ; journalisé
   Les noms peuvent avoir la forme service/compte/environnement (stripe/acme/test, google/alice@example.com/password) :
@@ -64,6 +66,15 @@ Profils fournisseurs utilisateur  (<état>/profiles.d/NOM.json, 0600 ; surcharge
   profile create NOM --origin https://hôte… [--method M…] [--path-prefix P…] [--location header:NOM:SCHÉMA] [--env VAR]
                      [--fake-prefix P…] [--title T] [--note T]
   profile list | show NOM | update NOM … | rm NOM [--force]
+
+Saisie guidée (la valeur ne passe jamais par l'agent)
+  exec     --secret NOM [--secret …] [--stdin-secret NOM [--stdin-newline]] [--timeout 60s] -- COMMANDE ARGS…
+           le courtier lance la commande, remplace {NOM} dans les ARGUMENTS (jamais dans l'environnement), filtre la sortie
+           (valeur, url, base64, hex, shell → ***) et renvoie le code de sortie. Exige --exec-allow sur le secret. Limite : la
+           valeur est visible dans la table des processus (ps) pendant l'appel ; préférer --stdin-secret quand la commande le permet.
+  fill     --secret NOM --cdp http://127.0.0.1:PORT --selector 'input[type=password]' [--page-url-prefix URL]
+           écrit le secret dans un champ de la page (Chrome DevTools) si l'hôte de la page est dans --fill-allow-host du secret
+           et le champ du bon type (password par défaut). Ne relit ni n'affiche jamais la valeur.
 
 Agents
   run      [--label L] [--ttl 1h] [--open] [--allow-host H…] [--quiet] -- COMMANDE…
@@ -238,7 +249,7 @@ func main() {
 		if err := srv.Serve(os.Stdin, os.Stdout); err != nil {
 			die(err)
 		}
-	case "status", "list", "lock", "unlock", "log", "verify-log", "rm", "add", "import", "update", "rotate", "rename", "seal-key", "requests", "approve", "deny":
+	case "status", "list", "lock", "unlock", "log", "verify-log", "rm", "add", "import", "update", "rotate", "rename", "exec", "fill", "seal-key", "requests", "approve", "deny":
 		client(cmd, args)
 	case "seal-keygen":
 		parse(cmd, args, spec{})
@@ -503,6 +514,10 @@ func ruleFrom(p *parsed) (model.Rule, *profiles.Profile) {
 	}
 	rule.MaxOccurrences = 1
 	rule.AllowPrivate = p.b["allow-private"]
+	rule.AllowShort = p.b["allow-short"]
+	rule.ExecAllow = normalizeExecAllow(p.m["exec-allow"])
+	rule.FillAllowHosts = p.m["fill-allow-host"]
+	rule.FillFieldTypes = p.m["fill-field-types"]
 	return rule, prof
 }
 
@@ -565,13 +580,17 @@ func table(rows [][]string) {
 }
 
 func client(cmd string, args []string) {
-	addSpec := spec{strs: []string{"env", "sealed-file", "profile", "user"}, multis: []string{"origin", "location", "path-prefix", "method"}, bools: []string{"allow-write", "allow-private", "read-only", "json"}}
+	addSpec := spec{strs: []string{"env", "sealed-file", "profile", "user"}, multis: []string{"origin", "location", "path-prefix", "method", "exec-allow", "fill-allow-host", "fill-field-types"}, bools: []string{"allow-write", "allow-private", "read-only", "allow-short", "json"}}
 	var p *parsed
 	switch cmd {
 	case "add", "import":
 		p = parse(cmd, args, addSpec)
 	case "update":
-		p = parse(cmd, args, spec{strs: []string{"user"}, multis: []string{"origin", "location", "path-prefix", "method"}, bools: []string{"allow-write", "allow-private", "deny-private", "read-only", "json"}})
+		p = parse(cmd, args, spec{strs: []string{"user"}, multis: []string{"origin", "location", "path-prefix", "method", "exec-allow", "fill-allow-host", "fill-field-types"}, bools: []string{"allow-write", "allow-private", "deny-private", "read-only", "allow-short", "deny-short", "clear-exec-allow", "clear-fill", "json"}})
+	case "exec":
+		p = parse(cmd, args, spec{strs: []string{"stdin-secret", "timeout"}, multis: []string{"secret"}, bools: []string{"stdin-newline", "json"}})
+	case "fill":
+		p = parse(cmd, args, spec{strs: []string{"secret", "cdp", "selector", "page-url-prefix"}, bools: []string{"json"}})
 	case "unlock":
 		p = parse(cmd, args, spec{strs: []string{"passphrase-file"}})
 	case "log":
@@ -627,7 +646,7 @@ func client(cmd string, args []string) {
 		json.Unmarshal(b, &ms)
 		rows := [][]string{{"NOM", "PROFIL", "VARIABLES", "ORIGINES", "DROITS"}}
 		for _, m := range ms {
-			rights := rightsOf(m.Rule.Methods)
+			rights := rightsOf(m.Rule.Methods) + extrasOf(m.Rule)
 			vars := m.EnvVar
 			if len(m.Parts) > 0 {
 				vars = ""
@@ -743,6 +762,10 @@ func client(cmd string, args []string) {
 		fmt.Println("secret supprimé :", p.pos[0])
 	case "update":
 		updateSecret(p)
+	case "exec":
+		execSecret(p)
+	case "fill":
+		fillSecret(p)
 	case "rotate":
 		rotateSecret(p)
 	case "rename":

@@ -9,7 +9,9 @@ import (
 	"errors"
 	"github.com/agentproto/consigne/internal/audit"
 	"github.com/agentproto/consigne/internal/ca"
+	"github.com/agentproto/consigne/internal/cdp"
 	"github.com/agentproto/consigne/internal/engine"
+	"github.com/agentproto/consigne/internal/execx"
 	"github.com/agentproto/consigne/internal/faketoken"
 	"github.com/agentproto/consigne/internal/model"
 	"github.com/agentproto/consigne/internal/profiles"
@@ -260,9 +262,12 @@ func validOrigin(o string) error {
 	return nil
 }
 
-func checkValue(value []byte) error {
-	if len(value) < 8 || len(value) > 16<<10 {
-		return errors.New("valeur : 8 à 16384 octets")
+func checkValue(value []byte, allowShort bool) error {
+	if len(value) > 16<<10 || len(value) < 8 && !(allowShort && len(value) >= 1) {
+		if allowShort {
+			return errors.New("valeur : 1 à 16384 octets (--allow-short)")
+		}
+		return errors.New("valeur : 8 à 16384 octets (--allow-short pour une valeur plus courte)")
 	}
 	for _, b := range value {
 		if b == '\r' || b == '\n' || b == 0 {
@@ -283,7 +288,7 @@ func (k *Core) AddOpts(name string, value []byte, rule model.Rule, o AddOpts) (m
 	if !nameRe(name) {
 		return none, errors.New("nom invalide (segments [A-Za-z0-9_.@+-] séparés par « / », 128 max ; ex. stripe/acme/test)")
 	}
-	if err := checkValue(value); err != nil {
+	if err := checkValue(value, rule.AllowShort); err != nil {
 		return none, err
 	}
 	var prof *profiles.Profile
@@ -301,13 +306,8 @@ func (k *Core) AddOpts(name string, value []byte, rule model.Rule, o AddOpts) (m
 func (k *Core) putLocked(name string, value []byte, rule model.Rule, o AddOpts, prof *profiles.Profile, what string) (model.SecretMeta, error) {
 	var none model.SecretMeta
 	signed := prof != nil && prof.Sign != ""
-	if len(rule.AllowedOrigins) == 0 || (len(rule.Locations) == 0 && !signed) {
-		return none, errors.New("règle : au moins une origine et un emplacement")
-	}
-	for _, og := range rule.AllowedOrigins {
-		if err := validOrigin(og); err != nil {
-			return none, err
-		}
+	if err := checkRule(rule, signed); err != nil {
+		return none, err
 	}
 	if rule.MaxOccurrences == 0 {
 		rule.MaxOccurrences = 1
@@ -329,7 +329,7 @@ func (k *Core) putLocked(name string, value []byte, rule model.Rule, o AddOpts, 
 		}
 		for i := 0; i < n; i++ {
 			pv := model.PartBytes(value, i)
-			if len(pv) < 8 {
+			if len(pv) < 8 && !rule.AllowShort {
 				return none, errors.New("valeur : la partie « " + prof.Parts[i].Name + " » est vide ou trop courte (8 caractères minimum)")
 			}
 			var hints []string
@@ -365,6 +365,9 @@ func (k *Core) putLocked(name string, value []byte, rule model.Rule, o AddOpts, 
 		return none, err
 	}
 	reason := what
+	if rule.AllowShort && len(value) < 8 {
+		reason += " (valeur courte, --allow-short)"
+	}
 	if meta.Profile != "" {
 		reason += " (profil " + meta.Profile + ")"
 	}
@@ -382,7 +385,20 @@ func checkRule(rule model.Rule, signed bool) error {
 			return err
 		}
 	}
-	return nil
+	return checkExtras(rule)
+}
+
+// checkExtras valide les garde-fous exec et fill de la règle.
+func checkExtras(rule model.Rule) error {
+	for _, e := range rule.ExecAllow {
+		if _, _, err := execx.ParseAllow(e); err != nil {
+			return err
+		}
+	}
+	if err := cdp.ValidHosts(rule.FillAllowHosts); err != nil {
+		return err
+	}
+	return cdp.ValidFieldTypes(rule.FillFieldTypes)
 }
 
 // UpdateRule remplace la règle d'un secret existant. La valeur, le faux jeton et le profil ne changent pas.
@@ -487,12 +503,12 @@ func (k *Core) Rotate(name string, value []byte) (model.SecretMeta, error) {
 	if k.v == nil || !k.v.Unlocked() {
 		return none, errors.New("coffre verrouillé")
 	}
-	if err := checkValue(value); err != nil {
-		return none, err
-	}
 	for _, m := range k.c.Meta.Secrets {
 		if m.Name != name {
 			continue
+		}
+		if err := checkValue(value, m.Rule.AllowShort); err != nil {
+			return none, err
 		}
 		var prof *profiles.Profile
 		if m.Profile != "" {
@@ -675,6 +691,32 @@ func (k *Core) Handler() http.Handler {
 			return
 		}
 		writeJSON(w, 200, map[string]string{"name": to, "was": r.PathValue("name")})
+	})
+	mux.HandleFunc("POST /v1/exec", func(w http.ResponseWriter, r *http.Request) {
+		var req ExecReq
+		if json.NewDecoder(io.LimitReader(r.Body, 256<<10)).Decode(&req) != nil {
+			writeJSON(w, 400, map[string]string{"error": "requête illisible"})
+			return
+		}
+		resp, err := k.Exec(req)
+		if err != nil {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, resp)
+	})
+	mux.HandleFunc("POST /v1/fill", func(w http.ResponseWriter, r *http.Request) {
+		var req FillReq
+		if json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req) != nil {
+			writeJSON(w, 400, map[string]string{"error": "requête illisible"})
+			return
+		}
+		resp, err := k.Fill(req)
+		if err != nil {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, resp)
 	})
 	mux.HandleFunc("POST /v1/secrets/{name}/rotate", func(w http.ResponseWriter, r *http.Request) {
 		val := readLimited(r.Body, 16<<10)
