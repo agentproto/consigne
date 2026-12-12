@@ -188,3 +188,50 @@ func TestAgentSockPublicMode(t *testing.T) {
 		t.Fatal("socket privé en double")
 	}
 }
+
+// Les garde-fous de la règle s'appliquent à l'identique par agent.sock : exec-argv, empreinte, point CDP fixé.
+func TestAgentRouteKeepsRuleGuards(t *testing.T) {
+	echo := lookEcho(t)
+	k := newCore(t)
+	post := func(p string, v any) *httptest.ResponseRecorder {
+		b, _ := json.Marshal(v)
+		return agentDo(k, "POST", p, string(b))
+	}
+	// exec : sans exec-argv, {NOM} dans les arguments est refusé ; avec une mauvaise empreinte aussi
+	r := rule0
+	r.ExecAllow = []string{echo + ":hi"}
+	k.AddOpts("noargv", []byte("valeur-assez-longue"), r, AddOpts{})
+	if rr := post("/v1/exec", ExecReq{Secrets: []string{"noargv"}, Argv: []string{echo, "hi", "{noargv}"}}); rr.Code != 400 || !strings.Contains(rr.Body.String(), "exec-argv") {
+		t.Fatalf("exec-argv : %d %s", rr.Code, rr.Body)
+	}
+	rp := rule0
+	rp.ExecArgv = true
+	rp.ExecAllow = []string{realPath(echo) + "@sha256=" + strings.Repeat("0", 64) + ":hi"}
+	k.AddOpts("badpin", []byte("valeur-assez-longue"), rp, AddOpts{})
+	if rr := post("/v1/exec", ExecReq{Secrets: []string{"badpin"}, Argv: []string{echo, "hi", "{badpin}"}}); rr.Code != 400 || !strings.Contains(rr.Body.String(), "empreinte") {
+		t.Fatalf("empreinte : %d %s", rr.Code, rr.Body)
+	}
+	// fill : la règle fixe le point CDP ; un autre point choisi par l'appelant est refusé, avant toute connexion
+	rf := rule0
+	rf.FillAllowHosts = []string{"127.0.0.1:8080"}
+	rf.FillCDP = []string{"http://127.0.0.1:9"}
+	k.AddOpts("fixed", []byte("valeur-assez-longue"), rf, AddOpts{})
+	rr := post("/v1/fill", FillReq{Secret: "fixed", CDP: "http://127.0.0.1:12345", Selector: "input"})
+	if rr.Code != 400 || !strings.Contains(rr.Body.String(), "fill-cdp") {
+		t.Fatalf("point CDP choisi par l'appelant : %d %s", rr.Code, rr.Body)
+	}
+	// sans point fourni : celui de la règle est utilisé (ici injoignable : erreur de connexion, pas de refus de règle)
+	rr = post("/v1/fill", FillReq{Secret: "fixed", Selector: "input"})
+	if rr.Code != 400 || strings.Contains(rr.Body.String(), "fill-cdp") || !strings.Contains(rr.Body.String(), "injoignable") {
+		t.Fatalf("point de la règle : %d %s", rr.Code, rr.Body)
+	}
+	// la voie agent ne peut ni poser fill-cdp-any ni élargir la règle
+	for _, path := range []string{"/v1/secrets/fixed/rule?widen=1", "/v1/secrets/fixed"} {
+		if rr := agentDo(k, "PUT", path, `{"fill_cdp_any":true}`); rr.Code != 403 {
+			t.Errorf("PUT %s : %d", path, rr.Code)
+		}
+	}
+	if got := k.ListPrefix("fixed")[0].Rule; got.FillCDPAny || len(got.FillCDP) != 1 {
+		t.Fatalf("règle modifiée : %+v", got)
+	}
+}
