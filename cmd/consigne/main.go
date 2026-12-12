@@ -52,7 +52,18 @@ Secrets  (la valeur se lit sur l'entrée standard, sans écho ; jamais dans les 
                [--path-prefix P…] [--allow-write] [--read-only] [--allow-private] [--user LOGIN]      lecture seule par défaut
   migrate-env FICHIER.env [--apply] [--out MODELE]  plan de migration d'un .env (jamais les valeurs) ; --apply les range dans le coffre
   import   NOM --origin URL … [--sealed-file F]    importe une enveloppe scellée (format @agentproto/secrets) lue sur l'entrée standard
-  list | rm NOM | seal-key                         seal-key : clé publique à laquelle sceller les secrets à envoyer
+  list [PRÉFIXE] | rm NOM | seal-key               list stripe/ filtre par préfixe ; seal-key : clé publique à laquelle sceller les secrets à envoyer
+  update   NOM [--origin URL…] [--method M…] [--path-prefix P…] [--location …] [--user LOGIN]
+               [--allow-write | --read-only] [--allow-private | --deny-private]   modifie la règle, jamais la valeur
+  rotate   NOM                                     nouvelle valeur sur l'entrée standard ; règle et variable inchangées
+  rename   ANCIEN NOUVEAU                          même valeur, règle et faux jeton ; refuse si NOUVEAU existe ; journalisé
+  Les noms peuvent avoir la forme service/compte/environnement (stripe/acme/test, google/alice@example.com/password) :
+  segments en [A-Za-z0-9_.@+-] séparés par « / », 128 caractères au plus ; relais : /relay/stripe~acme~test/…
+
+Profils fournisseurs utilisateur  (<état>/profiles.d/NOM.json, 0600 ; surchargent le catalogue intégré du même nom)
+  profile create NOM --origin https://hôte… [--method M…] [--path-prefix P…] [--location header:NOM:SCHÉMA] [--env VAR]
+                     [--fake-prefix P…] [--title T] [--note T]
+  profile list | show NOM | update NOM … | rm NOM [--force]
 
 Agents
   run      [--label L] [--ttl 1h] [--open] [--allow-host H…] [--quiet] -- COMMANDE…
@@ -211,7 +222,9 @@ func main() {
 		serve(parse(cmd, args, spec{strs: []string{"listen", "unknown", "auto-lock", "passphrase-file"}}))
 	case "profiles":
 		p := parse(cmd, args, spec{bools: []string{"json"}})
-		listProfiles(p.wantJSON())
+		listProfiles(p.dir(), p.wantJSON())
+	case "profile":
+		profileCmd(args)
 	case "migrate-env":
 		migrateEnv(parse(cmd, args, spec{strs: []string{"out"}, bools: []string{"apply", "json"}}))
 	case "doctor":
@@ -221,11 +234,11 @@ func main() {
 		run(parse(cmd, args, spec{strs: []string{"label", "ttl"}, multis: []string{"allow-host"}, bools: []string{"open", "quiet"}}))
 	case "mcp":
 		p := parse(cmd, args, spec{})
-		srv := &mcp.Server{Backend: agentBackend{p.dir()}, Version: version, Log: os.Stderr}
+		srv := &mcp.Server{Backend: agentBackend{p.dir()}, Version: version, Log: os.Stderr, StateDir: p.dir()}
 		if err := srv.Serve(os.Stdin, os.Stdout); err != nil {
 			die(err)
 		}
-	case "status", "list", "lock", "unlock", "log", "verify-log", "rm", "add", "import", "seal-key", "requests", "approve", "deny":
+	case "status", "list", "lock", "unlock", "log", "verify-log", "rm", "add", "import", "update", "rotate", "rename", "seal-key", "requests", "approve", "deny":
 		client(cmd, args)
 	case "seal-keygen":
 		parse(cmd, args, spec{})
@@ -427,13 +440,33 @@ func apiErr(code int, b []byte) {
 	die(fmt.Errorf("%s (HTTP %d)", e.Error, code))
 }
 
+// parseLocations : --location header:NOM:bearer|basic|raw|userraw[:utilisateur] (répétable).
+func parseLocations(locs []string) []model.Location {
+	var out []model.Location
+	for _, l := range locs {
+		q := strings.Split(l, ":")
+		if len(q) < 3 || q[0] != "header" || !has([]string{"bearer", "basic", "raw", "userraw"}, q[2]) {
+			die(errors.New("--location header:NOM:bearer|basic|raw|userraw[:utilisateur]"))
+		}
+		loc := model.Location{Type: "header", Name: q[1], Scheme: q[2]}
+		if len(q) > 3 {
+			loc.User = q[3]
+		}
+		if err := profiles.ValidLocation(loc); err != nil {
+			die(err)
+		}
+		out = append(out, loc)
+	}
+	return out
+}
+
 func ruleFrom(p *parsed) (model.Rule, *profiles.Profile) {
 	var rule model.Rule
 	var prof *profiles.Profile
 	if name := p.s["profile"]; name != "" {
-		pr, ok := profiles.Get(name)
+		pr, ok := profiles.GetIn(p.dir(), name)
 		if !ok {
-			die(fmt.Errorf("profil inconnu %q : %s (consigne profiles)", name, strings.Join(profiles.Names(), ", ")))
+			die(fmt.Errorf("profil inconnu %q : %s (consigne profiles)", name, strings.Join(profiles.NamesIn(p.dir()), ", ")))
 		}
 		prof, rule = &pr, pr.Rule()
 	}
@@ -444,18 +477,7 @@ func ruleFrom(p *parsed) (model.Rule, *profiles.Profile) {
 		die(errors.New("--origin URL ou --profile requis (ex. --profile anthropic, ou --origin https://api.exemple.com)"))
 	}
 	if locs := p.m["location"]; len(locs) > 0 {
-		rule.Locations = nil
-		for _, l := range locs {
-			q := strings.Split(l, ":")
-			if len(q) < 3 || q[0] != "header" || !has([]string{"bearer", "basic", "raw", "userraw"}, q[2]) {
-				die(errors.New("--location header:NOM:bearer|basic|raw|userraw[:utilisateur]"))
-			}
-			loc := model.Location{Type: "header", Name: q[1], Scheme: q[2]}
-			if len(q) > 3 {
-				loc.User = q[3]
-			}
-			rule.Locations = append(rule.Locations, loc)
-		}
+		rule.Locations = parseLocations(locs)
 	} else if len(rule.Locations) == 0 && (prof == nil || prof.Sign == "") {
 		rule.Locations = []model.Location{{Type: "header", Name: "authorization", Scheme: "bearer"}}
 	}
@@ -548,6 +570,8 @@ func client(cmd string, args []string) {
 	switch cmd {
 	case "add", "import":
 		p = parse(cmd, args, addSpec)
+	case "update":
+		p = parse(cmd, args, spec{strs: []string{"user"}, multis: []string{"origin", "location", "path-prefix", "method"}, bools: []string{"allow-write", "allow-private", "deny-private", "read-only", "json"}})
 	case "unlock":
 		p = parse(cmd, args, spec{strs: []string{"passphrase-file"}})
 	case "log":
@@ -584,7 +608,14 @@ func client(cmd string, args []string) {
 		}
 		fmt.Printf("coffre : %s\nsecrets : %d   sessions : %d\nproxy : %s   hôtes sans règle (global) : %s\n", state, st.Secrets, st.Sessions, st.Listen, st.Unknown)
 	case "list":
-		c, b := call(dir, "GET", "/v1/secrets", nil, nil)
+		if len(p.pos) > 1 {
+			die(errors.New("list [PRÉFIXE]   (ex. list stripe/)"))
+		}
+		prefix := ""
+		if len(p.pos) == 1 {
+			prefix = p.pos[0]
+		}
+		c, b := call(dir, "GET", "/v1/secrets?prefix="+url.QueryEscape(prefix), nil, nil)
 		if c != 200 {
 			apiErr(c, b)
 		}
@@ -710,6 +741,23 @@ func client(cmd string, args []string) {
 			apiErr(c, b)
 		}
 		fmt.Println("secret supprimé :", p.pos[0])
+	case "update":
+		updateSecret(p)
+	case "rotate":
+		rotateSecret(p)
+	case "rename":
+		if len(p.pos) != 2 {
+			die(errors.New("rename ANCIEN NOUVEAU"))
+		}
+		c, b := call(dir, "POST", "/v1/secrets/"+url.PathEscape(p.pos[0])+"/rename?to="+url.QueryEscape(p.pos[1]), nil, nil)
+		if c != 200 {
+			apiErr(c, b)
+		}
+		if p.wantJSON() {
+			fmt.Print(string(b))
+			return
+		}
+		fmt.Printf("secret renommé : %s -> %s (valeur, règle et faux jeton inchangés)\n", p.pos[0], p.pos[1])
 	case "seal-key":
 		c, b := call(dir, "GET", "/v1/seal-key", nil, nil)
 		if c != 200 {
