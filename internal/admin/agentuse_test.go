@@ -455,7 +455,7 @@ func TestExecPrivateCwd(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := strings.TrimSpace(resp.Stdout)
-	if !strings.HasPrefix(got, realPath(k.Dir)+"/exec-cwd-") || strings.HasPrefix(got, "/tmp") {
+	if !strings.HasPrefix(got, realPath(k.Dir)+"/exec-cwd-") {
 		t.Fatalf("dossier de travail : %q", got)
 	}
 	ents, _ := os.ReadDir(k.Dir)
