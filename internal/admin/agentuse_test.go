@@ -1,11 +1,17 @@
 package admin
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func agentDo(k *Core, method, path, body string) *httptest.ResponseRecorder {
@@ -115,7 +121,7 @@ func TestAgentExecAndFill(t *testing.T) {
 	k := newCore(t)
 	r := rule0
 	r.ExecArgv = true
-	r.ExecAllow = []string{echo + ":hi"}
+	r.ExecAllow = []string{echo + ":hi {SECRET}"}
 	val := "valeur-secrete-agent"
 	if _, err := k.AddOpts("acct/pwd", []byte(val), r, AddOpts{}); err != nil {
 		t.Fatal(err)
@@ -170,14 +176,15 @@ func TestAgentExecAndFill(t *testing.T) {
 
 func TestAgentSockPublicMode(t *testing.T) {
 	k := newCore(t)
-	k.AgentSockDir = k.Dir + "/pub"
-	l, err := k.ServeAgentSocket()
+	k.AgentSockDir = k.Dir + ".pub"
+	defer os.RemoveAll(k.AgentSockDir)
+	l, err := k.ServePublicAgentSocket()
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer l.Close()
 	st, _ := os.Stat(k.AgentSockDir)
-	ss, _ := os.Stat(k.AgentSockPath())
+	ss, _ := os.Stat(k.PublicSockPath())
 	if st.Mode().Perm() != 0o711 || ss.Mode().Perm() != 0o666 {
 		t.Fatalf("droits %v %v", st.Mode().Perm(), ss.Mode().Perm())
 	}
@@ -185,7 +192,161 @@ func TestAgentSockPublicMode(t *testing.T) {
 		t.Fatal("le dossier public doit contenir seulement agent.sock")
 	}
 	if _, err := os.Lstat(k.Dir + "/agent.sock"); err == nil {
-		t.Fatal("socket privé en double")
+		t.Fatal("socket privé créé sans ServeAgentSocket")
+	}
+	// un vrai appel par le socket : le pair est identifié (UID) et la route publique répond
+	cl := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", k.PublicSockPath())
+	}}}
+	resp, err := cl.Get("http://x/v1/status")
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("status public : %v %v", err, resp)
+	}
+	resp.Body.Close()
+	resp, _ = cl.Post("http://x/v1/run/session", "application/json", strings.NewReader(`{}`))
+	resp.Body.Close()
+	if !strings.Contains(logBuf.String(), fmt.Sprintf("uid=%d", os.Getuid())) {
+		t.Fatalf("pair non journalisé : %s", logBuf.String())
+	}
+}
+
+func TestPublicDirSafety(t *testing.T) {
+	base := t.TempDir()
+	state := filepath.Join(base, "state")
+	os.Mkdir(state, 0o700)
+	// lien symbolique refusé
+	target := filepath.Join(base, "cible")
+	os.Mkdir(target, 0o700)
+	link := filepath.Join(base, "lien")
+	os.Symlink(target, link)
+	if err := prepareSockDir(link, state); err == nil {
+		t.Fatal("lien symbolique accepté")
+	}
+	if st, _ := os.Stat(target); st.Mode().Perm() != 0o700 {
+		t.Fatal("la cible du lien a été modifiée")
+	}
+	// parent inscriptible par tous (sans sticky) refusé
+	open := filepath.Join(base, "ouvert")
+	os.Mkdir(open, 0o700)
+	os.Chmod(open, 0o777)
+	if err := prepareSockDir(filepath.Join(open, "pub"), state); err == nil {
+		t.Fatal("parent inscriptible accepté")
+	}
+	// dossier d'état refusé, relatif refusé, contenu étranger refusé
+	if err := prepareSockDir(state, state); err == nil {
+		t.Fatal("dossier d'état accepté")
+	}
+	if err := prepareSockDir("pub", state); err == nil {
+		t.Fatal("chemin relatif accepté")
+	}
+	pub := filepath.Join(base, "pub")
+	if err := prepareSockDir(pub, state); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := os.Stat(pub); st.Mode().Perm() != 0o711 {
+		t.Fatalf("mode %v", st.Mode().Perm())
+	}
+	os.WriteFile(filepath.Join(pub, "intrus"), nil, 0o600)
+	if err := prepareSockDir(pub, state); err == nil {
+		t.Fatal("fichier étranger accepté")
+	}
+}
+
+// Liste blanche stricte : la voie publique ne sert ni journal, ni demandes, ni règles ; seules les routes prévues répondent.
+func TestPublicHandlerWhitelist(t *testing.T) {
+	k := newCore(t)
+	k.AddOpts("keep", []byte("0123456789abcdef"), rule0, AddOpts{Env: "KEEP"})
+	do := func(m, p, body string) *httptest.ResponseRecorder {
+		rr := httptest.NewRecorder()
+		k.PublicAgentHandler().ServeHTTP(rr, httptest.NewRequest(m, p, strings.NewReader(body)))
+		return rr
+	}
+	for _, c := range []struct{ m, p string }{{"GET", "/v1/log"}, {"GET", "/v1/log?n=100"}, {"GET", "/v1/requests/x"}, {"POST", "/v1/requests"}, {"GET", "/v1/requests"}, {"GET", "/v1/sessions"}, {"GET", "/v1/ca.pem"}, {"GET", "/"}, {"GET", "/v1/secrets/keep"}} {
+		if rr := do(c.m, c.p, `{}`); rr.Code != 403 && rr.Code != 404 {
+			t.Errorf("%s %s : %d", c.m, c.p, rr.Code)
+		}
+	}
+	rr := do("GET", "/v1/secrets", "")
+	if rr.Code != 200 || strings.Contains(rr.Body.String(), "origins") || strings.Contains(rr.Body.String(), "path_prefixes") || !strings.Contains(rr.Body.String(), "KEEP") {
+		t.Fatalf("liste publique : %d %s", rr.Code, rr.Body)
+	}
+	if rr := do("GET", "/v1/status", ""); rr.Code != 200 || strings.Contains(rr.Body.String(), "audit_chain") {
+		t.Fatalf("état public : %s", rr.Body)
+	}
+}
+
+// Les identifiants de session ne sont jamais écrits en clair au journal.
+func TestSessionIDNeverInJournal(t *testing.T) {
+	k := newCore(t)
+	k.AddOpts("svc/a", []byte("0123456789abcdef"), rule0, AddOpts{})
+	rr := agentDo(k, "POST", "/v1/run/session", `{}`)
+	var out RunResp
+	json.Unmarshal(rr.Body.Bytes(), &out)
+	if out.SessionID == "" {
+		t.Fatal(rr.Body)
+	}
+	agentDo(k, "DELETE", "/v1/run/session/"+out.SessionID, "")
+	if strings.Contains(logBuf.String(), out.SessionID) || strings.Contains(logBuf.String(), "sess_") {
+		t.Fatalf("identifiant de session en clair : %s", logBuf.String())
+	}
+	if !strings.Contains(logBuf.String(), `"session":"h:`) {
+		t.Fatal("empreinte de session absente")
+	}
+}
+
+func TestAgentSessionCaps(t *testing.T) {
+	k := newCore(t)
+	k.AddOpts("svc/a", []byte("0123456789abcdef"), rule0, AddOpts{})
+	// ttl plafonné par l'humain (1 h par défaut), allow_hosts seulement dans la liste de l'humain
+	if rr := agentDo(k, "POST", "/v1/run/session", `{"ttl":"2h"}`); rr.Code != 400 {
+		t.Fatalf("ttl au-delà du plafond : %d", rr.Code)
+	}
+	if rr := agentDo(k, "POST", "/v1/run/session", `{"allow_hosts":["example.org"]}`); rr.Code != 400 {
+		t.Fatalf("allow_hosts hors liste : %d", rr.Code)
+	}
+	k.AgentAllowHosts = []string{"example.org"}
+	k.AgentMaxTTL = 2 * time.Hour
+	if rr := agentDo(k, "POST", "/v1/run/session", `{"ttl":"2h","allow_hosts":["example.org"]}`); rr.Code != 200 {
+		t.Fatalf("liste de l'humain : %d %s", rr.Code, rr.Body)
+	}
+	// sessions plafonnées
+	for i := 0; i < maxAgentSessions+2; i++ {
+		agentDo(k, "POST", "/v1/run/session", `{}`)
+	}
+	if rr := agentDo(k, "POST", "/v1/run/session", `{}`); rr.Code != 400 || !strings.Contains(rr.Body.String(), "trop de sessions") {
+		t.Fatalf("plafond de sessions : %d %s", rr.Code, rr.Body)
+	}
+	if n := k.E.SessionCount(); n > maxAgentSessions {
+		t.Fatalf("%d sessions", n)
+	}
+	// verrouiller révoque les sessions agent
+	k.Lock()
+	if k.E.SessionCount() != 0 {
+		t.Fatal("sessions agent survivantes après lock")
+	}
+}
+
+// Un secret supprimé puis recréé sous le même nom n'hérite pas des sessions ; un renommage les garde.
+func TestSessionScopeSurvivesRenameNotRecreate(t *testing.T) {
+	k := newCore(t)
+	k.AddOpts("svc/a", []byte("0123456789abcdef"), rule0, AddOpts{})
+	rr := agentDo(k, "POST", "/v1/run/session", `{"secrets":["svc/a"]}`)
+	var out RunResp
+	json.Unmarshal(rr.Body.Bytes(), &out)
+	if err := k.Rename("svc/a", "svc/old"); err != nil {
+		t.Fatal(err)
+	}
+	k.AddOpts("svc/a", []byte("fedcba9876543210"), rule0, AddOpts{})
+	for _, m := range k.List() {
+		if m.Name == "svc/a" && m.ID == k.ListPrefix("svc/old")[0].ID {
+			t.Fatal("identifiant réutilisé")
+		}
+	}
+	if err := k.Remove("svc/old"); err != nil {
+		t.Fatal(err)
+	}
+	if k.E.SessionOK(out.SessionID) {
+		t.Fatal("session portant un secret supprimé encore valide")
 	}
 }
 
@@ -199,14 +360,14 @@ func TestAgentRouteKeepsRuleGuards(t *testing.T) {
 	}
 	// exec : sans exec-argv, {NOM} dans les arguments est refusé ; avec une mauvaise empreinte aussi
 	r := rule0
-	r.ExecAllow = []string{echo + ":hi"}
+	r.ExecAllow = []string{echo + ":hi {SECRET}"}
 	k.AddOpts("noargv", []byte("valeur-assez-longue"), r, AddOpts{})
 	if rr := post("/v1/exec", ExecReq{Secrets: []string{"noargv"}, Argv: []string{echo, "hi", "{noargv}"}}); rr.Code != 400 || !strings.Contains(rr.Body.String(), "exec-argv") {
 		t.Fatalf("exec-argv : %d %s", rr.Code, rr.Body)
 	}
 	rp := rule0
 	rp.ExecArgv = true
-	rp.ExecAllow = []string{realPath(echo) + "@sha256=" + strings.Repeat("0", 64) + ":hi"}
+	rp.ExecAllow = []string{realPath(echo) + "@sha256=" + strings.Repeat("0", 64) + ":hi {SECRET}"}
 	k.AddOpts("badpin", []byte("valeur-assez-longue"), rp, AddOpts{})
 	if rr := post("/v1/exec", ExecReq{Secrets: []string{"badpin"}, Argv: []string{echo, "hi", "{badpin}"}}); rr.Code != 400 || !strings.Contains(rr.Body.String(), "empreinte") {
 		t.Fatalf("empreinte : %d %s", rr.Code, rr.Body)
@@ -233,5 +394,40 @@ func TestAgentRouteKeepsRuleGuards(t *testing.T) {
 	}
 	if got := k.ListPrefix("fixed")[0].Rule; got.FillCDPAny || len(got.FillCDP) != 1 {
 		t.Fatalf("règle modifiée : %+v", got)
+	}
+}
+
+// Voie agent : arguments exacts imposés par la règle ; cible CDP fixée imposée pour fill.
+func TestAgentRequiresExactArgsAndFixedCDP(t *testing.T) {
+	echo := lookEcho(t)
+	k := newCore(t)
+	r := rule0
+	r.ExecArgv = true
+	r.ExecAllow = []string{echo + ":hi"} // préfixe : arguments libres ensuite
+	k.AddOpts("open", []byte("valeur-assez-longue"), r, AddOpts{})
+	post := func(p string, v any) *httptest.ResponseRecorder {
+		b, _ := json.Marshal(v)
+		return agentDo(k, "POST", p, string(b))
+	}
+	rr := post("/v1/exec", ExecReq{Secrets: []string{"open"}, Argv: []string{echo, "hi", "{open}", "--unix-socket", "x"}})
+	if rr.Code != 400 || !strings.Contains(rr.Body.String(), "arguments exacts") {
+		t.Fatalf("arguments libres : %d %s", rr.Code, rr.Body)
+	}
+	// l'administration (sans voie agent) accepte toujours la même règle
+	if _, err := k.Exec(ExecReq{Secrets: []string{"open"}, Argv: []string{echo, "hi", "{open}", "x"}}); err != nil {
+		t.Fatal(err)
+	}
+	rf := rule0
+	rf.FillAllowHosts = []string{"127.0.0.1:8080"}
+	k.AddOpts("nocdp", []byte("valeur-assez-longue"), rf, AddOpts{})
+	rr = post("/v1/fill", FillReq{Secret: "nocdp", CDP: "http://127.0.0.1:9", Selector: "input"})
+	if rr.Code != 400 || !strings.Contains(rr.Body.String(), "fixer la cible CDP") {
+		t.Fatalf("fill sans cible fixée : %d %s", rr.Code, rr.Body)
+	}
+	rf.FillCDPAny = true
+	k.AddOpts("any", []byte("valeur-assez-longue"), rf, AddOpts{})
+	rr = post("/v1/fill", FillReq{Secret: "any", CDP: "http://127.0.0.1:9", Selector: "input"})
+	if rr.Code != 400 || !strings.Contains(rr.Body.String(), "fixer la cible CDP") {
+		t.Fatalf("fill-cdp-any par agent : %d %s", rr.Code, rr.Body)
 	}
 }

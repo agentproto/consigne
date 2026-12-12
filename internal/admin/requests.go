@@ -350,7 +350,18 @@ type agentSecret struct {
 
 // AgentHandler : sous-ensemble volontairement minimal de l'API : état, liste sans valeurs ni faux jetons, journal, demandes.
 // Ni déverrouillage, ni ajout, ni suppression, ni décision sur une demande.
-func (k *Core) AgentHandler() http.Handler {
+func (k *Core) AgentHandler() http.Handler { return k.agentMux(false) }
+
+// PublicAgentHandler : la voie ouverte à tout utilisateur local (agent.sock en 0666) : LISTE BLANCHE stricte. Rien d'autre
+// que run (session de faux jetons), exec, fill, une liste de noms réduite et un état minimal. Ni journal (il
+// contient des empreintes de sessions et des noms), ni demandes d'accès, ni détail des règles.
+func (k *Core) PublicAgentHandler() http.Handler {
+	mux := http.NewServeMux()
+	k.registerAgentUse(mux, true)
+	return limitBody(k.onlyUIDs(mux))
+}
+
+func (k *Core) agentMux(public bool) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/status", func(w http.ResponseWriter, r *http.Request) {
 		chain := map[string]any{"ok": true}
@@ -432,6 +443,63 @@ func (k *Core) AgentHandler() http.Handler {
 		}
 		k.guarded(w, 200, req)
 	})
-	k.registerAgentUse(mux)
-	return mux
+	k.registerAgentUse(mux, false)
+	return limitBody(mux)
+}
+
+// limitBody borne tous les corps de requête (le routeur n'en lit aucun lui-même).
+func limitBody(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Body = http.MaxBytesReader(w, r.Body, 512<<10)
+		h.ServeHTTP(w, r)
+	})
+}
+
+// registerPublicReads : les deux seules lectures de la voie publique, réduites au nécessaire pour lancer un processus.
+func (k *Core) registerPublicReads(mux *http.ServeMux) {
+	mux.HandleFunc("GET /v1/status", func(w http.ResponseWriter, r *http.Request) {
+		k.guarded(w, 200, map[string]any{"locked": !k.Unlocked()})
+	})
+	mux.HandleFunc("GET /v1/secrets", func(w http.ResponseWriter, r *http.Request) {
+		type pub struct {
+			Name    string   `json:"name"`
+			EnvVars []string `json:"env_vars,omitempty"`
+		}
+		out := []pub{}
+		for _, m := range k.List() {
+			p := pub{Name: m.Name}
+			if m.EnvVar != "" {
+				p.EnvVars = append(p.EnvVars, m.EnvVar)
+			}
+			for _, pt := range m.Parts {
+				if pt.EnvVar != "" {
+					p.EnvVars = append(p.EnvVars, pt.EnvVar)
+				}
+			}
+			out = append(out, p)
+		}
+		k.guarded(w, 200, out)
+	})
+}
+
+// onlyUIDs : si serve --agent-uid est posé, refuse (journalisé) tout pair hors de la liste, ou inconnu.
+func (k *Core) onlyUIDs(h http.Handler) http.Handler {
+	if len(k.AgentUIDs) == 0 {
+		return h
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := peerOf(r)
+		ok := false
+		for _, u := range k.AgentUIDs {
+			if p.OK && p.UID == u {
+				ok = true
+			}
+		}
+		if !ok {
+			k.logAgent(true, audit.Event{Peer: p.String(), Result: "agent-denied", Method: r.Method, Reason: "utilisateur hors de la liste --agent-uid"})
+			k.guarded(w, 403, map[string]string{"error": "utilisateur non autorisé"})
+			return
+		}
+		h.ServeHTTP(w, r)
+	})
 }

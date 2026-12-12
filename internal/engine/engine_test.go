@@ -21,7 +21,7 @@ func newEng(t *testing.T, buf *bytes.Buffer) (*Engine, string) {
 	e.Unknown = "closed"
 	e.SetRoutes(map[string]Route{}, map[string]string{"good.test": "127.0.0.1"})
 	v := []byte(real)
-	e.Install([]*model.Secret{{SecretMeta: model.SecretMeta{Name: "K", Fake: fake, Rule: model.Rule{
+	e.Install([]*model.Secret{{SecretMeta: model.SecretMeta{ID: "idK", Name: "K", Fake: fake, Rule: model.Rule{
 		AllowedOrigins: []string{"good.test:80"}, Locations: []model.Location{{Type: "header", Name: "authorization", Scheme: "bearer"}}, MaxOccurrences: 1, Methods: []string{"GET"}}},
 		Value: secmem.FromBytes(v), Patterns: MakePatterns(v)}})
 	return e, e.NewSession("t", time.Minute).ID
@@ -183,8 +183,8 @@ func TestClosedSession(t *testing.T) {
 func TestSessionScope(t *testing.T) {
 	var buf bytes.Buffer
 	e, _ := newEng(t, &buf)
-	in := e.NewSessionScoped("t", time.Minute, false, nil, []string{"K"}).ID
-	out := e.NewSessionScoped("t", time.Minute, false, nil, []string{"autre"}).ID
+	in := e.NewSessionScoped("t", time.Minute, false, nil, []string{"idK"}).ID
+	out := e.NewSessionScoped("t", time.Minute, false, nil, []string{"idAutre"}).ID
 	if d := e.Evaluate(req(in, "good.test:80", "GET", "/x", bearer(fake), "")); !d.Allow || len(d.Injections) != 1 {
 		t.Fatalf("session portant K : %+v", d)
 	}

@@ -27,6 +27,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -42,7 +43,8 @@ const usageText = `consigne ` + version + ` — les agents ne voient que des fau
 Démarrer
   init     [--state DIR] [--passphrase-file F]     crée le coffre chiffré et l'autorité locale
   serve    [--state DIR] [--listen 127.0.0.1:8899] [--unknown open|closed] [--auto-lock 30m] [--passphrase-file F]
-           [--agent-sock-public [--agent-sock-dir DIR]]   agent.sock en 0666 dans <état>/pub (état en 0711) pour un autre utilisateur
+           [--agent-sock-public [--agent-sock-dir DIR]]   agent.sock (0666, routes run/exec/fill seulement) dans <état>.pub, dossier VOISIN ; l'état reste 0700
+           [--agent-allow-host H,…] [--agent-max-ttl 1h] [--agent-uid N,…]   hôtes de tunnel, durée maximale des sessions, utilisateurs admis (fixés par l'humain)
   doctor   [--state DIR] [--json]                  vérifie droits, socket, coffre, autorité locale, journal, environnement
 
 Secrets  (la valeur se lit sur l'entrée standard, sans écho ; jamais dans les arguments)
@@ -84,7 +86,7 @@ Agents
            Par défaut la session est FERMÉE : les hôtes sans règle sont refusés (--allow-host pour des exceptions, --open pour tout relayer).
 
 Voie agent (autre utilisateur système, sans pouvoir administrer)
-  run | exec | fill  [--agent]     passent par agent.sock (CONSIGNE_AGENT_SOCK, ou <état>/pub/agent.sock) quand admin.sock est
+  run | exec | fill  [--agent]     passent par agent.sock (CONSIGNE_AGENT_SOCK, ou <état>.pub/agent.sock) quand admin.sock est
                                    inaccessible ou avec --agent. Seuls ces trois gestes, et seulement dans la règle de chaque secret :
                                    ni add/update/rename/rotate/rm, ni approve/deny, ni profile, ni valeur, ni unlock/lock.
                                    run : session fermée (pas de --open), limitée à --secret NOM… (tous par défaut).
@@ -239,7 +241,7 @@ func main() {
 		fmt.Printf("Coffre créé dans %s\n  autorité locale : %s\nSuite :\n  consigne serve --state %s          (dans un autre terminal)\n  consigne unlock --state %s\n  consigne add NOM --origin https://api.exemple.com --env NOM_API_KEY   (valeur sur l'entrée standard)\n  consigne run --state %s -- votre-commande\n  consigne doctor --state %s\n",
 			p.dir(), filepath.Join(p.dir(), "ca.pem"), p.dir(), p.dir(), p.dir(), p.dir())
 	case "serve":
-		serve(parse(cmd, args, spec{strs: []string{"listen", "unknown", "auto-lock", "passphrase-file", "agent-sock-dir"}, bools: []string{"agent-sock-public"}}))
+		serve(parse(cmd, args, spec{strs: []string{"listen", "unknown", "auto-lock", "passphrase-file", "agent-sock-dir", "agent-allow-host", "agent-max-ttl", "agent-uid"}, bools: []string{"agent-sock-public"}}))
 	case "profiles":
 		p := parse(cmd, args, spec{bools: []string{"json"}})
 		listProfiles(p.dir(), p.wantJSON())
@@ -316,6 +318,7 @@ func main() {
 // ---------- serve ----------
 
 func serve(p *parsed) {
+	syscall.Umask(0o077) // tout ce que le démon crée naît privé ; l'ouverture (0666 du socket public) est explicite
 	dir := p.dir()
 	listen := p.s["listen"]
 	if listen == "" {
@@ -340,11 +343,21 @@ func serve(p *parsed) {
 	if p.b["agent-sock-public"] || p.s["agent-sock-dir"] != "" {
 		agentDir = p.s["agent-sock-dir"]
 		if agentDir == "" {
-			// Sous l'état : le dossier d'état devient traversable (0711, non listable) pour que d'autres utilisateurs
-			// atteignent <état>/pub/agent.sock ; tout le reste reste 0600/0700 (vault, admin.sock, journal, sous-dossiers).
-			agentDir = filepath.Join(dir, "pub")
-			os.Chmod(dir, 0o711)
+			// À CÔTÉ de l'état (<état>.pub) : le dossier d'état reste 0700, seul ce dossier-là est traversable.
+			agentDir = filepath.Clean(dir) + ".pub"
 		}
+	}
+	// Reliquats d'une exécution précédente avec voie publique : <état>/pub (ancien emplacement) et <état>.pub.
+	if agentDir == "" {
+		for _, old := range []string{filepath.Join(dir, "pub"), filepath.Clean(dir) + ".pub"} {
+			if st, err := os.Lstat(filepath.Join(old, "agent.sock")); err == nil && st.Mode()&os.ModeSocket != 0 {
+				os.Remove(filepath.Join(old, "agent.sock"))
+				os.Remove(old) // seulement s'il est vide
+			}
+		}
+	} else if st, err := os.Lstat(filepath.Join(dir, "pub", "agent.sock")); err == nil && st.Mode()&os.ModeSocket != 0 {
+		os.Remove(filepath.Join(dir, "pub", "agent.sock"))
+		os.Remove(filepath.Join(dir, "pub"))
 	}
 	af, err := os.OpenFile(filepath.Join(dir, "audit.log"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
@@ -363,6 +376,25 @@ func serve(p *parsed) {
 	e := engine.New(lg)
 	e.Unknown = unknown
 	core := &admin.Core{Dir: dir, E: e, AgentSockDir: agentDir}
+	if h := p.s["agent-allow-host"]; h != "" {
+		core.AgentAllowHosts = strings.Split(h, ",")
+	}
+	if t := p.s["agent-max-ttl"]; t != "" {
+		d, err := time.ParseDuration(t)
+		if err != nil || d <= 0 || d > 8*time.Hour {
+			die(errors.New("--agent-max-ttl : durée entre 1s et 8h"))
+		}
+		core.AgentMaxTTL = d
+	}
+	if u := p.s["agent-uid"]; u != "" {
+		for _, f := range strings.Split(u, ",") {
+			n, err := strconv.Atoi(strings.TrimSpace(f))
+			if err != nil || n < 0 {
+				die(errors.New("--agent-uid : liste d'UID numériques séparés par des virgules"))
+			}
+			core.AgentUIDs = append(core.AgentUIDs, n)
+		}
+	}
 	if al := p.s["auto-lock"]; al != "" {
 		d, err := time.ParseDuration(al)
 		if err != nil {
@@ -393,6 +425,12 @@ func serve(p *parsed) {
 	if err != nil {
 		die(err)
 	}
+	var pl net.Listener
+	if agentDir != "" {
+		if pl, err = core.ServePublicAgentSocket(); err != nil {
+			die(fmt.Errorf("socket public : %w (choisir un dossier avec --agent-sock-dir)", err))
+		}
+	}
 	srv := proxy.NewServer(&proxy.Handler{E: e})
 	go srv.Serve(proxy.PeekListener(l))
 	fmt.Fprintf(os.Stderr, "consigne %s : proxy %s, API %s (%s)\n", version, core.Listen, core.SockPath(), map[bool]string{true: "déverrouillé", false: "VERROUILLÉ — consigne unlock"}[core.Unlocked()])
@@ -402,6 +440,10 @@ func serve(p *parsed) {
 	core.Lock() // efface les valeurs avant de quitter
 	sl.Close()
 	al.Close()
+	if pl != nil {
+		pl.Close()
+		os.Remove(core.PublicSockPath())
+	}
 	srv.Close()
 	os.Remove(core.SockPath())
 	os.Remove(core.AgentSockPath())
@@ -414,17 +456,85 @@ func serve(p *parsed) {
 var agentMode bool
 var agentSockPath string
 
-// agentSockFor : CONSIGNE_AGENT_SOCK, sinon <état>/pub/agent.sock (public), sinon <état>/agent.sock.
+// agentSockFor : CONSIGNE_AGENT_SOCK si le socket est de confiance, sinon <état>/agent.sock (privé), sinon le socket
+// public <état>.pub/agent.sock. Un socket dont le propriétaire ou les dossiers parents ne sont pas de confiance est écarté.
 func agentSockFor(dir string) string {
 	if s := os.Getenv("CONSIGNE_AGENT_SOCK"); s != "" {
-		return s
+		if err := trustSock(s, dir); err != nil {
+			fmt.Fprintf(os.Stderr, "consigne : CONSIGNE_AGENT_SOCK ignoré (%v)\n", err)
+		} else {
+			fmt.Fprintf(os.Stderr, "consigne : attention, socket des agents imposé par CONSIGNE_AGENT_SOCK=%s\n", s)
+			return s
+		}
 	}
-	for _, c := range []string{filepath.Join(dir, "pub", "agent.sock"), filepath.Join(dir, "agent.sock")} {
+	for _, c := range []string{filepath.Join(dir, "agent.sock"), filepath.Join(filepath.Clean(dir)+".pub", "agent.sock")} {
 		if _, err := os.Lstat(c); err == nil {
+			if err := trustSock(c, dir); err != nil {
+				fmt.Fprintf(os.Stderr, "consigne : socket %s écarté (%v)\n", c, err)
+				continue
+			}
 			return c
 		}
 	}
-	return filepath.Join(dir, "pub", "agent.sock")
+	return filepath.Join(filepath.Clean(dir)+".pub", "agent.sock")
+}
+
+// trustSock : le socket est un vrai socket (pas un lien), appartient à l'utilisateur appelant, à root ou au propriétaire du
+// dossier d'état (l'utilisateur du démon) ; ses dossiers parents ne sont inscriptibles ni par le groupe ni par les autres
+// (sauf sticky d'un propriétaire de confiance) et appartiennent à root, à l'appelant ou au propriétaire du socket.
+func trustSock(path, stateDir string) error {
+	st, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if st.Mode()&os.ModeSocket == 0 {
+		return errors.New("pas un socket (ou lien symbolique)")
+	}
+	owner, ok := ownerOf(st)
+	if !ok {
+		return errors.New("propriétaire illisible")
+	}
+	trusted := map[int]bool{0: true, os.Getuid(): true}
+	if u, err := strconv.Atoi(os.Getenv("CONSIGNE_DAEMON_UID")); err == nil {
+		trusted[u] = true
+	}
+	if ds, err := os.Stat(stateDir); err == nil {
+		if u, ok := ownerOf(ds); ok {
+			trusted[u] = true
+		}
+	}
+	if !trusted[owner] {
+		return fmt.Errorf("propriétaire uid=%d inattendu (attendu : l'utilisateur du démon, root ou vous ; CONSIGNE_DAEMON_UID=N pour en ajouter un)", owner)
+	}
+	parent, err := filepath.EvalSymlinks(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	for d := parent; ; d = filepath.Dir(d) {
+		ds, err := os.Stat(d)
+		if err != nil {
+			return err
+		}
+		u, _ := ownerOf(ds)
+		if !(u == 0 || u == os.Getuid() || u == owner) {
+			return fmt.Errorf("dossier %s appartient à uid=%d", d, u)
+		}
+		if ds.Mode().Perm()&0o022 != 0 && !(ds.Mode()&os.ModeSticky != 0 && (u == 0 || u == owner)) {
+			return fmt.Errorf("dossier %s inscriptible par d'autres", d)
+		}
+		if filepath.Dir(d) == d {
+			break
+		}
+	}
+	return nil
+}
+
+func ownerOf(st os.FileInfo) (int, bool) {
+	s, ok := st.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, false
+	}
+	return int(s.Uid), true
 }
 
 // pickTransport choisit la voie : --agent ou CONSIGNE_AGENT_SOCK la forcent ; sinon admin.sock, et agent.sock si
@@ -449,6 +559,9 @@ func pickTransport(p *parsed, cmd string) {
 		die(fmt.Errorf("%s : commande d'administration, indisponible par agent.sock (la voie agent ne permet que run, exec et fill)", cmd))
 	}
 	agentMode, agentSockPath = true, agentSockFor(dir)
+	if os.Getenv("CONSIGNE_AGENT_SOCK") == "" {
+		fmt.Fprintf(os.Stderr, "consigne : voie agent (%s)\n", agentSockPath)
+	}
 }
 
 func apiClient(dir string) *http.Client {
@@ -996,8 +1109,15 @@ func run(p *parsed) {
 			Env       []struct{ Name, Value string }
 		}
 		json.Unmarshal(rb, &rr)
+		// Le démon est de confiance seulement dans la mesure où le socket l'est ; on ne lance jamais ce qu'il envoie tel quel.
+		if err := checkRunReply(rr.Listen, rr.CAPEM); err != nil {
+			die(fmt.Errorf("réponse du démon refusée : %v", err))
+		}
 		sess.ID, st.Listen, capem = rr.SessionID, rr.Listen, []byte(rr.CAPEM)
 		for _, e := range rr.Env {
+			if err := checkEnvName(e.Name); err != nil {
+				die(fmt.Errorf("réponse du démon refusée : %v", err))
+			}
 			pairs = append(pairs, [2]string{e.Name, e.Value})
 		}
 		endSession = func() { call(dir, "DELETE", "/v1/run/session/"+sess.ID, nil, nil) }

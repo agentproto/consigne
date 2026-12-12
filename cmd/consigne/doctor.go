@@ -68,11 +68,7 @@ func runDoctor(dir string, asJSON bool) int {
 	} else if !fi.IsDir() {
 		d.fail("dossier d'état", "n'est pas un dossier")
 	}
-	stateMode := os.FileMode(0o700)
-	if _, err := os.Lstat(filepath.Join(dir, "pub")); err == nil {
-		stateMode = 0o711 // socket agent public : l'état est traversable (non listable), le reste est en 0600/0700
-	}
-	d.file(dir, "dossier d'état", stateMode, true)
+	d.file(dir, "dossier d'état", 0o700, true) // toujours 0700 : le socket public vit dans un dossier voisin
 	vfi := d.file(filepath.Join(dir, "vault.sbv"), "coffre (vault.sbv)", 0o600, true)
 	d.file(filepath.Join(dir, "audit.log"), "journal (audit.log)", 0o600, false)
 	// 2. en-tête du coffre (sans phrase de passe)
@@ -150,12 +146,16 @@ func runDoctor(dir string, asJSON bool) int {
 		if _, err := os.Lstat(filepath.Join(dir, "agent.sock")); err == nil {
 			d.file(filepath.Join(dir, "agent.sock"), "socket des agents (MCP, API minimale)", 0o600, false)
 		}
-		if _, err := os.Lstat(filepath.Join(dir, "pub", "agent.sock")); err == nil {
-			d.file(filepath.Join(dir, "pub"), "dossier public du socket agent", 0o711, true)
-			d.file(filepath.Join(dir, "pub", "agent.sock"), "socket des agents PUBLIC (run, exec, fill ; 0666 voulu)", 0o666, false)
-			if ents, _ := os.ReadDir(filepath.Join(dir, "pub")); len(ents) != 1 {
+		pub := filepath.Clean(dir) + ".pub"
+		if _, err := os.Lstat(filepath.Join(pub, "agent.sock")); err == nil {
+			d.file(pub, "dossier public du socket agent (voisin de l'état)", 0o711, true)
+			d.file(filepath.Join(pub, "agent.sock"), "socket des agents PUBLIC (run, exec, fill ; 0666 voulu)", 0o666, false)
+			if ents, _ := os.ReadDir(pub); len(ents) != 1 {
 				d.fail("dossier public du socket agent", "doit contenir uniquement agent.sock")
 			}
+		}
+		if _, err := os.Lstat(filepath.Join(dir, "pub")); err == nil {
+			d.fail("ancien dossier public <état>/pub", "reliquat : supprimer (le socket public est désormais "+pub+")")
 		}
 		if st, _ := callQuiet(dir, "GET", "/v1/requests?status=pending"); st == 200 {
 			var rs []struct{ ID string }

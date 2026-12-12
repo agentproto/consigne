@@ -20,7 +20,8 @@ type Event struct {
 	Method  string `json:"method,omitempty"`
 	Result  string `json:"result"` // allow | deny | lock | unlock | admin ...
 	Reason  string `json:"reason,omitempty"`
-	Via     string `json:"via,omitempty"` // voie d'appel : « agent » (agent.sock) ; vide = administration
+	Via     string `json:"via,omitempty"`  // voie d'appel : « agent » (agent.sock) ; vide = administration
+	Peer    string `json:"peer,omitempty"` // pair du socket (uid=N pid=N) quand il est connu
 }
 
 type Log struct {
@@ -47,6 +48,10 @@ func (l *Log) Record(e Event) {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if e.Session != "" { // l'identifiant de session est un authentifiant du proxy : jamais en clair au journal
+		h := sha256.Sum256([]byte(e.Session))
+		e.Session = "h:" + hex.EncodeToString(h[:])[:12]
+	}
 	if e.Time == "" {
 		e.Time = time.Now().UTC().Format(time.RFC3339Nano)
 	}

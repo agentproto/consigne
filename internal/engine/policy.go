@@ -145,7 +145,7 @@ func (e *Engine) evaluate(r *Req) *Decision {
 	var used []*use
 	cur := e.sessions[r.Session]
 	for _, s := range e.secrets {
-		if cur != nil && cur.Secrets != nil && !cur.Secrets[s.Name] {
+		if cur != nil && cur.Secrets != nil && !cur.Secrets[s.ID] {
 			continue // secret hors de la portée de cette session
 		}
 		forms := fakeForms(s.Fake)

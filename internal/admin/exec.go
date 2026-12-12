@@ -87,7 +87,7 @@ func contains(l []string, x string) bool {
 }
 
 // execCheck : la commande, ses arguments et le binaire sont-ils permis par la règle ? Renvoie la raison du refus, ou "".
-func execCheck(rule model.Rule, name, path string, args []string, inArgv bool, valueLen int) string {
+func execCheck(rule model.Rule, name, path string, args []string, inArgv bool, valueLen int, agent bool) string {
 	if valueLen < execx.MinValueLen {
 		return "valeur de moins de 8 octets : le filtrage de sortie par motifs n'est pas fiable (exec refusé pour " + name + ")"
 	}
@@ -97,6 +97,11 @@ func execCheck(rule model.Rule, name, path string, args []string, inArgv bool, v
 	e, ok := execx.Match(rule.ExecAllow, path, args, realPath)
 	if !ok {
 		return "commande ou arguments hors liste blanche pour " + name
+	}
+	// Voie agent : la commande tourne sous l'UID du démon. Aucun argument libre : exactement le préfixe de la règle,
+	// suivi au plus du seul marqueur {NOM} (forme --exec-allow 'CMD:ARGS {SECRET}').
+	if agent && !e.Exact && len(args) != len(e.Prefix) {
+		return "voie agent : la règle de " + name + " doit fixer les arguments exacts (préfixe complet, ou préfixe + {SECRET}) ; arguments libres refusés"
 	}
 	if e.Pin != "" {
 		if h, err := execx.FileSHA256(path); err != nil || h != e.Pin {
@@ -140,6 +145,15 @@ func (k *Core) Exec(req ExecReq) (ExecResp, error) {
 		}
 		timeout = d
 	}
+	if req.via == viaAgent {
+		if timeout > agentMaxExec {
+			timeout = agentMaxExec
+		}
+		if !k.acquireAgentSlot() {
+			return resp, k.denyExec(req.via, names, req.Argv, "trop d'exec/fill simultanés par la voie agent")
+		}
+		defer k.releaseAgentSlot()
+	}
 	// Chemin résolu par le démon (le PATH de l'appelant ne compte pas) ; seuls les chemins absolus ou du PATH du démon.
 	path := req.Argv[0]
 	if !filepath.IsAbs(path) {
@@ -178,7 +192,7 @@ func (k *Core) Exec(req ExecReq) (ExecResp, error) {
 		case len(meta.Rule.ExecAllow) == 0:
 			denyWhy = "aucune liste blanche exec pour " + n + " (consigne update " + n + " --exec-allow CMD[:ARGS])"
 		default:
-			denyWhy = execCheck(meta.Rule, n, path, req.Argv[1:], contains(req.Secrets, n), len(k.c.Values[n].Bytes()))
+			denyWhy = execCheck(meta.Rule, n, path, req.Argv[1:], contains(req.Secrets, n), len(k.c.Values[n].Bytes()), req.via == viaAgent)
 		}
 		if denyWhy != "" {
 			break
@@ -319,6 +333,14 @@ func (k *Core) Fill(req FillReq) (FillResp, error) {
 		return deny("secret composé non pris en charge")
 	case len(meta.Rule.FillAllowHosts) == 0:
 		return deny("aucun hôte de page autorisé pour ce secret (consigne update " + req.Secret + " --fill-allow-host HÔTE)")
+	case req.via == viaAgent && (len(meta.Rule.FillCDP) == 0 || meta.Rule.FillCDPAny):
+		return deny("voie agent : la règle doit fixer la cible CDP (--fill-cdp) et ne pas être en --fill-cdp-any")
+	}
+	if req.via == viaAgent {
+		if !k.acquireAgentSlot() {
+			return deny("trop d'exec/fill simultanés par la voie agent")
+		}
+		defer k.releaseAgentSlot()
 	}
 	endpoint := req.CDP
 	var verify func(host, port string) error

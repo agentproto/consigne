@@ -12,7 +12,7 @@ const results = []; const ok = (n, c, d = '') => { results.push([n, !!c]); conso
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const withState = (a) => { const i = a.indexOf('--'); return i < 0 ? [...a, '--state', STATE] : [...a.slice(0, i), '--state', STATE, ...a.slice(i)]; };
 const run = (args, input, env = {}) => { try { return { code: 0, out: execFileSync(BIN, withState(args), { input, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, ...env } }) }; } catch (e) { return { code: e.status, out: String(e.stdout || '') + String(e.stderr || '') }; } };
-const SOCK = path.join(STATE, 'pub', 'agent.sock');
+const PUB = STATE + '.pub'; const SOCK = path.join(PUB, 'agent.sock');
 const raw = (method, p, body) => new Promise((res) => { const q = http.request({ socketPath: SOCK, path: p, method, agent: false, headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body || ''), connection: 'close' } }, (r) => { let b = ''; r.on('data', (d) => (b += d)); r.on('end', () => res({ code: r.statusCode, body: b })); }); q.on('error', () => res({ code: 0, body: '' })); q.end(body); });
 let srv;
 const done = (c) => { try { srv?.kill(); } catch {} try { fs.rmSync(ROOT, { recursive: true, force: true, maxRetries: 5 }); } catch {} process.exit(c); };
@@ -22,8 +22,8 @@ try {
   srv = spawn(BIN, ['serve', '--state', STATE, '--passphrase-file', path.join(ROOT, 'pf'), '--listen', '127.0.0.1:0', '--agent-sock-public'], { stdio: 'ignore' });
   for (let i = 0; i < 50 && !fs.existsSync(SOCK); i++) await sleep(100);
   const mode = (p) => (fs.statSync(p).mode & 0o777).toString(8);
-  ok('permissions : état 0711, pub 0711, agent.sock 0666, admin.sock 0600', mode(STATE) === '711' && mode(path.join(STATE, 'pub')) === '711' && mode(SOCK) === '666' && mode(path.join(STATE, 'admin.sock')) === '600', [mode(STATE), mode(path.join(STATE, 'pub')), mode(SOCK), mode(path.join(STATE, 'admin.sock'))].join(' '));
-  ok('pub ne contient que agent.sock', fs.readdirSync(path.join(STATE, 'pub')).join() === 'agent.sock');
+  ok('permissions : état 0700, dossier public voisin 0711, agent.sock public 0666, admin.sock 0600', mode(STATE) === '700' && mode(PUB) === '711' && mode(SOCK) === '666' && mode(path.join(STATE, 'admin.sock')) === '600', [mode(STATE), mode(PUB), mode(SOCK), mode(path.join(STATE, 'admin.sock'))].join(' '));
+  ok('pub ne contient que agent.sock', fs.readdirSync(PUB).join() === 'agent.sock' && !fs.existsSync(path.join(STATE, 'pub')));
   ok('vault.sbv reste 0600', mode(path.join(STATE, 'vault.sbv')) === '600');
   const echo = execFileSync('which', ['echo'], { encoding: 'utf8' }).trim();
   const add = (n, ...f) => run(['add', n, '--origin', 'https://api.example.invalid', ...f], CANARY + '\n');
@@ -38,17 +38,19 @@ try {
   ok('exec sur un secret sans règle exec : refusé', r.code !== 0, r.out.trim());
   r = run(['run', ...A, '--secret', 'svc/acme/test', '--quiet', '--', '/bin/sh', '-c', 'echo "KEY=$SVC_KEY OTHER=${OTHER_KEY:-absent} S=$CONSIGNE_SESSION"'], '', ENV);
   ok('run par agent.sock : faux jeton fourni, secret hors portée absent, jamais la vraie valeur', r.code === 0 && /KEY=\S+/.test(r.out) && !r.out.includes(CANARY) && /OTHER=absent/.test(r.out) && /S=sess_/.test(r.out), r.out.trim());
+  r = run(['exec', ...A, '--secret', 'svc/acme/test', '--', echo, 'hi', '{svc/acme/test}', 'argument-libre'], '', ENV);
+  ok('exec avec arguments libres : refusé par agent.sock', r.code !== 0 && /arguments exacts|liste blanche/.test(r.out), r.out.trim());
   r = run(['run', ...A, '--open', '--', '/bin/true'], '', ENV);
   ok('run --open par agent.sock : refusé', r.code !== 0, r.out.trim());
   for (const [m, p, code] of [['POST', '/v1/secrets/x', 403], ['PUT', '/v1/secrets/svc%2Facme%2Ftest/rule', 403], ['POST', '/v1/secrets/svc%2Facme%2Ftest/rename?to=y', 403], ['POST', '/v1/secrets/svc%2Facme%2Ftest/rotate', 403],
-    ['DELETE', '/v1/secrets/svc%2Facme%2Ftest', 403], ['POST', '/v1/requests/req_0000000000/approve', 403], ['POST', '/v1/requests/req_0000000000/deny', 403], ['POST', '/v1/unlock', 403], ['POST', '/v1/lock', 403], ['POST', '/v1/import/x', 403], ['GET', '/v1/profiles', 404]]) {
+    ['DELETE', '/v1/secrets/svc%2Facme%2Ftest', 403], ['POST', '/v1/requests/req_0000000000/approve', 403], ['POST', '/v1/requests/req_0000000000/deny', 403], ['POST', '/v1/unlock', 403], ['POST', '/v1/lock', 403], ['POST', '/v1/import/x', 403], ['GET', '/v1/profiles', 404], ['GET', '/v1/log', 404], ['GET', '/v1/log?n=100', 404], ['POST', '/v1/requests', 404], ['GET', '/v1/requests/req_0000000000', 404]]) {
     const x = await raw(m, p, '{}'); ok(`${m} ${p.split('?')[0]} -> ${code}`, x.code === code, x.code);
   }
   r = run(['add', 'x', '--origin', 'https://a.example.invalid', '--agent'], 'valeur-de-test-1234\n', ENV);
   ok('CLI add --agent : refusée côté client', r.code !== 0 && /indisponible par agent.sock/.test(r.out), r.out.trim());
   ok('le démon est toujours déverrouillé et le secret intact', /svc\/acme\/test/.test(run(['list']).out));
   const log = fs.readFileSync(path.join(STATE, 'audit.log'), 'utf8');
-  ok('journal : voie agent pour exec, session, refus ; jamais la valeur', /"via":"agent"/.test(log) && /"result":"exec"/.test(log) && /"result":"exec-denied"/.test(log) && /"result":"session"/.test(log) && /"result":"agent-denied"/.test(log) && !log.includes(CANARY));
+  ok('journal : voie agent pour exec, session, refus ; jamais la valeur', /"via":"agent"/.test(log) && /"result":"exec"/.test(log) && /"result":"exec-denied"/.test(log) && /"result":"session"/.test(log) && /"result":"agent-denied"/.test(log) && !log.includes(CANARY) && !log.includes('sess_'));
   ok('journal chaîné intact', run(['verify-log']).code === 0);
 } catch (e) { ok('exécution', false, e.stack); }
 const bad = results.filter(([, c]) => !c).length; console.log(`\n${results.length - bad}/${results.length} contrôles`); done(bad ? 1 : 0);
