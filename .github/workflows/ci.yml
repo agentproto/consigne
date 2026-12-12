@@ -23,11 +23,20 @@ jobs:
       - name: build (production, no test adapter)
         run: CGO_ENABLED=0 go build -trimpath -buildvcs=false -o consigne ./cmd/consigne
       - name: production binary carries no test adapter
-        run: "! go tool nm consigne | grep -i runTestAdapter"
+        shell: bash
+        run: |
+          set -euo pipefail
+          syms=$(go tool nm consigne)
+          test -n "$syms"
+          if grep -qi runTestAdapter <<<"$syms"; then echo "test adapter symbol present"; exit 1; fi
+          if go version -m consigne | grep -q testadapter; then echo "testadapter build tag present"; exit 1; fi
       - name: build is reproducible
         run: |
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -o consigne2 ./cmd/consigne
-          cmp consigne consigne2
+          set -euo pipefail
+          d=$(mktemp -d)
+          git worktree add --detach "$d/other" HEAD
+          (cd "$d/other" && CGO_ENABLED=0 go build -trimpath -buildvcs=false -o "$d/consigne2" ./cmd/consigne)
+          cmp consigne "$d/consigne2"
       - name: public-readiness scan
         run: scripts/check-public-ready.sh
       - name: no third-party dependency

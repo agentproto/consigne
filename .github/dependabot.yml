@@ -4,7 +4,11 @@ updates:
     directory: /
     schedule:
       interval: weekly
-  - package-ecosystem: gomod
-    directory: /
+  - package-ecosystem: npm
+    directory: /npm
+    schedule:
+      interval: weekly
+  - package-ecosystem: npm
+    directory: /npm-reserve
     schedule:
       interval: weekly
