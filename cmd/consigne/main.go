@@ -42,6 +42,7 @@ const usageText = `consigne ` + version + ` — les agents ne voient que des fau
 Démarrer
   init     [--state DIR] [--passphrase-file F]     crée le coffre chiffré et l'autorité locale
   serve    [--state DIR] [--listen 127.0.0.1:8899] [--unknown open|closed] [--auto-lock 30m] [--passphrase-file F]
+           [--agent-sock-public [--agent-sock-dir DIR]]   agent.sock en 0666 dans <état>/pub (état en 0711) pour un autre utilisateur
   doctor   [--state DIR] [--json]                  vérifie droits, socket, coffre, autorité locale, journal, environnement
 
 Secrets  (la valeur se lit sur l'entrée standard, sans écho ; jamais dans les arguments)
@@ -78,9 +79,15 @@ Saisie guidée (la valeur ne passe jamais par l'agent)
            et le champ du bon type (password par défaut). Ne relit ni n'affiche jamais la valeur.
 
 Agents
-  run      [--label L] [--ttl 1h] [--open] [--allow-host H…] [--quiet] -- COMMANDE…
+  run      [--label L] [--ttl 1h] [--open] [--allow-host H…] [--secret NOM…] [--quiet] -- COMMANDE…
            session propre ; faux jetons en variables ; proxy et autorité locale dans l'environnement.
            Par défaut la session est FERMÉE : les hôtes sans règle sont refusés (--allow-host pour des exceptions, --open pour tout relayer).
+
+Voie agent (autre utilisateur système, sans pouvoir administrer)
+  run | exec | fill  [--agent]     passent par agent.sock (CONSIGNE_AGENT_SOCK, ou <état>/pub/agent.sock) quand admin.sock est
+                                   inaccessible ou avec --agent. Seuls ces trois gestes, et seulement dans la règle de chaque secret :
+                                   ni add/update/rename/rotate/rm, ni approve/deny, ni profile, ni valeur, ni unlock/lock.
+                                   run : session fermée (pas de --open), limitée à --secret NOM… (tous par défaut).
 
 Agents MCP et demandes d'accès
   mcp      [--state DIR]                           serveur MCP (stdio) : secrets_list, secrets_profiles, secrets_status, secrets_audit_tail,
@@ -127,6 +134,7 @@ func has(l []string, x string) bool {
 
 func parse(cmd string, args []string, sp spec) *parsed {
 	sp.strs = append(sp.strs, "state")
+	sp.bools = append(sp.bools, "agent")
 	p := &parsed{b: map[string]bool{}, s: map[string]string{}, m: map[string][]string{}}
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -231,7 +239,7 @@ func main() {
 		fmt.Printf("Coffre créé dans %s\n  autorité locale : %s\nSuite :\n  consigne serve --state %s          (dans un autre terminal)\n  consigne unlock --state %s\n  consigne add NOM --origin https://api.exemple.com --env NOM_API_KEY   (valeur sur l'entrée standard)\n  consigne run --state %s -- votre-commande\n  consigne doctor --state %s\n",
 			p.dir(), filepath.Join(p.dir(), "ca.pem"), p.dir(), p.dir(), p.dir(), p.dir())
 	case "serve":
-		serve(parse(cmd, args, spec{strs: []string{"listen", "unknown", "auto-lock", "passphrase-file"}}))
+		serve(parse(cmd, args, spec{strs: []string{"listen", "unknown", "auto-lock", "passphrase-file", "agent-sock-dir"}, bools: []string{"agent-sock-public"}}))
 	case "profiles":
 		p := parse(cmd, args, spec{bools: []string{"json"}})
 		listProfiles(p.dir(), p.wantJSON())
@@ -243,7 +251,7 @@ func main() {
 		p := parse(cmd, args, spec{bools: []string{"json"}})
 		os.Exit(runDoctor(p.dir(), p.b["json"]))
 	case "run":
-		run(parse(cmd, args, spec{strs: []string{"label", "ttl"}, multis: []string{"allow-host"}, bools: []string{"open", "quiet"}}))
+		run(parse(cmd, args, spec{strs: []string{"label", "ttl"}, multis: []string{"allow-host", "secret"}, bools: []string{"open", "quiet"}}))
 	case "mcp":
 		p := parse(cmd, args, spec{})
 		srv := &mcp.Server{Backend: agentBackend{p.dir()}, Version: version, Log: os.Stderr, StateDir: p.dir()}
@@ -328,6 +336,16 @@ func serve(p *parsed) {
 	}
 	os.MkdirAll(dir, 0o700)
 	os.Chmod(dir, 0o700)
+	agentDir := ""
+	if p.b["agent-sock-public"] || p.s["agent-sock-dir"] != "" {
+		agentDir = p.s["agent-sock-dir"]
+		if agentDir == "" {
+			// Sous l'état : le dossier d'état devient traversable (0711, non listable) pour que d'autres utilisateurs
+			// atteignent <état>/pub/agent.sock ; tout le reste reste 0600/0700 (vault, admin.sock, journal, sous-dossiers).
+			agentDir = filepath.Join(dir, "pub")
+			os.Chmod(dir, 0o711)
+		}
+	}
 	af, err := os.OpenFile(filepath.Join(dir, "audit.log"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		die(err)
@@ -344,7 +362,7 @@ func serve(p *parsed) {
 	}
 	e := engine.New(lg)
 	e.Unknown = unknown
-	core := &admin.Core{Dir: dir, E: e}
+	core := &admin.Core{Dir: dir, E: e, AgentSockDir: agentDir}
 	if al := p.s["auto-lock"]; al != "" {
 		d, err := time.ParseDuration(al)
 		if err != nil {
@@ -392,8 +410,52 @@ func serve(p *parsed) {
 
 // ---------- client de l'API locale ----------
 
+// agentMode : les appels passent par agent.sock (voie agent : run, exec, fill seulement) au lieu de admin.sock.
+var agentMode bool
+var agentSockPath string
+
+// agentSockFor : CONSIGNE_AGENT_SOCK, sinon <état>/pub/agent.sock (public), sinon <état>/agent.sock.
+func agentSockFor(dir string) string {
+	if s := os.Getenv("CONSIGNE_AGENT_SOCK"); s != "" {
+		return s
+	}
+	for _, c := range []string{filepath.Join(dir, "pub", "agent.sock"), filepath.Join(dir, "agent.sock")} {
+		if _, err := os.Lstat(c); err == nil {
+			return c
+		}
+	}
+	return filepath.Join(dir, "pub", "agent.sock")
+}
+
+// pickTransport choisit la voie : --agent ou CONSIGNE_AGENT_SOCK la forcent ; sinon admin.sock, et agent.sock si
+// admin.sock est inaccessible (autre utilisateur) alors que agent.sock existe. L'administration n'existe pas côté agent.
+func pickTransport(p *parsed, cmd string) {
+	dir := p.dir()
+	want := p.b["agent"] || os.Getenv("CONSIGNE_AGENT_SOCK") != ""
+	if !want {
+		c, err := net.DialTimeout("unix", filepath.Join(dir, "admin.sock"), 2*time.Second)
+		if err == nil {
+			c.Close()
+		} else if errors.Is(err, os.ErrPermission) {
+			if _, serr := os.Lstat(agentSockFor(dir)); serr == nil {
+				want = true // admin.sock appartient à un autre utilisateur : on prend la voie agent
+			}
+		}
+	}
+	if !want {
+		return
+	}
+	if cmd != "run" && cmd != "exec" && cmd != "fill" {
+		die(fmt.Errorf("%s : commande d'administration, indisponible par agent.sock (la voie agent ne permet que run, exec et fill)", cmd))
+	}
+	agentMode, agentSockPath = true, agentSockFor(dir)
+}
+
 func apiClient(dir string) *http.Client {
 	return &http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		if agentMode {
+			return (&net.Dialer{}).DialContext(ctx, "unix", agentSockPath)
+		}
 		return (&net.Dialer{}).DialContext(ctx, "unix", filepath.Join(dir, "admin.sock"))
 	}}}
 }
@@ -403,7 +465,7 @@ type agentBackend struct{ dir string }
 
 func (b agentBackend) Do(method, path string, body []byte) (int, []byte, error) {
 	cl := &http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, "unix", filepath.Join(b.dir, "agent.sock"))
+		return (&net.Dialer{}).DialContext(ctx, "unix", agentSockFor(b.dir))
 	}}}
 	req, _ := http.NewRequest(method, "http://consigne"+path, bytes.NewReader(body))
 	if body != nil {
@@ -611,6 +673,7 @@ func client(cmd string, args []string) {
 	default:
 		p = parse(cmd, args, spec{bools: []string{"json"}})
 	}
+	pickTransport(p, cmd)
 	dir := p.dir()
 	switch cmd {
 	case "status":
@@ -887,6 +950,7 @@ func systemRoots() []byte {
 }
 
 func run(p *parsed) {
+	pickTransport(p, "run")
 	dir := p.dir()
 	if !p.hasSep || len(p.rem) == 0 {
 		die(errors.New("run : consigne run [options] -- COMMANDE [arguments…]"))
@@ -903,36 +967,90 @@ func run(p *parsed) {
 	if label == "" {
 		label = filepath.Base(cmdline[0])
 	}
-	_, sb := call(dir, "GET", "/v1/status", nil, nil)
+	closed := !p.b["open"] // fermée par défaut : tout hôte sans règle est refusé
+	var sess struct {
+		ID string `json:"session_id"`
+	}
 	var st struct {
 		Locked bool   `json:"locked"`
 		Listen string `json:"listen"`
 	}
-	json.Unmarshal(sb, &st)
-	if st.Locked {
-		die(errors.New("coffre verrouillé : consigne unlock --state " + dir))
-	}
-	closed := !p.b["open"] // fermée par défaut : tout hôte sans règle est refusé
-	q := "?label=" + url.QueryEscape(label) + "&ttl=" + url.QueryEscape(ttl)
-	if closed {
-		q += "&closed=1"
-	}
-	if al := p.m["allow-host"]; len(al) > 0 {
-		q += "&allow=" + url.QueryEscape(strings.Join(al, ","))
-	}
-	c, ss := call(dir, "POST", "/v1/sessions"+q, nil, nil)
-	var sess struct {
-		ID string `json:"session_id"`
-	}
-	json.Unmarshal(ss, &sess)
-	if c != 200 || sess.ID == "" {
-		apiErr(c, ss)
-	}
-	_, lb := call(dir, "GET", "/v1/secrets", nil, nil)
-	var metas []model.SecretMeta
-	json.Unmarshal(lb, &metas)
-	_, capem := call(dir, "GET", "/v1/ca.pem", nil, nil)
+	var capem []byte
+	var pairs [][2]string // variables de faux jetons
+	endSession := func() { call(dir, "DELETE", "/v1/sessions/"+sess.ID, nil, nil) }
 	bundle := filepath.Join(dir, "ca-bundle.pem")
+	if agentMode {
+		// Voie agent : session fermée, limitée aux secrets demandés ; rien n'est écrit dans le dossier d'état.
+		if p.b["open"] {
+			die(errors.New("--open : réservé à l'administration (pas disponible par agent.sock)"))
+		}
+		body, _ := json.Marshal(map[string]any{"label": label, "ttl": ttl, "secrets": p.m["secret"], "allow_hosts": p.m["allow-host"]})
+		c, rb := call(dir, "POST", "/v1/run/session", map[string]string{"Content-Type": "application/json"}, body)
+		if c != 200 {
+			apiErr(c, rb)
+		}
+		var rr struct {
+			SessionID string `json:"session_id"`
+			Listen    string `json:"listen"`
+			CAPEM     string `json:"ca_pem"`
+			Env       []struct{ Name, Value string }
+		}
+		json.Unmarshal(rb, &rr)
+		sess.ID, st.Listen, capem = rr.SessionID, rr.Listen, []byte(rr.CAPEM)
+		for _, e := range rr.Env {
+			pairs = append(pairs, [2]string{e.Name, e.Value})
+		}
+		endSession = func() { call(dir, "DELETE", "/v1/run/session/"+sess.ID, nil, nil) }
+		td, err := os.MkdirTemp("", "consigne-run-")
+		if err != nil {
+			endSession()
+			die(err)
+		}
+		defer os.RemoveAll(td)
+		bundle = filepath.Join(td, "ca-bundle.pem")
+	} else {
+		_, sb := call(dir, "GET", "/v1/status", nil, nil)
+		json.Unmarshal(sb, &st)
+		if st.Locked {
+			die(errors.New("coffre verrouillé : consigne unlock --state " + dir))
+		}
+		q := "?label=" + url.QueryEscape(label) + "&ttl=" + url.QueryEscape(ttl)
+		if closed {
+			q += "&closed=1"
+		}
+		if al := p.m["allow-host"]; len(al) > 0 {
+			q += "&allow=" + url.QueryEscape(strings.Join(al, ","))
+		}
+		if sc := p.m["secret"]; len(sc) > 0 {
+			q += "&secrets=" + url.QueryEscape(strings.Join(sc, ","))
+		}
+		c, ss := call(dir, "POST", "/v1/sessions"+q, nil, nil)
+		json.Unmarshal(ss, &sess)
+		if c != 200 || sess.ID == "" {
+			apiErr(c, ss)
+		}
+		_, lb := call(dir, "GET", "/v1/secrets", nil, nil)
+		var metas []model.SecretMeta
+		json.Unmarshal(lb, &metas)
+		only := map[string]bool{}
+		for _, n := range p.m["secret"] {
+			only[n] = true
+		}
+		for _, m := range metas {
+			if len(only) > 0 && !only[m.Name] {
+				continue
+			}
+			if m.EnvVar != "" {
+				pairs = append(pairs, [2]string{m.EnvVar, m.Fake})
+			}
+			for _, pt := range m.Parts {
+				if pt.EnvVar != "" {
+					pairs = append(pairs, [2]string{pt.EnvVar, pt.Fake})
+				}
+			}
+		}
+		_, capem = call(dir, "GET", "/v1/ca.pem", nil, nil)
+	}
 	os.WriteFile(bundle, append(append(systemRoots(), '\n'), capem...), 0o644)
 	proxyURL := fmt.Sprintf("http://session:%s@%s", sess.ID, st.Listen)
 	env := os.Environ()
@@ -948,17 +1066,9 @@ func run(p *parsed) {
 	set("CONSIGNE_SESSION", sess.ID)
 	set("CONSIGNE_RELAY", "http://"+st.Listen+"/relay")
 	var exposed []string
-	for _, m := range metas {
-		if m.EnvVar != "" {
-			set(m.EnvVar, m.Fake)
-			exposed = append(exposed, "$"+m.EnvVar)
-		}
-		for _, pt := range m.Parts {
-			if pt.EnvVar != "" {
-				set(pt.EnvVar, pt.Fake)
-				exposed = append(exposed, "$"+pt.EnvVar)
-			}
-		}
+	for _, kv := range pairs {
+		set(kv[0], kv[1])
+		exposed = append(exposed, "$"+kv[0])
 	}
 	sort.Strings(exposed)
 	if !p.b["quiet"] {
@@ -979,7 +1089,7 @@ func run(p *parsed) {
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 	if err := cmd.Start(); err != nil {
-		call(dir, "DELETE", "/v1/sessions/"+sess.ID, nil, nil)
+		endSession()
 		die(err)
 	}
 	go func() {
@@ -988,8 +1098,11 @@ func run(p *parsed) {
 		}
 	}()
 	err := cmd.Wait()
-	call(dir, "DELETE", "/v1/sessions/"+sess.ID, nil, nil) // la session meurt avec la commande
+	endSession() // la session meurt avec la commande
 	if ee, ok := err.(*exec.ExitError); ok {
+		if agentMode {
+			os.RemoveAll(filepath.Dir(bundle)) // os.Exit ne lance pas les defer ; dossier temporaire créé plus haut
+		}
 		os.Exit(ee.ExitCode())
 	}
 }

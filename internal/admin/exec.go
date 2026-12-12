@@ -25,6 +25,7 @@ type ExecReq struct {
 	StdinNL     bool     `json:"stdin_newline,omitempty"`
 	Argv        []string `json:"argv"`
 	Timeout     string   `json:"timeout,omitempty"`
+	via         string   // « agent » si l'appel vient de agent.sock
 }
 
 // ExecResp : sortie FILTRÉE (valeurs et formes usuelles remplacées par ***).
@@ -71,8 +72,8 @@ func cmdLine(argv []string) string {
 	return cleanText(s, 320)
 }
 
-func (k *Core) denyExec(names []string, argv []string, why string) error {
-	k.E.Audit.Record(audit.Event{Result: "exec-denied", Secret: strings.Join(names, ","), Reason: why + " : " + cmdLine(argv)})
+func (k *Core) denyExec(via string, names []string, argv []string, why string) error {
+	k.E.Audit.Record(audit.Event{Via: via, Result: "exec-denied", Secret: strings.Join(names, ","), Reason: why + " : " + cmdLine(argv)})
 	return errors.New("exec refusé : " + why)
 }
 
@@ -129,7 +130,7 @@ func (k *Core) Exec(req ExecReq) (ExecResp, error) {
 		dedup[n] = true
 	}
 	if strings.Contains(req.Argv[0], "{") {
-		return resp, k.denyExec(names, req.Argv, "pas de {NOM} dans le nom de la commande")
+		return resp, k.denyExec(req.via, names, req.Argv, "pas de {NOM} dans le nom de la commande")
 	}
 	timeout := 60 * time.Second
 	if req.Timeout != "" {
@@ -143,11 +144,11 @@ func (k *Core) Exec(req ExecReq) (ExecResp, error) {
 	path := req.Argv[0]
 	if !filepath.IsAbs(path) {
 		if strings.Contains(path, "/") {
-			return resp, k.denyExec(names, req.Argv, "chemin relatif refusé")
+			return resp, k.denyExec(req.via, names, req.Argv, "chemin relatif refusé")
 		}
 		p, err := exec.LookPath(path)
 		if err != nil {
-			return resp, k.denyExec(names, req.Argv, "commande introuvable")
+			return resp, k.denyExec(req.via, names, req.Argv, "commande introuvable")
 		}
 		path = p
 	}
@@ -196,11 +197,11 @@ func (k *Core) Exec(req ExecReq) (ExecResp, error) {
 	}
 	defer wipe()
 	if denyWhy != "" {
-		return resp, k.denyExec(names, req.Argv, denyWhy)
+		return resp, k.denyExec(req.via, names, req.Argv, denyWhy)
 	}
 	for _, n := range req.Secrets {
 		if execx.Placeholders(req.Argv, n) == 0 {
-			return resp, k.denyExec(names, req.Argv, "{"+n+"} absent des arguments")
+			return resp, k.denyExec(req.via, names, req.Argv, "{"+n+"} absent des arguments")
 		}
 	}
 	argSecrets := map[string][]byte{}
@@ -263,7 +264,7 @@ func (k *Core) Exec(req ExecReq) (ExecResp, error) {
 	if runErr != nil && code < 0 {
 		resp.Stderr += "\n" + string(execx.Redact([]byte(runErr.Error()), all))
 	}
-	k.E.Audit.Record(audit.Event{Result: "exec", Secret: strings.Join(names, ","), Reason: fmt.Sprintf("%s -> %s (sortie %d)", cmdLine(req.Argv), path, code)})
+	k.E.Audit.Record(audit.Event{Via: req.via, Result: "exec", Secret: strings.Join(names, ","), Reason: fmt.Sprintf("%s -> %s (sortie %d)", cmdLine(req.Argv), path, code)})
 	return resp, nil
 }
 
@@ -273,6 +274,7 @@ type FillReq struct {
 	CDP           string `json:"cdp"`
 	Selector      string `json:"selector"`
 	PageURLPrefix string `json:"page_url_prefix,omitempty"`
+	via           string
 }
 
 // FillResp : jamais la valeur.
@@ -307,7 +309,7 @@ func (k *Core) Fill(req FillReq) (FillResp, error) {
 		}
 	}()
 	deny := func(why string) (FillResp, error) {
-		k.E.Audit.Record(audit.Event{Result: "fill-denied", Secret: req.Secret, Reason: cleanText(why, 200)})
+		k.E.Audit.Record(audit.Event{Via: req.via, Result: "fill-denied", Secret: req.Secret, Reason: cleanText(why, 200)})
 		return out, errors.New("fill refusé : " + why)
 	}
 	switch {
@@ -335,9 +337,9 @@ func (k *Core) Fill(req FillReq) (FillResp, error) {
 	res, err := cdp.Fill(cdp.Request{CDP: endpoint, Selector: req.Selector, PageURLPrefix: req.PageURLPrefix, AllowHosts: meta.Rule.FillAllowHosts, FieldTypes: meta.Rule.FillFieldTypes, Value: val, Verify: verify})
 	if err != nil {
 		msg := string(execx.Redact([]byte(err.Error()), [][]byte{val}))
-		k.E.Audit.Record(audit.Event{Result: "fill-denied", Secret: req.Secret, Host: res.Origin, Reason: cleanText(msg, 200)})
+		k.E.Audit.Record(audit.Event{Via: req.via, Result: "fill-denied", Secret: req.Secret, Host: res.Origin, Reason: cleanText(msg, 200)})
 		return out, errors.New("fill : " + msg)
 	}
-	k.E.Audit.Record(audit.Event{Result: "fill", Secret: req.Secret, Host: res.Origin, Reason: "champ " + res.Type + " rempli via CDP (valeur non lue)"})
+	k.E.Audit.Record(audit.Event{Via: req.via, Result: "fill", Secret: req.Secret, Host: res.Origin, Reason: "champ " + res.Type + " rempli via CDP (valeur non lue)"})
 	return FillResp{Origin: res.Origin, Type: res.Type}, nil
 }

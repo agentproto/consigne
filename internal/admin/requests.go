@@ -432,5 +432,6 @@ func (k *Core) AgentHandler() http.Handler {
 		}
 		k.guarded(w, 200, req)
 	})
+	k.registerAgentUse(mux)
 	return mux
 }

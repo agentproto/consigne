@@ -20,6 +20,7 @@ type Event struct {
 	Method  string `json:"method,omitempty"`
 	Result  string `json:"result"` // allow | deny | lock | unlock | admin ...
 	Reason  string `json:"reason,omitempty"`
+	Via     string `json:"via,omitempty"` // voie d'appel : « agent » (agent.sock) ; vide = administration
 }
 
 type Log struct {

@@ -30,6 +30,8 @@ type Session struct {
 	Closed bool
 	// Allow : exceptions en session fermée (hôte, hôte:port ou *.suffixe) ; relayées sans déchiffrement.
 	Allow []string
+	// Secrets : noms des secrets que la session peut utiliser (nil = tous). Les autres faux jetons ne sont pas reconnus.
+	Secrets map[string]bool
 }
 
 type Engine struct {
@@ -134,9 +136,20 @@ func (e *Engine) NewSession(label string, ttl time.Duration) *Session {
 }
 
 func (e *Engine) NewSessionOpts(label string, ttl time.Duration, closed bool, allow []string) *Session {
+	return e.NewSessionScoped(label, ttl, closed, allow, nil)
+}
+
+// NewSessionScoped : comme NewSessionOpts, limitée à ces secrets (nil = tous).
+func (e *Engine) NewSessionScoped(label string, ttl time.Duration, closed bool, allow []string, secrets []string) *Session {
 	b := make([]byte, 16)
 	rand.Read(b)
 	s := &Session{ID: "sess_" + hex.EncodeToString(b), Label: label, Expires: time.Now().Add(ttl), Closed: closed, Allow: allow}
+	if secrets != nil {
+		s.Secrets = map[string]bool{}
+		for _, n := range secrets {
+			s.Secrets[n] = true
+		}
+	}
 	e.mu.Lock()
 	e.sessions[s.ID] = s
 	e.mu.Unlock()

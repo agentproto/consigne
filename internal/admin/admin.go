@@ -41,9 +41,18 @@ type Core struct {
 	// AutoLock : durée après laquelle le coffre se reverrouille seul (0 = jamais).
 	AutoLock time.Duration
 	rs       reqStore
+	as       agentState
+	// AgentSockDir : si non vide, agent.sock est créé dans ce dossier (0711 par défaut sous l'état), en 0666, pour
+	// qu'un autre utilisateur du système l'atteigne ; rien d'autre n'y est placé. Vide = <état>/agent.sock en 0600.
+	AgentSockDir string
 }
 
-func (k *Core) AgentSockPath() string { return filepath.Join(k.Dir, "agent.sock") }
+func (k *Core) AgentSockPath() string {
+	if k.AgentSockDir != "" {
+		return filepath.Join(k.AgentSockDir, "agent.sock")
+	}
+	return filepath.Join(k.Dir, "agent.sock")
+}
 
 func secmemFailures() int64 { return secmem.MlockFailures() }
 
@@ -51,12 +60,22 @@ func atoi(s string) (int, error) { return strconv.Atoi(s) }
 
 // ServeAgentSocket écoute sur le socket des agents (API minimale, voir AgentHandler).
 func (k *Core) ServeAgentSocket() (net.Listener, error) {
+	mode := os.FileMode(0o600)
+	if k.AgentSockDir != "" {
+		if err := os.MkdirAll(k.AgentSockDir, 0o711); err != nil {
+			return nil, err
+		}
+		if err := os.Chmod(k.AgentSockDir, 0o711); err != nil { // traversable, pas listable
+			return nil, err
+		}
+		mode = 0o666
+	}
 	os.Remove(k.AgentSockPath())
 	l, err := net.Listen("unix", k.AgentSockPath())
 	if err != nil {
 		return nil, err
 	}
-	os.Chmod(k.AgentSockPath(), 0o600)
+	os.Chmod(k.AgentSockPath(), mode)
 	go http.Serve(l, k.AgentHandler())
 	return l, nil
 }
@@ -927,7 +946,15 @@ func (k *Core) Handler() http.Handler {
 				allow = append(allow, a)
 			}
 		}
-		s := k.E.NewSessionOpts(r.URL.Query().Get("label"), ttl, closed, allow)
+		var only []string
+		if v := r.URL.Query().Get("secrets"); v != "" {
+			for _, n := range strings.Split(v, ",") {
+				if n = strings.TrimSpace(n); n != "" {
+					only = append(only, n)
+				}
+			}
+		}
+		s := k.E.NewSessionScoped(r.URL.Query().Get("label"), ttl, closed, allow, only)
 		mode := "ouverte"
 		if closed {
 			mode = "fermée"
