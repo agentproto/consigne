@@ -178,3 +178,20 @@ func TestClosedSession(t *testing.T) {
 		t.Fatal("session fermée : injection normale doit fonctionner")
 	}
 }
+
+// Une session limitée à d'autres secrets ne fait pas injecter la valeur : le faux jeton de K n'y est pas reconnu.
+func TestSessionScope(t *testing.T) {
+	var buf bytes.Buffer
+	e, _ := newEng(t, &buf)
+	in := e.NewSessionScoped("t", time.Minute, false, nil, []string{"K"}).ID
+	out := e.NewSessionScoped("t", time.Minute, false, nil, []string{"autre"}).ID
+	if d := e.Evaluate(req(in, "good.test:80", "GET", "/x", bearer(fake), "")); !d.Allow || len(d.Injections) != 1 {
+		t.Fatalf("session portant K : %+v", d)
+	}
+	if d := e.Evaluate(req(out, "good.test:80", "GET", "/x", bearer(fake), "")); len(d.Injections) != 0 {
+		t.Fatalf("la valeur de K est injectée dans une session qui ne le porte pas : %+v", d)
+	}
+	if d := e.Evaluate(req(e.NewSessionScoped("t", time.Minute, false, nil, []string{}).ID, "good.test:80", "GET", "/x", bearer(fake), "")); len(d.Injections) != 0 {
+		t.Fatal("portée vide : aucun secret attendu")
+	}
+}

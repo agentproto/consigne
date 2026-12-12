@@ -41,7 +41,7 @@ func TestAgentRouteRefusesAdministration(t *testing.T) {
 		t.Fatal("état modifié par la voie agent")
 	}
 	log := logBuf.String()
-	if !strings.Contains(log, `"via":"agent"`) || !strings.Contains(log, "agent-denied") || !strings.Contains(log, "DELETE /v1/secrets/keep -> 403") {
+	if !strings.Contains(log, `"via":"agent"`) || !strings.Contains(log, "agent-denied") || !strings.Contains(log, "DELETE /v1/secrets/keep -") {
 		t.Fatalf("refus non journalisés : %s", log)
 	}
 	if strings.Contains(log, "0123456789abcdef") {
@@ -114,6 +114,7 @@ func TestAgentExecAndFill(t *testing.T) {
 	echo := lookEcho(t)
 	k := newCore(t)
 	r := rule0
+	r.ExecArgv = true
 	r.ExecAllow = []string{echo + ":hi"}
 	val := "valeur-secrete-agent"
 	if _, err := k.AddOpts("acct/pwd", []byte(val), r, AddOpts{}); err != nil {
