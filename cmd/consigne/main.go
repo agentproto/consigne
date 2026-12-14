@@ -5,6 +5,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -26,6 +28,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -34,6 +37,7 @@ import (
 )
 
 const version = "0.4.0-b8"
+const systemState = "/var/db/consigne"
 
 // testAdapter est posé par adapter_test_api.go (étiquette de compilation « testadapter » uniquement).
 var testAdapter func() bool
@@ -44,6 +48,7 @@ Démarrer
   init     [--state DIR] [--passphrase-file F]     crée le coffre chiffré et l'autorité locale
   serve    [--state DIR] [--listen 127.0.0.1:8899] [--unknown open|closed] [--auto-lock 30m] [--passphrase-file F]
            [--agent-sock-public [--agent-sock-dir DIR]]   agent.sock (0666, routes run/exec/fill seulement) dans <état>.pub, dossier VOISIN ; l'état reste 0700
+           [--browser-sock CHEMIN --browser-verify-key F --browser-uid UID]   accès navigateur signé
            [--agent-allow-host H,…] [--agent-max-ttl 1h] [--agent-uid N,…]   hôtes de tunnel, durée maximale des sessions, utilisateurs admis (fixés par l'humain)
   doctor   [--state DIR] [--json]                  vérifie droits, socket, coffre, autorité locale, journal, environnement
 
@@ -53,6 +58,10 @@ Secrets  (la valeur se lit sur l'entrée standard, sans écho ; jamais dans les 
                                                    signature et faux jeton pré-remplis (aws/ovh : 2-3 lignes sur l'entrée standard)
   add      NOM --origin URL [--origin URL…] [--env VAR] [--location header:authorization:bearer] [--method M…]
                [--path-prefix P…] [--allow-write] [--read-only] [--allow-private] [--user LOGIN]      lecture seule par défaut
+  add      --browser NOM --account COMPTE --site https://hôte --principal ID --instance NOM --access free|human|agent:ID|deny
+           enregistre un mot de passe à l’invite masquée. Ajouter --system pour viser le service macOS.
+  update --browser NOM --access free|human|agent:ID|deny [--system]
+  list | rotate | rm --browser NOM [--system]       métadonnées, remplacement ou révocation
   migrate-env FICHIER.env [--apply] [--out MODELE]  plan de migration d'un .env (jamais les valeurs) ; --apply les range dans le coffre
   import   NOM --origin URL … [--sealed-file F]    importe une enveloppe scellée (format @agentproto/secrets) lue sur l'entrée standard
   list [PRÉFIXE] | rm NOM | seal-key               list stripe/ filtre par préfixe ; seal-key : clé publique à laquelle sceller les secrets à envoyer
@@ -98,7 +107,7 @@ Agents MCP et demandes d'accès
   approve ID [--note T] | deny ID [--note T]       décision humaine (étend la règle du secret / refuse)
 
 État
-  status | unlock | lock | log [-n N] | verify-log      --json pour une sortie machine (automatique si la sortie n'est pas un terminal)
+  status | unlock | lock | log [-n N] | verify-log     --system vise le service macOS ; --json pour une sortie machine (automatique si la sortie n'est pas un terminal)
 
 Scellement (interopérable avec @agentproto/secrets, sans démon)
   seal-keygen                  nouvelle paire X25519 (JSON)
@@ -173,6 +182,9 @@ func parse(cmd string, args []string, sp spec) *parsed {
 }
 
 func (p *parsed) dir() string {
+	if p.b["system"] {
+		return systemState
+	}
 	if d := p.s["state"]; d != "" {
 		return d
 	}
@@ -241,7 +253,7 @@ func main() {
 		fmt.Printf("Coffre créé dans %s\n  autorité locale : %s\nSuite :\n  consigne serve --state %s          (dans un autre terminal)\n  consigne unlock --state %s\n  consigne add NOM --origin https://api.exemple.com --env NOM_API_KEY   (valeur sur l'entrée standard)\n  consigne run --state %s -- votre-commande\n  consigne doctor --state %s\n",
 			p.dir(), filepath.Join(p.dir(), "ca.pem"), p.dir(), p.dir(), p.dir(), p.dir())
 	case "serve":
-		serve(parse(cmd, args, spec{strs: []string{"listen", "unknown", "auto-lock", "passphrase-file", "agent-sock-dir", "agent-allow-host", "agent-max-ttl", "agent-uid"}, bools: []string{"agent-sock-public"}}))
+		serve(parse(cmd, args, spec{strs: []string{"listen", "unknown", "auto-lock", "passphrase-file", "agent-sock-dir", "agent-allow-host", "agent-max-ttl", "agent-uid", "browser-sock", "browser-verify-key", "browser-uid"}, bools: []string{"agent-sock-public"}}))
 	case "profiles":
 		p := parse(cmd, args, spec{bools: []string{"json"}})
 		listProfiles(p.dir(), p.wantJSON())
@@ -317,6 +329,17 @@ func main() {
 
 // ---------- serve ----------
 
+func buildRevision() string {
+	if build, ok := debug.ReadBuildInfo(); ok {
+		for _, setting := range build.Settings {
+			if setting.Key == "vcs.revision" {
+				return setting.Value
+			}
+		}
+	}
+	return ""
+}
+
 func serve(p *parsed) {
 	syscall.Umask(0o077) // tout ce que le démon crée naît privé ; l'ouverture (0666 du socket public) est explicite
 	dir := p.dir()
@@ -375,7 +398,7 @@ func serve(p *parsed) {
 	}
 	e := engine.New(lg)
 	e.Unknown = unknown
-	core := &admin.Core{Dir: dir, E: e, AgentSockDir: agentDir}
+	core := &admin.Core{Dir: dir, E: e, AgentSockDir: agentDir, Version: version, Revision: buildRevision()}
 	if h := p.s["agent-allow-host"]; h != "" {
 		core.AgentAllowHosts = strings.Split(h, ",")
 	}
@@ -431,12 +454,19 @@ func serve(p *parsed) {
 			die(fmt.Errorf("socket public : %w (choisir un dossier avec --agent-sock-dir)", err))
 		}
 	}
+	bl, err := serveBrowser(core, p)
+	if err != nil {
+		die(err)
+	}
 	srv := proxy.NewServer(&proxy.Handler{E: e})
 	go srv.Serve(proxy.PeekListener(l))
 	fmt.Fprintf(os.Stderr, "consigne %s : proxy %s, API %s (%s)\n", version, core.Listen, core.SockPath(), map[bool]string{true: "déverrouillé", false: "VERROUILLÉ — consigne unlock"}[core.Unlocked()])
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 	<-sig
+	if bl != nil {
+		bl.Close()
+	}
 	core.Lock() // efface les valeurs avant de quitter
 	sl.Close()
 	al.Close()
@@ -448,6 +478,31 @@ func serve(p *parsed) {
 	os.Remove(core.SockPath())
 	os.Remove(core.AgentSockPath())
 	os.Remove(filepath.Join(dir, "serve.json"))
+}
+
+func serveBrowser(core *admin.Core, p *parsed) (net.Listener, error) {
+	path, keyPath, uidArg := p.s["browser-sock"], p.s["browser-verify-key"], p.s["browser-uid"]
+	if path == "" && keyPath == "" && uidArg == "" {
+		return nil, nil
+	}
+	uid, err := strconv.Atoi(uidArg)
+	if err != nil || path == "" || keyPath == "" || uid < 0 {
+		return nil, errors.New("options --browser-sock, --browser-verify-key et --browser-uid requises ensemble")
+	}
+	encoded, err := os.ReadFile(keyPath)
+	if err != nil {
+		return nil, fmt.Errorf("lecture de la clé de vérification navigateur : %w", err)
+	}
+	der, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(encoded)))
+	if err != nil {
+		return nil, errors.New("clé de vérification navigateur illisible")
+	}
+	parsedKey, err := x509.ParsePKIXPublicKey(der)
+	key, ok := parsedKey.(ed25519.PublicKey)
+	if err != nil || !ok {
+		return nil, errors.New("clé de vérification navigateur Ed25519 requise")
+	}
+	return core.ServeBrowserSocket(path, key, uid)
 }
 
 // ---------- client de l'API locale ----------
@@ -564,6 +619,9 @@ func ownerOf(st os.FileInfo) (int, bool) {
 // pickTransport choisit la voie : --agent ou CONSIGNE_AGENT_SOCK la forcent ; sinon admin.sock, et agent.sock si
 // admin.sock est inaccessible (autre utilisateur) alors que agent.sock existe. L'administration n'existe pas côté agent.
 func pickTransport(p *parsed, cmd string) {
+	if p.b["system"] {
+		return
+	}
 	dir := p.dir()
 	want := p.b["agent"] || os.Getenv("CONSIGNE_AGENT_SOCK") != ""
 	if !want {
@@ -631,6 +689,9 @@ func callRaw(dir, method, path string, hdr map[string]string, body []byte, fatal
 	resp, err := apiClient(dir).Do(req)
 	if err != nil {
 		if fatal {
+			if dir == systemState && !agentMode {
+				die(fmt.Errorf("service système injoignable : %v ; contrôlez launchctl print system/dev.agentproto.consigne et exécutez la commande d’administration sous le compte de service", err))
+			}
 			die(fmt.Errorf("démon injoignable (consigne serve --state %s ?) : %v", dir, err))
 		}
 		return 0, nil
@@ -793,27 +854,48 @@ func client(cmd string, args []string) {
 	addSpec := spec{strs: []string{"env", "sealed-file", "profile", "user"}, multis: []string{"origin", "location", "path-prefix", "method", "exec-allow", "fill-allow-host", "fill-field-types", "fill-cdp"}, bools: []string{"allow-write", "allow-private", "read-only", "allow-short", "exec-argv", "exec-pin", "fill-cdp-any", "json"}}
 	var p *parsed
 	switch cmd {
-	case "add", "import":
-		p = parse(cmd, args, addSpec)
+	case "add":
+		addSpec.strs = append(addSpec.strs, "account", "site", "principal", "instance", "access")
+		p = parse(cmd, args, withBools(addSpec, "browser", "system"))
+	case "import":
+		p = parse(cmd, args, withBools(addSpec, "system"))
+	case "list", "rotate", "rm":
+		p = parse(cmd, args, spec{bools: []string{"json", "browser", "system"}})
 	case "update":
-		p = parse(cmd, args, spec{strs: []string{"user"}, multis: []string{"origin", "location", "path-prefix", "method", "exec-allow", "fill-allow-host", "fill-field-types", "fill-cdp"}, bools: []string{"allow-write", "allow-private", "deny-private", "read-only", "allow-short", "deny-short", "exec-argv", "no-exec-argv", "exec-pin", "fill-cdp-any", "no-fill-cdp-any", "clear-exec-allow", "clear-fill", "widen", "json"}})
+		p = parse(cmd, args, spec{strs: []string{"user", "access"}, multis: []string{"origin", "location", "path-prefix", "method", "exec-allow", "fill-allow-host", "fill-field-types", "fill-cdp"}, bools: []string{"allow-write", "allow-private", "deny-private", "read-only", "allow-short", "deny-short", "exec-argv", "no-exec-argv", "exec-pin", "fill-cdp-any", "no-fill-cdp-any", "clear-exec-allow", "clear-fill", "widen", "json", "browser", "system"}})
 	case "exec":
 		p = parse(cmd, args, spec{strs: []string{"stdin-secret", "timeout"}, multis: []string{"secret"}, bools: []string{"stdin-newline", "json"}})
 	case "fill":
 		p = parse(cmd, args, spec{strs: []string{"secret", "cdp", "selector", "page-url-prefix"}, bools: []string{"json"}})
 	case "unlock":
-		p = parse(cmd, args, spec{strs: []string{"passphrase-file"}})
+		p = parse(cmd, args, spec{strs: []string{"passphrase-file"}, bools: []string{"system"}})
 	case "log":
-		p = parse(cmd, args, spec{strs: []string{"n"}})
+		p = parse(cmd, args, spec{strs: []string{"n"}, bools: []string{"system"}})
 	case "requests":
 		p = parse(cmd, args, spec{bools: []string{"all", "json"}, strs: []string{"status"}})
 	case "approve", "deny":
 		p = parse(cmd, args, spec{strs: []string{"note"}, bools: []string{"json"}})
 	default:
-		p = parse(cmd, args, spec{bools: []string{"json"}})
+		p = parse(cmd, args, spec{bools: []string{"json", "system"}})
+	}
+	if p.b["system"] && (runtime.GOOS != "darwin" || p.s["state"] != "" || p.b["agent"]) {
+		die(errors.New("--system vise le service macOS et exclut --state et --agent"))
+	}
+	if (cmd == "add" || cmd == "update") && !p.b["browser"] {
+		for _, key := range []string{"account", "site", "principal", "instance", "access"} {
+			if _, provided := p.s[key]; provided {
+				die(fmt.Errorf("--%s nécessite --browser", key))
+			}
+		}
 	}
 	pickTransport(p, cmd)
 	dir := p.dir()
+	if p.b["browser"] {
+		if err := browserCredential(cmd, p, dir); err != nil {
+			die(err)
+		}
+		return
+	}
 	switch cmd {
 	case "status":
 		c, b := call(dir, "GET", "/v1/status", nil, nil)
@@ -830,6 +912,8 @@ func client(cmd string, args []string) {
 			Sessions int    `json:"sessions"`
 			Listen   string `json:"listen"`
 			Unknown  string `json:"unknown_hosts"`
+			Version  string `json:"version"`
+			Revision string `json:"revision"`
 		}
 		json.Unmarshal(b, &st)
 		state := "DÉVERROUILLÉ"
@@ -837,6 +921,9 @@ func client(cmd string, args []string) {
 			state = "VERROUILLÉ"
 		}
 		fmt.Printf("coffre : %s\nsecrets : %d   sessions : %d\nproxy : %s   hôtes sans règle (global) : %s\n", state, st.Secrets, st.Sessions, st.Listen, st.Unknown)
+		if st.Version != "" {
+			fmt.Printf("service : %s %s\n", st.Version, st.Revision)
+		}
 	case "list":
 		if len(p.pos) > 1 {
 			die(errors.New("list [PRÉFIXE]   (ex. list stripe/)"))
