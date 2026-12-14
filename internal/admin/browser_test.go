@@ -88,6 +88,7 @@ func TestBrowserExactOrigin(t *testing.T) {
 		"http://example.com", "https://*.example.com", "https://example.com/", "https://example.com?",
 		"https://user@example.com", "https://example.com:443", "https://example.com:00080",
 		"https://example.com:", "https://example.com/#fragment", "https://Example.com",
+		"https://127.1", "https://2130706433", "https://0x7f000001", "https://example.123",
 	} {
 		m.Origin = origin
 		if err := m.Validate(); err == nil {

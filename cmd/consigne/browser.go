@@ -1,98 +1,90 @@
 package main
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"os/signal"
 	"syscall"
+	"time"
 	"unicode/utf8"
 
 	"github.com/agentproto/consigne/internal/admin"
 )
 
-func terminalMode(args ...string) ([]byte, error) {
-	cmd := exec.Command("/bin/stty", args...)
-	cmd.Stdin = os.Stdin
-	return cmd.Output()
-}
-
 func readBrowserPassword() ([]byte, error) {
 	const prompt = "Valeur du secret (saisie masquée, Ctrl+C pour annuler) : "
-	if !isTTY(os.Stdin) {
+	fd := int(os.Stdin.Fd())
+	var original syscall.Termios
+	if err := browserTerminalMode(fd, browserTerminalGet, &original); err != nil {
 		return nil, errors.New("ouvrez un terminal local pour saisir ce secret")
-	}
-	state, err := terminalMode("-g")
-	if err != nil {
-		return nil, errors.New("impossible de lire le mode du terminal")
 	}
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGTSTP)
 	defer signal.Stop(stop)
+
+	masked := original
+	masked.Lflag &^= syscall.ECHO | syscall.ICANON | syscall.ISIG
+	masked.Cc[syscall.VMIN] = 0
+	masked.Cc[syscall.VTIME] = 1
+	if err := browserTerminalMode(fd, browserTerminalFlush, &masked); err != nil {
+		return nil, errors.New("impossible de masquer la saisie")
+	}
 	defer func() {
-		if _, err := terminalMode(string(bytes.TrimSpace(state))); err != nil {
+		// Restore and discard unread input in the same terminal operation.
+		if err := browserTerminalMode(fd, browserTerminalFlush, &original); err != nil {
 			fmt.Fprintln(os.Stderr, "restauration du terminal impossible ; exécutez stty sane")
 		}
 		fmt.Fprintln(os.Stderr)
 	}()
-	if _, err := terminalMode("-echo", "-icanon", "-isig", "min", "1", "time", "0"); err != nil {
-		return nil, errors.New("impossible de masquer la saisie")
-	}
 	fmt.Fprint(os.Stderr, prompt)
-	result := make(chan []byte)
-	finished := make(chan struct{})
-	defer close(finished)
-	go func() {
-		value := make([]byte, 0, (16<<10)+1)
 
-		var character [1]byte
-		defer clear(character[:])
-		for len(value) < cap(value) {
-			_, err := os.Stdin.Read(character[:])
-			b := character[0]
-			switch {
-			case err != nil || b == 3 || b == 4 || b == 26:
-				value = value[:0]
-			case b == '\r' || b == '\n':
-				break
-			case b == 8 || b == 127:
-				if len(value) > 0 {
-					_, size := utf8.DecodeLastRune(value)
-					clear(value[len(value)-size:])
-					value = value[:len(value)-size]
-				}
-				continue
-			default:
-				value = append(value, b)
-				continue
-			}
-			break
-		}
+	value := make([]byte, 0, (16<<10)+1)
+	var character [1]byte
+	defer clear(character[:])
+	for len(value) < cap(value) {
 		select {
-		case result <- value:
-		case <-finished:
-			clear(value[:cap(value)])
-		}
-	}()
-	select {
-	case value := <-result:
-		if len(value) == 0 {
+		case <-stop:
 			clear(value[:cap(value)])
 			return nil, errors.New("saisie annulée")
+		default:
 		}
-		if len(value) > 16<<10 {
-			clear(value)
-			return nil, errors.New("saisie trop longue")
+		start := time.Now()
+		n, err := syscall.Read(fd, character[:])
+		switch {
+		case err == syscall.EINTR:
+			continue
+		case err != nil || n == 0 && time.Since(start) < 50*time.Millisecond:
+			clear(value[:cap(value)])
+			return nil, errors.New("saisie interrompue")
+		case n == 0:
+			// A terminal timeout lets us check the signal channel again.
+			continue
 		}
-		return value, nil
-	case <-stop:
-		return nil, errors.New("saisie annulée")
+		switch b := character[0]; b {
+		case 3, 4, 26:
+			clear(value[:cap(value)])
+			return nil, errors.New("saisie annulée")
+		case '\r', '\n':
+			if len(value) == 0 {
+				return nil, errors.New("saisie annulée")
+			}
+			return value, nil
+		case 8, 127:
+			if len(value) > 0 {
+				_, size := utf8.DecodeLastRune(value)
+				clear(value[len(value)-size:])
+				value = value[:len(value)-size]
+			}
+		default:
+			value = append(value, b)
+		}
 	}
+	clear(value)
+	return nil, errors.New("saisie trop longue")
 }
 
 func browserCredential(cmd string, p *parsed, dir string) error {

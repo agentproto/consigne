@@ -79,7 +79,13 @@ func (m BrowserCredential) Validate() error {
 			wantHost = "[" + wantHost + "]"
 		}
 	} else {
-		for _, label := range strings.Split(host, ".") {
+		labels := strings.Split(host, ".")
+		last := labels[len(labels)-1]
+		if strings.Trim(last, "0123456789") == "" ||
+			strings.HasPrefix(last, "0x") && strings.Trim(last[2:], "0123456789abcdef") == "" {
+			return errors.New("hôte HTTPS non canonique")
+		}
+		for _, label := range labels {
 			if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' ||
 				strings.IndexFunc(label, func(r rune) bool { return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-') }) >= 0 {
 				return errors.New("hôte HTTPS non canonique")
