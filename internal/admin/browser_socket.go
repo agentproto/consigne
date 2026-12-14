@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/agentproto/consigne/internal/audit"
@@ -65,10 +66,16 @@ func (k *Core) ServeBrowserSocket(path string, key ed25519.PublicKey, uid int) (
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path || len(key) != ed25519.PublicKeySize || uid < 0 {
 		return nil, errors.New("configuration du socket navigateur invalide")
 	}
-	parent, err := os.Lstat(filepath.Dir(path))
-	if err != nil || !parent.IsDir() || parent.Mode().Perm()&0o022 != 0 {
-		return nil, errors.New("dossier du socket navigateur absent ou modifiable par un tiers")
+	parent, err := openBrowserSocketDirectory(filepath.Dir(path))
+	if err != nil {
+		return nil, err
 	}
+	defer parent.Close()
+	original, err := parent.Stat()
+	if err != nil {
+		return nil, err
+	}
+
 	if st, err := os.Lstat(path); err == nil {
 		if st.Mode()&os.ModeSocket == 0 {
 			return nil, errors.New("le chemin navigateur contient déjà un fichier")
@@ -87,6 +94,13 @@ func (k *Core) ServeBrowserSocket(path string, key ed25519.PublicKey, uid int) (
 	l, err := net.Listen("unix", path)
 	if err != nil {
 		return nil, err
+	}
+	// The ancestor walk excludes every untrusted path writer. Confirm that
+	// bind kept using the directory opened for validation before exposing it.
+	after, err := os.Lstat(filepath.Dir(path))
+	if err != nil || !os.SameFile(original, after) {
+		l.Close()
+		return nil, errors.New("dossier du socket navigateur remplacé")
 	}
 	if err := os.Chmod(path, 0o666); err != nil {
 		l.Close()
@@ -111,12 +125,65 @@ func (k *Core) ServeBrowserSocket(path string, key ed25519.PublicKey, uid int) (
 	return l, nil
 }
 
+// Walk a canonical path without following any component symlinks. Each
+// root opened for the next component is anchored in the validated directory.
+func openBrowserSocketDirectory(path string) (*os.File, error) {
+	root, err := os.OpenRoot("/")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { root.Close() }()
+	components := strings.Split(strings.TrimPrefix(path, "/"), "/")
+	uid := uint32(os.Geteuid())
+	for index, name := range components {
+		f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_DIRECTORY, 0)
+		if err != nil {
+			return nil, err
+		}
+		fi, err := f.Stat()
+		if err != nil {
+			f.Close()
+			return nil, err
+		}
+		info, ok := fi.Sys().(*syscall.Stat_t)
+		final := index == len(components)-1
+		if !ok || (info.Uid != 0 && info.Uid != uid) ||
+			(fi.Mode().Perm()&0o022 != 0 && (final || fi.Mode()&os.ModeSticky == 0)) ||
+			(final && info.Uid != uid) {
+			f.Close()
+			return nil, errors.New("dossier du socket navigateur modifiable par un tiers ou propriétaire inattendu")
+		}
+		if final {
+			return f, nil
+		}
+		next, err := root.OpenRoot(name)
+		if err == nil {
+			var actual os.FileInfo
+			actual, err = next.Stat(".")
+			if err == nil && !os.SameFile(fi, actual) {
+				err = errors.New("ancêtre du socket navigateur remplacé")
+			}
+			if err != nil {
+				next.Close()
+			}
+		}
+		f.Close()
+		if err != nil {
+			return nil, err
+		}
+		root.Close()
+		root = next
+	}
+	return nil, errors.New("dossier du socket navigateur absent")
+}
+
 func (k *Core) browserExchange(conn net.Conn, key ed25519.PublicKey) {
 	deadline := time.Now().Add(browserTimeout)
 	if conn.SetDeadline(deadline) != nil {
 		return
 	}
-	reader := bufio.NewReaderSize(io.LimitReader(conn, 128<<10), 8<<10)
+	const maxLine = 128 << 10
+	reader := bufio.NewReaderSize(io.LimitReader(conn, 8*maxLine), maxLine+1)
 	read := func() (browserWire, error) {
 		var msg browserWire
 		b, err := reader.ReadSlice('\n')

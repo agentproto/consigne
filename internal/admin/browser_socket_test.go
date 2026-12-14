@@ -4,6 +4,8 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -71,7 +73,7 @@ func TestBrowserSignedIntent(t *testing.T) {
 			var result string
 			switch msg.Method {
 			case "Page.getFrameTree":
-				result = `{"frameTree":{"frame":{"id":"root","loaderId":"loader","securityOrigin":"https://example.com"}}}`
+				result = `{"frameTree":{"frame":{"id":"root","loaderId":"loader","securityOrigin":"https://example.com","url":"https://example.com/` + strings.Repeat("x", 12<<10) + `"}}}`
 			case "Page.createIsolatedWorld":
 				result = `{"executionContextId":12}`
 			case "Runtime.evaluate":
@@ -110,4 +112,35 @@ func TestBrowserSignedIntent(t *testing.T) {
 		t.Fatal(err)
 	}
 	run(submit, "scope_denied", false)
+}
+
+func TestBrowserSocketDirectoryRefusesUntrustedAncestors(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := filepath.Join(root, "safe")
+	if err := os.Mkdir(child, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f, err := openBrowserSocketDirectory(child)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(child, link); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := openBrowserSocketDirectory(link); err == nil {
+		f.Close()
+		t.Fatal("symlink accepted")
+	}
+	if err := os.Chmod(root, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := openBrowserSocketDirectory(child); err == nil {
+		f.Close()
+		t.Fatal("writable ancestor accepted")
+	}
 }
