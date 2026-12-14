@@ -171,28 +171,41 @@ func listTargets(host, port string, timeout time.Duration) ([]target, error) {
 // La garde et l'écriture tournent dans un MONDE ISOLÉ de la page (ses prototypes et fonctions natives ne sont pas ceux
 // que le script de la page a pu redéfinir). La valeur ne figure dans aucun texte de script : elle voyage comme
 // ARGUMENT de Runtime.callFunctionOn (un client DevTools tiers ne la lit pas via Debugger.getScriptSource).
-const checkJS = `function(allow,types){
+const checkJS = `function(allow,types,exactOrigin,accountSelector,account){
  try{
   if(window.top!==window) return {s:'iframe'};
   var L=location,hn=L.hostname.toLowerCase(),lb=(hn==='localhost'||hn==='[::1]'||/^127\.\d+\.\d+\.\d+$/.test(hn));
   if(!(L.protocol==='https:'||(L.protocol==='http:'&&lb))) return {s:'scheme'};
+  if(exactOrigin && L.origin!==exactOrigin) return {s:'host'};
   var port=L.port||(L.protocol==='https:'?'443':'80'),ok=false;
   for(var i=0;i<allow.length;i++){var a=String(allow[i]).toLowerCase(),c=a.indexOf(':'),ah=c<0?a:a.slice(0,c),ap=c<0?'443':a.slice(c+1);
    if(ap!==port)continue;
    if(ah.indexOf('*.')===0){if(hn.length>ah.length-1&&hn.slice(-(ah.length-1))===ah.slice(1))ok=true}
    else if(ah===hn)ok=true}
-  if(!ok) return {s:'host',origin:L.origin};
+  if(!exactOrigin&&!ok) return {s:'host',origin:L.origin};
   var el=this;
   if(!el||el.tagName!=='INPUT') return {s:'not-input',origin:L.origin};
   var t=(el.getAttribute('type')||'text').toLowerCase();
   if(types.indexOf(t)<0) return {s:'bad-type',origin:L.origin,type:t};
   if(el.disabled||el.readOnly) return {s:'disabled',origin:L.origin};
   if(!el.isConnected) return {s:'detached',origin:L.origin};
-  if(arguments.length>2){
-   el.focus();
-   Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(el,arguments[2]);
-   el.dispatchEvent(new Event('input',{bubbles:true}));
-   el.dispatchEvent(new Event('change',{bubbles:true}));
+  var user;
+  if(exactOrigin){
+   if(!el.form || el.form.method!=='post' || (el.form.target && el.form.target!=='_self') ||
+      new URL(el.form.action).origin!==exactOrigin) return {s:'host'};
+   user=document.querySelector(accountSelector);
+   if(!user || user.tagName!=='INPUT' || (user.type!=='text' && user.type!=='email') ||
+      user.form!==el.form || user.disabled || user.readOnly) return {s:'not-input'};
+  }
+  if(arguments.length>5){
+   if(!exactOrigin) el.focus();
+   var set=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set;
+   if(user) set.call(user,account);
+   set.call(el,arguments[5]);
+   for(var input of user ? [user,el] : [el]){
+    input.dispatchEvent(new Event('input',{bubbles:true}));
+    input.dispatchEvent(new Event('change',{bubbles:true}));
+   }
   }
   return {s:'ok',origin:L.origin,type:t};
  }catch(e){return {s:'error'}}
@@ -262,21 +275,57 @@ func Fill(r Request) (Result, error) {
 	}
 	defer c.Close()
 	call := func(method string, params any) (json.RawMessage, error) { return c.Call(method, params, r.Timeout) }
+	return fillPage(r, types, Document{}, call)
+}
+
+// FillDocument uses a caller-owned CDP session attached to a single target.
+// Only an exact HTTPS origin and the attested document loader may receive the value.
+type Document struct {
+	Origin, Loader, Account, AccountSelector string
+}
+
+func FillDocument(selector string, document Document, value []byte, call func(string, any) (json.RawMessage, error)) error {
+	if selector == "" || len(selector) > 512 || document.Loader == "" || !strings.HasPrefix(document.Origin, "https://") ||
+		document.AccountSelector == "" || len(document.AccountSelector) > 512 {
+		return errors.New("document cible incomplet")
+	}
+	_, err := fillPage(Request{Selector: selector, Value: value, AllowHosts: []string{}}, []string{"password"}, document, call)
+	return err
+}
+
+type documentFrame struct {
+	ID             string `json:"id"`
+	LoaderID       string `json:"loaderId"`
+	SecurityOrigin string `json:"securityOrigin"`
+}
+
+func currentFrame(document Document, call func(string, any) (json.RawMessage, error)) (documentFrame, error) {
+	var tree struct {
+		FrameTree struct {
+			Frame documentFrame `json:"frame"`
+		} `json:"frameTree"`
+	}
 	ft, err := call("Page.getFrameTree", map[string]any{})
+	if err != nil {
+		return documentFrame{}, err
+	}
+	frame := &tree.FrameTree.Frame
+	if json.Unmarshal(ft, &tree) != nil || frame.ID == "" {
+		return documentFrame{}, errors.New("CDP : arbre de cadres illisible")
+	}
+	if document.Loader != "" && (frame.LoaderID != document.Loader || frame.SecurityOrigin != document.Origin) {
+		return documentFrame{}, errors.New("document cible changé ou origine interdite")
+	}
+	return *frame, nil
+}
+
+func fillPage(r Request, types []string, document Document, call func(string, any) (json.RawMessage, error)) (Result, error) {
+	var res Result
+	frame, err := currentFrame(document, call)
 	if err != nil {
 		return res, err
 	}
-	var tree struct {
-		FrameTree struct {
-			Frame struct {
-				ID string `json:"id"`
-			} `json:"frame"`
-		} `json:"frameTree"`
-	}
-	if json.Unmarshal(ft, &tree) != nil || tree.FrameTree.Frame.ID == "" {
-		return res, errors.New("CDP : arbre de cadres illisible")
-	}
-	iw, err := call("Page.createIsolatedWorld", map[string]any{"frameId": tree.FrameTree.Frame.ID, "worldName": "consigne"})
+	iw, err := call("Page.createIsolatedWorld", map[string]any{"frameId": frame.ID, "worldName": "consigne"})
 	if err != nil {
 		return res, err
 	}
@@ -305,7 +354,7 @@ func Fill(r Request) (Result, error) {
 		return res, errors.New("aucun champ ne correspond à --selector : valeur non envoyée")
 	}
 	args := func(withValue bool) []map[string]any {
-		a := []map[string]any{{"value": r.AllowHosts}, {"value": types}}
+		a := []map[string]any{{"value": r.AllowHosts}, {"value": types}, {"value": document.Origin}, {"value": document.AccountSelector}, {"value": document.Account}}
 		if withValue {
 			a = append(a, map[string]any{"value": string(r.Value)})
 		}
@@ -331,6 +380,11 @@ func Fill(r Request) (Result, error) {
 	// 1) contrôle SANS valeur ; 2) écriture, avec le même contrôle refait dans l'appel qui écrit.
 	st, err := run(false)
 	if err == nil && st.S == "ok" {
+		if document.Loader != "" {
+			if latest, err := currentFrame(document, call); err != nil || latest.ID != frame.ID {
+				return res, errors.New("document cible changé avant remplissage")
+			}
+		}
 		st, err = run(true)
 	}
 	if err != nil {

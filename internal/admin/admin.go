@@ -34,13 +34,16 @@ import (
 )
 
 type Core struct {
-	Dir    string
-	E      *engine.Engine
-	Listen string // adresse du proxy
-	mu     sync.Mutex
-	v      *vault.Vault
-	c      *vault.Content
-	timer  *time.Timer
+	browserReceipts map[string]browserReceipt
+	Version         string
+	Revision        string
+	Dir             string
+	E               *engine.Engine
+	Listen          string // adresse du proxy
+	mu              sync.Mutex
+	v               *vault.Vault
+	c               *vault.Content
+	timer           *time.Timer
 	// AutoLock : durée après laquelle le coffre se reverrouille seul (0 = jamais).
 	AutoLock time.Duration
 	rs       reqStore
@@ -554,6 +557,9 @@ func (k *Core) AddOpts(name string, value []byte, rule model.Rule, o AddOpts) (m
 // putLocked : crée ou remplace le secret (k.mu tenu, coffre déverrouillé, nom et valeur déjà vérifiés).
 func (k *Core) putLocked(name string, value []byte, rule model.Rule, o AddOpts, prof *profiles.Profile, what string) (model.SecretMeta, error) {
 	var none model.SecretMeta
+	if k.c.Values[browserKeyPrefix+name] != nil {
+		return none, errBrowserExists
+	}
 	signed := prof != nil && prof.Sign != ""
 	if err := checkRule(rule, signed); err != nil {
 		return none, err
@@ -818,6 +824,9 @@ func (k *Core) renameLocked(oldName, newName string) error {
 	if k.v == nil || !k.v.Unlocked() {
 		return errors.New("coffre verrouillé")
 	}
+	if k.c.Values[browserKeyPrefix+newName] != nil {
+		return errBrowserExists
+	}
 	idx := -1
 	for i, m := range k.c.Meta.Secrets {
 		if m.Name == newName {
@@ -1015,8 +1024,9 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 
 func (k *Core) Handler() http.Handler {
 	mux := http.NewServeMux()
+	k.registerBrowserAdmin(mux)
 	mux.HandleFunc("GET /v1/status", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, 200, map[string]any{"locked": !k.Unlocked(), "secrets": k.E.SecretCount(), "sessions": k.E.SessionCount(), "listen": k.Listen, "unknown_hosts": k.E.Unknown, "mlock_failures": secmem.MlockFailures()})
+		writeJSON(w, 200, map[string]any{"locked": !k.Unlocked(), "secrets": k.E.SecretCount(), "sessions": k.E.SessionCount(), "listen": k.Listen, "unknown_hosts": k.E.Unknown, "mlock_failures": secmem.MlockFailures(), "version": k.Version, "revision": k.Revision})
 	})
 	mux.HandleFunc("POST /v1/unlock", func(w http.ResponseWriter, r *http.Request) {
 		p := readLimited(r.Body, 1024)
