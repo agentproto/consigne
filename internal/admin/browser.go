@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -24,6 +25,8 @@ type BrowserCredential struct {
 	Principal string `json:"principal"`
 	Instance  string `json:"instance"`
 	Origin    string `json:"origin"`
+	Access    string `json:"access,omitempty"`
+	Revision  string `json:"revision,omitempty"`
 }
 
 // These encrypted records have no proxy metadata. The prefix cannot collide
@@ -36,7 +39,23 @@ var (
 	errBrowserMissing = errors.New("référence navigateur inconnue")
 )
 
+var browserApprover = regexp.MustCompile(`^agent:[a-z][a-z0-9_-]*(?:@[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*)?$`)
+
+func validBrowserAccess(access string) bool {
+	return access == "free" || access == "human" || access == "deny" || len(access) <= 128 && browserApprover.MatchString(access)
+}
+
+func (m BrowserCredential) policy() string {
+	if m.Access == "" {
+		return "deny"
+	}
+	return m.Access
+}
+
 func (m BrowserCredential) Validate() error {
+	if !validBrowserAccess(m.Access) {
+		return errors.New("accès navigateur : free, human, agent:identifiant ou deny")
+	}
 	if !nameRe(m.Name) || !nameRe(m.Principal) || !nameRe(m.Instance) || m.Account == "" ||
 		len(m.Account) > 256 || strings.IndexFunc(m.Account, func(r rune) bool { return r < ' ' || r == 127 }) >= 0 {
 		return errors.New("nom, compte, principal et instance valides requis")
@@ -106,7 +125,7 @@ func (k *Core) saveBrowserLocked(name string, next *secmem.Buf) error {
 	return nil
 }
 
-func (k *Core) changeBrowser(name string, metadata *BrowserCredential, value []byte, operation string) (BrowserCredential, error) {
+func (k *Core) changeBrowser(name string, metadata *BrowserCredential, value []byte, operation string, policy string) (BrowserCredential, error) {
 	var empty BrowserCredential
 	k.mu.Lock()
 	defer k.mu.Unlock()
@@ -122,11 +141,17 @@ func (k *Core) changeBrowser(name string, metadata *BrowserCredential, value []b
 		if previous == nil {
 			return empty, errBrowserMissing
 		}
-		stored, _, err := decodeBrowser(previous.Bytes())
+		stored, oldValue, err := decodeBrowser(previous.Bytes())
 		if err != nil {
 			return empty, err
 		}
 		metadata = &stored
+		if operation == http.MethodPatch {
+			metadata.Access = policy
+			value = oldValue
+		} else if metadata.Access == "" {
+			metadata.Access = "deny"
+		}
 	}
 	if operation == http.MethodDelete {
 		if err := k.saveBrowserLocked(name, nil); err != nil {
@@ -142,6 +167,7 @@ func (k *Core) changeBrowser(name string, metadata *BrowserCredential, value []b
 		if err := metadata.Validate(); err != nil {
 			return empty, err
 		}
+		metadata.Revision = newSecretID()
 		header, err := json.Marshal(metadata)
 		if err != nil {
 			return empty, err
@@ -158,6 +184,8 @@ func (k *Core) changeBrowser(name string, metadata *BrowserCredential, value []b
 	switch operation {
 	case http.MethodPut:
 		reason = "secret navigateur remplacé"
+	case http.MethodPatch:
+		reason = "politique du secret navigateur modifiée"
 	case http.MethodDelete:
 		reason = "secret navigateur révoqué"
 	}
@@ -183,6 +211,8 @@ func (k *Core) registerBrowserAdmin(mux *http.ServeMux) {
 			writeJSON(w, 500, map[string]string{"error": err.Error()})
 			return
 		}
+		m.Access = m.policy()
+		m.Revision = ""
 		writeJSON(w, 200, m)
 	})
 	change := func(w http.ResponseWriter, r *http.Request) {
@@ -192,7 +222,7 @@ func (k *Core) registerBrowserAdmin(mux *http.ServeMux) {
 			m = &BrowserCredential{
 				Name: name, Account: r.Header.Get("X-Browser-Account"),
 				Origin: r.Header.Get("X-Browser-Origin"), Instance: r.Header.Get("X-Browser-Instance"),
-				Principal: r.Header.Get("X-Browser-Principal"),
+				Principal: r.Header.Get("X-Browser-Principal"), Access: r.Header.Get("X-Browser-Access"),
 			}
 		}
 		value := secmem.New((16 << 10) + 1)
@@ -202,7 +232,7 @@ func (k *Core) registerBrowserAdmin(mux *http.ServeMux) {
 			writeJSON(w, 400, map[string]string{"error": "saisie illisible ou trop longue"})
 			return
 		}
-		result, err := k.changeBrowser(name, m, value.Bytes()[:n], r.Method)
+		result, err := k.changeBrowser(name, m, value.Bytes()[:n], r.Method, r.Header.Get("X-Browser-Access"))
 		if err != nil {
 			status := http.StatusBadRequest
 			if errors.Is(err, errBrowserExists) {
@@ -213,9 +243,10 @@ func (k *Core) registerBrowserAdmin(mux *http.ServeMux) {
 			writeJSON(w, status, map[string]string{"error": err.Error()})
 			return
 		}
+		result.Revision = ""
 		writeJSON(w, 200, result)
 	}
-	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodDelete} {
+	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete} {
 		mux.HandleFunc(method+" /v1/browser-secrets/{name}", change)
 	}
 }

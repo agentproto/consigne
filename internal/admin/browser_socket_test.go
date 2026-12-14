@@ -17,9 +17,9 @@ func TestBrowserSignedIntent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	scope := BrowserCredential{Name: "qa", Account: "test@example.com", Principal: "test", Instance: "test", Origin: "https://example.com"}
+	scope := BrowserCredential{Name: "qa", Account: "test@example.com", Principal: "test", Instance: "test", Access: "free", Origin: "https://example.com"}
 	const marker = "fictional-test-marker"
-	if _, err := k.changeBrowser(scope.Name, &scope, []byte(marker), "POST"); err != nil {
+	if _, err := k.changeBrowser(scope.Name, &scope, []byte(marker), "POST", ""); err != nil {
 		t.Fatal(err)
 	}
 	var signed browserWire
@@ -57,7 +57,7 @@ func TestBrowserSignedIntent(t *testing.T) {
 		values := 0
 		for {
 			msg := receive()
-			if msg.Error != "" || msg.Receipt != "" {
+			if msg.Error != "" || msg.Receipt != "" || msg.Access != "" {
 				if want != msg.Error {
 					t.Fatalf("error = %q, want %q", msg.Error, want)
 				}
@@ -67,6 +67,9 @@ func TestBrowserSignedIntent(t *testing.T) {
 				}
 				if values != wantValues {
 					t.Fatalf("CDP calls carrying the QA value = %d, want %d", values, wantValues)
+				}
+				if intent.Operation == "browser_policy" && msg.Error == "" {
+					return msg.Access + ":" + msg.Revision
 				}
 				return msg.Receipt
 			}
@@ -108,7 +111,31 @@ func TestBrowserSignedIntent(t *testing.T) {
 	run(submit, "", false)
 	run(submit, "receipt_denied", false)
 	submit.Receipt = run(spec, "", false)
-	if _, err := k.changeBrowser(scope.Name, nil, nil, "DELETE"); err != nil {
+	policy := spec
+	policy.Operation = "browser_policy"
+	if got := run(policy, "", false); !strings.HasPrefix(got, "free:") {
+		t.Fatal("free policy unavailable")
+	}
+	for _, access := range []string{"human", "agent:reviewer@owner/workspace"} {
+		stored, err := k.changeBrowser(scope.Name, nil, nil, "PATCH", access)
+		if err != nil || run(policy, "", false) != access+":"+stored.Revision || stored.Revision == "" {
+			t.Fatal("approval policy unavailable")
+		}
+		run(spec, "approval_required", false)
+		approved := spec
+		approved.ApprovedRevision = stored.Revision
+		run(approved, "", false)
+		if _, err := k.changeBrowser(scope.Name, nil, []byte(marker), "PUT", ""); err != nil {
+			t.Fatal(err)
+		}
+		run(approved, "approval_required", false)
+	}
+	if _, err := k.changeBrowser(scope.Name, nil, nil, "PATCH", "deny"); err != nil {
+		t.Fatal(err)
+	}
+	run(policy, "scope_denied", false)
+	run(spec, "scope_denied", false)
+	if _, err := k.changeBrowser(scope.Name, nil, nil, "DELETE", ""); err != nil {
 		t.Fatal(err)
 	}
 	run(submit, "scope_denied", false)

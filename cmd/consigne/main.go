@@ -58,8 +58,9 @@ Secrets  (la valeur se lit sur l'entrée standard, sans écho ; jamais dans les 
                                                    signature et faux jeton pré-remplis (aws/ovh : 2-3 lignes sur l'entrée standard)
   add      NOM --origin URL [--origin URL…] [--env VAR] [--location header:authorization:bearer] [--method M…]
                [--path-prefix P…] [--allow-write] [--read-only] [--allow-private] [--user LOGIN]      lecture seule par défaut
-  add      --browser NOM --account COMPTE --site https://hôte --principal ID --instance NOM
+  add      --browser NOM --account COMPTE --site https://hôte --principal ID --instance NOM --access free|human|agent:ID|deny
            enregistre un mot de passe à l’invite masquée. Ajouter --system pour viser le service macOS.
+  update --browser NOM --access free|human|agent:ID|deny [--system]
   list | rotate | rm --browser NOM [--system]       métadonnées, remplacement ou révocation
   migrate-env FICHIER.env [--apply] [--out MODELE]  plan de migration d'un .env (jamais les valeurs) ; --apply les range dans le coffre
   import   NOM --origin URL … [--sealed-file F]    importe une enveloppe scellée (format @agentproto/secrets) lue sur l'entrée standard
@@ -854,14 +855,14 @@ func client(cmd string, args []string) {
 	var p *parsed
 	switch cmd {
 	case "add":
-		addSpec.strs = append(addSpec.strs, "account", "site", "principal", "instance")
+		addSpec.strs = append(addSpec.strs, "account", "site", "principal", "instance", "access")
 		p = parse(cmd, args, withBools(addSpec, "browser", "system"))
 	case "import":
 		p = parse(cmd, args, withBools(addSpec, "system"))
 	case "list", "rotate", "rm":
 		p = parse(cmd, args, spec{bools: []string{"json", "browser", "system"}})
 	case "update":
-		p = parse(cmd, args, spec{strs: []string{"user"}, multis: []string{"origin", "location", "path-prefix", "method", "exec-allow", "fill-allow-host", "fill-field-types", "fill-cdp"}, bools: []string{"allow-write", "allow-private", "deny-private", "read-only", "allow-short", "deny-short", "exec-argv", "no-exec-argv", "exec-pin", "fill-cdp-any", "no-fill-cdp-any", "clear-exec-allow", "clear-fill", "widen", "json"}})
+		p = parse(cmd, args, spec{strs: []string{"user", "access"}, multis: []string{"origin", "location", "path-prefix", "method", "exec-allow", "fill-allow-host", "fill-field-types", "fill-cdp"}, bools: []string{"allow-write", "allow-private", "deny-private", "read-only", "allow-short", "deny-short", "exec-argv", "no-exec-argv", "exec-pin", "fill-cdp-any", "no-fill-cdp-any", "clear-exec-allow", "clear-fill", "widen", "json", "browser", "system"}})
 	case "exec":
 		p = parse(cmd, args, spec{strs: []string{"stdin-secret", "timeout"}, multis: []string{"secret"}, bools: []string{"stdin-newline", "json"}})
 	case "fill":
@@ -880,8 +881,8 @@ func client(cmd string, args []string) {
 	if p.b["system"] && (runtime.GOOS != "darwin" || p.s["state"] != "" || p.b["agent"]) {
 		die(errors.New("--system vise le service macOS et exclut --state et --agent"))
 	}
-	if cmd == "add" && !p.b["browser"] {
-		for _, key := range []string{"account", "site", "principal", "instance"} {
+	if (cmd == "add" || cmd == "update") && !p.b["browser"] {
+		for _, key := range []string{"account", "site", "principal", "instance", "access"} {
 			if _, provided := p.s[key]; provided {
 				die(fmt.Errorf("--%s nécessite --browser", key))
 			}

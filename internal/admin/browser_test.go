@@ -18,7 +18,7 @@ func TestBrowserCredentialLifecycle(t *testing.T) {
 	const replacement = "fictional-password-test-replaced"
 	headers := map[string]string{
 		"X-Browser-Account": "qa@example.com", "X-Browser-Origin": "https://login.example.com",
-		"X-Browser-Principal": "qa-agent", "X-Browser-Instance": "qa-profile",
+		"X-Browser-Access": "free", "X-Browser-Principal": "qa-agent", "X-Browser-Instance": "qa-profile",
 	}
 	call := func(handler http.Handler, method, value string, want int) *httptest.ResponseRecorder {
 		t.Helper()
@@ -77,7 +77,7 @@ func TestBrowserCredentialLifecycle(t *testing.T) {
 }
 
 func TestBrowserExactOrigin(t *testing.T) {
-	m := BrowserCredential{Name: "qa", Account: "test", Principal: "test", Instance: "test"}
+	m := BrowserCredential{Name: "qa", Account: "test", Principal: "test", Instance: "test", Access: "free"}
 	for _, origin := range []string{"https://example.com", "https://example.com:8443", "https://[::1]:8443"} {
 		m.Origin = origin
 		if err := m.Validate(); err != nil {

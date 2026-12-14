@@ -29,18 +29,19 @@ type browserReceipt struct {
 }
 
 type browserIntent struct {
-	Receipt         string `json:"receipt"`
-	Operation       string `json:"operation"`
-	Challenge       string `json:"challenge"`
-	ExpiresAt       int64  `json:"expires_at"`
-	Principal       string `json:"principal"`
-	Instance        string `json:"instance"`
-	Origin          string `json:"origin"`
-	Reference       string `json:"reference"`
-	Target          string `json:"target"`
-	Loader          string `json:"loader"`
-	Selector        string `json:"selector"`
-	AccountSelector string `json:"account_selector"`
+	Receipt          string `json:"receipt"`
+	ApprovedRevision string `json:"approved_revision"`
+	Operation        string `json:"operation"`
+	Challenge        string `json:"challenge"`
+	ExpiresAt        int64  `json:"expires_at"`
+	Principal        string `json:"principal"`
+	Instance         string `json:"instance"`
+	Origin           string `json:"origin"`
+	Reference        string `json:"reference"`
+	Target           string `json:"target"`
+	Loader           string `json:"loader"`
+	Selector         string `json:"selector"`
+	AccountSelector  string `json:"account_selector"`
 }
 
 type browserWire struct {
@@ -52,6 +53,8 @@ type browserWire struct {
 	Result    json.RawMessage `json:"result,omitempty"`
 	Error     string          `json:"error,omitempty"`
 	Receipt   string          `json:"receipt,omitempty"`
+	Access    string          `json:"access,omitempty"`
+	Revision  string          `json:"revision,omitempty"`
 }
 
 func browserNonce() string {
@@ -204,9 +207,9 @@ func (k *Core) browserExchange(conn net.Conn, key ed25519.PublicKey) {
 		return
 	}
 	var intent browserIntent
-	if json.Unmarshal(msg.Payload, &intent) != nil || (intent.Operation != "fill_password" && intent.Operation != "submit_login") || intent.Challenge != challenge ||
+	if json.Unmarshal(msg.Payload, &intent) != nil || (intent.Operation != "fill_password" && intent.Operation != "submit_login" && intent.Operation != "browser_policy") || intent.Challenge != challenge ||
 		intent.ExpiresAt <= time.Now().UnixMilli() || intent.ExpiresAt > deadline.UnixMilli() ||
-		intent.Target == "" || intent.Loader == "" || intent.Selector == "" ||
+		(intent.Operation != "browser_policy" && (intent.Target == "" || intent.Loader == "" || intent.Selector == "")) ||
 		len(intent.Target) > 128 || len(intent.Loader) > 128 || len(intent.Selector) > 512 {
 		refuse("attestation_invalid")
 		return
@@ -252,6 +255,15 @@ func (k *Core) browserExchange(conn net.Conn, key ed25519.PublicKey) {
 	if err := conn.SetDeadline(time.UnixMilli(intent.ExpiresAt)); err != nil {
 		return
 	}
+	access := m.policy()
+	if access == "deny" || !validBrowserAccess(access) {
+		refuse("scope_denied")
+		return
+	}
+	if intent.Operation == "browser_policy" {
+		_ = write(browserWire{Access: access, Revision: m.Revision})
+		return
+	}
 	now := time.Now()
 	for id, previous := range k.browserReceipts {
 		if !now.Before(previous.expires) {
@@ -270,6 +282,10 @@ func (k *Core) browserExchange(conn net.Conn, key ed25519.PublicKey) {
 		}
 		delete(k.browserReceipts, intent.Receipt)
 		_ = write(browserWire{Receipt: intent.Receipt})
+		return
+	}
+	if access != "free" && (m.Revision == "" || intent.ApprovedRevision != m.Revision) {
+		refuse("approval_required")
 		return
 	}
 	if len(k.browserReceipts) >= 128 {

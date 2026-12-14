@@ -101,6 +101,21 @@ func browserCredential(cmd string, p *parsed, dir string) error {
 	}
 	name := p.pos[0]
 	path := "/v1/browser-secrets/" + url.PathEscape(name)
+	for key := range p.s {
+		if key == "state" || key == "access" ||
+			cmd == "add" && (key == "account" || key == "site" || key == "principal" || key == "instance") {
+			continue
+		}
+		return fmt.Errorf("--%s est incompatible avec %s --browser", key, cmd)
+	}
+	for key := range p.m {
+		return fmt.Errorf("--%s est incompatible avec --browser", key)
+	}
+	for key := range p.b {
+		if key != "system" && key != "browser" && key != "json" {
+			return fmt.Errorf("--%s est incompatible avec --browser", key)
+		}
+	}
 	var method string
 	var headers map[string]string
 	switch cmd {
@@ -108,29 +123,15 @@ func browserCredential(cmd string, p *parsed, dir string) error {
 		method = http.MethodPost
 		metadata := admin.BrowserCredential{
 			Name: name, Account: p.s["account"], Origin: p.s["site"],
-			Principal: p.s["principal"], Instance: p.s["instance"],
+			Principal: p.s["principal"], Instance: p.s["instance"], Access: p.s["access"],
 		}
 		if err := metadata.Validate(); err != nil {
 			return err
 		}
-		for key := range p.s {
-			switch key {
-			case "account", "site", "principal", "instance", "state":
-			default:
-				return fmt.Errorf("--%s est incompatible avec --browser", key)
-			}
-		}
-		for key := range p.m {
-			return fmt.Errorf("--%s est incompatible avec --browser", key)
-		}
-		for key := range p.b {
-			if key != "system" && key != "browser" && key != "json" {
-				return fmt.Errorf("--%s est incompatible avec --browser", key)
-			}
-		}
 		headers = map[string]string{
 			"X-Browser-Account": metadata.Account, "X-Browser-Origin": metadata.Origin,
 			"X-Browser-Principal": metadata.Principal, "X-Browser-Instance": metadata.Instance,
+			"X-Browser-Access": metadata.Access,
 		}
 		if c, b := call(dir, http.MethodGet, path, nil, nil); c != http.StatusNotFound {
 			if c == http.StatusOK {
@@ -138,6 +139,9 @@ func browserCredential(cmd string, p *parsed, dir string) error {
 			}
 			apiErr(c, b)
 		}
+	case "update":
+		method = http.MethodPatch
+		headers = map[string]string{"X-Browser-Access": p.s["access"]}
 	case "list":
 		method = http.MethodGet
 	case "rotate":
@@ -171,8 +175,8 @@ func browserCredential(cmd string, p *parsed, dir string) error {
 	if err := json.Unmarshal(b, &m); err != nil {
 		return errors.New("réponse du coffre illisible")
 	}
-	message := map[string]string{"add": "Secret enregistré", "rotate": "Secret remplacé", "rm": "Secret révoqué", "list": "Secret enregistré"}
-	fmt.Printf("%s : %s\nCompte : %s\nRemplissage : %s · principal %s · instance %s\n",
-		message[cmd], m.Name, m.Account, m.Origin, m.Principal, m.Instance)
+	message := map[string]string{"add": "Secret enregistré", "rotate": "Secret remplacé", "rm": "Secret révoqué", "list": "Secret enregistré", "update": "Accès mis à jour"}
+	fmt.Printf("%s : %s\nCompte : %s\nRemplissage : %s · principal %s · instance %s · accès %s\n",
+		message[cmd], m.Name, m.Account, m.Origin, m.Principal, m.Instance, m.Access)
 	return nil
 }
