@@ -13,7 +13,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/agentproto/consigne/internal/audit"
 )
 
 func consoleHTTP(t *testing.T, sock string, method, path string) (int, map[string]string, []byte) {

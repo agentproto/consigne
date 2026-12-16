@@ -2,9 +2,6 @@ package admin
 
 import (
 	"bytes"
-	"io"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -40,14 +37,7 @@ func newCore(t *testing.T) *Core {
 	if err := Init(dir, pass); err != nil {
 		t.Fatal(err)
 	}
-	// audit goes to both logBuf (for tests that inspect it) and the on-disk file
-	// (for console/log features that read the file).
-	f, err := os.OpenFile(filepath.Join(dir, "audit.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = f.Close() })
-	k := &Core{Dir: dir, E: engine.New(audit.New(io.MultiWriter(logBuf, f)))}
+	k := &Core{Dir: dir, E: engine.New(audit.New(logBuf))}
 	if err := k.Unlock(pass); err != nil {
 		t.Fatal(err)
 	}

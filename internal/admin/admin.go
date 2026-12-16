@@ -1238,7 +1238,7 @@ func (k *Core) Handler() http.Handler {
 		}
 		body := readLimited(r.Body, 64<<10)
 		defer body.Wipe()
-		note, _ := base64.StdEncoding.DecodeString(r.Header.Get("X-Note"))
+			note, _ := base64.StdEncoding.DecodeString(r.Header.Get("X-Note"))
 		fake, err := k.ImportOpts(r.PathValue("name"), string(body.Bytes()), rule, AddOpts{Env: r.Header.Get("X-Env"), Profile: r.Header.Get("X-Profile"), Note: string(note)})
 		if err != nil {
 			writeJSON(w, 400, map[string]string{"error": err.Error()})

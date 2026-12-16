@@ -1,6 +1,7 @@
 package main
 
 import (
+	"net/url"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,7 +9,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -74,8 +74,8 @@ func consoleCmd(args []string) {
 	switch sub {
 	case "status":
 		var st struct {
-			Locked   bool     `json:"locked"`
-			Version  string   `json:"version"`
+			Locked  bool     `json:"locked"`
+			Version string   `json:"version"`
 			Passkeys []string `json:"passkeys"`
 		}
 		if json.Unmarshal(b, &st) != nil {
@@ -140,9 +140,7 @@ func consoleCall(sock, path string) ([]byte, error) {
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if resp.StatusCode != 200 {
-		var e struct {
-			Error string `json:"error"`
-		}
+		var e struct{ Error string `json:"error"` }
 		_ = json.Unmarshal(b, &e)
 		if e.Error == "" {
 			e.Error = strings.TrimSpace(string(b))

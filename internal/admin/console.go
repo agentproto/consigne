@@ -22,12 +22,12 @@ import (
 type consoleSecret struct {
 	Name     string     `json:"name"`
 	Rule     model.Rule `json:"rule"`
-	EnvVar   string     `json:"env_var"`
-	Profile  string     `json:"profile"`
-	Note     string     `json:"note"`
-	Created  string     `json:"created"`
-	Replaced string     `json:"replaced"`
-	LastUsed string     `json:"last_used"`
+	EnvVar   string     `json:"env_var,omitempty"`
+	Profile  string     `json:"profile,omitempty"`
+	Note     string     `json:"note,omitempty"`
+	Created  string     `json:"created,omitempty"`
+	Replaced string     `json:"replaced,omitempty"`
+	LastUsed string     `json:"last_used,omitempty"`
 }
 
 type consoleStatus struct {
