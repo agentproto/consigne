@@ -52,14 +52,17 @@ const (
 
 // SecretMeta : tout ce qui n'est pas la valeur.
 type SecretMeta struct {
-	ID      string `json:"id,omitempty"` // identifiant interne stable (survit au renommage) ; sert à la portée des sessions
-	Name    string `json:"name"`
-	Fake    string `json:"fake"` // secret simple : le faux jeton ; secret composé : celui de la première partie
-	EnvVar  string `json:"env_var,omitempty"`
-	Rule    Rule   `json:"rule"`
-	Profile string `json:"profile,omitempty"` // profil fournisseur utilisé à la création (information)
-	Sign    string `json:"sign,omitempty"`    // "" (injection) | SignAWS | SignOVH
-	Parts   []Part `json:"parts,omitempty"`   // secret composé
+	ID       string `json:"id,omitempty"` // identifiant interne stable (survit au renommage) ; sert à la portée des sessions
+	Name     string `json:"name"`
+	Fake     string `json:"fake"` // secret simple : le faux jeton ; secret composé : celui de la première partie
+	EnvVar   string `json:"env_var,omitempty"`
+	Rule     Rule   `json:"rule"`
+	Profile  string `json:"profile,omitempty"` // profil fournisseur utilisé à la création (information)
+	Sign     string `json:"sign,omitempty"`    // "" (injection) | SignAWS | SignOVH
+	Parts    []Part `json:"parts,omitempty"`   // secret composé
+	Note     string `json:"note,omitempty"`     // texte non secret, choisi par l'humain
+	Created  string `json:"created,omitempty"`  // date de création (RFC3339)
+	Replaced string `json:"replaced,omitempty"` // date du dernier remplacement de la valeur (RFC3339)
 }
 
 // PartBytes retourne la partie i de la valeur composée, SANS copie (tranche de la valeur d'origine).

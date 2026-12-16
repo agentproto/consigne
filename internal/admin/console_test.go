@@ -1,0 +1,271 @@
+package admin
+
+import (
+	"bufio"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+)
+
+func consoleHTTP(t *testing.T, sock string, method, path string) (int, map[string]string, []byte) {
+	t.Helper()
+	c, err := net.Dial("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	req, _ := http.NewRequest(method, "http://console"+path, nil)
+	if err := req.Write(c); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(c), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b := make([]byte, 0)
+	buf := make([]byte, 4096)
+	for {
+		n, rerr := resp.Body.Read(buf)
+		if n > 0 {
+			b = append(b, buf[:n]...)
+		}
+		if rerr != nil {
+			break
+		}
+	}
+	h := map[string]string{}
+	for k, v := range resp.Header {
+		if len(v) > 0 {
+			h[k] = v[0]
+		}
+	}
+	return resp.StatusCode, h, b
+}
+
+func TestConsoleSocketReadOnlyAndUID(t *testing.T) {
+	k := newCore(t)
+	sock := filepath.Join(t.TempDir(), "console.sock")
+	ln, err := k.ServeConsoleSocket(sock, os.Getuid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	// status
+	code, _, body := consoleHTTP(t, sock, http.MethodGet, "/v1/console/status")
+	if code != 200 {
+		t.Fatalf("status code=%d body=%s", code, string(body))
+	}
+	var st struct {
+		Locked   bool     `json:"locked"`
+		Version  string   `json:"version"`
+		Passkeys []string `json:"passkeys"`
+	}
+	if err := json.Unmarshal(body, &st); err != nil {
+		t.Fatalf("json: %v body=%s", err, string(body))
+	}
+	if st.Locked || st.Passkeys == nil || len(st.Passkeys) != 0 {
+		t.Fatalf("unexpected status: %+v", st)
+	}
+
+	// unknown route refused and logged
+	code, _, body = consoleHTTP(t, sock, http.MethodGet, "/v1/secrets")
+	if code != 404 {
+		t.Fatalf("expected 404, got %d: %s", code, string(body))
+	}
+	if !strings.Contains(logBuf.String(), "console-denied") || !strings.Contains(logBuf.String(), "GET /v1/secrets") {
+		t.Fatalf("denial not logged: %s", logBuf.String())
+	}
+	if !strings.Contains(logBuf.String(), "uid=") {
+		t.Fatalf("peer not logged: %s", logBuf.String())
+	}
+
+	// wrong method refused
+	code, _, _ = consoleHTTP(t, sock, http.MethodPost, "/v1/console/status")
+	if code != 404 {
+		t.Fatalf("expected 404 for POST, got %d", code)
+	}
+
+	// wrong uid refused
+	sock2 := filepath.Join(t.TempDir(), "console2.sock")
+	ln2, err := k.ServeConsoleSocket(sock2, os.Getuid()+99999)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln2.Close()
+	code, _, body = consoleHTTP(t, sock2, http.MethodGet, "/v1/console/status")
+	if code != 403 {
+		t.Fatalf("expected 403, got %d: %s", code, string(body))
+	}
+	if !strings.Contains(logBuf.String(), "uid refus") {
+		t.Fatalf("uid refusal not logged: %s", logBuf.String())
+	}
+}
+
+func randomHex(n int) string {
+	b := make([]byte, n)
+	rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+func TestConsoleNeverLeaksSecretValue(t *testing.T) {
+	logBuf.Reset()
+	k := newCore(t)
+	canary := "QA-CANARI-CONSIGNE-" + randomHex(8)
+	if _, err := k.AddOpts("svc/console", []byte(canary), rule0, AddOpts{Env: "SVC_TOKEN", Note: "note sans secret"}); err != nil {
+		t.Fatal(err)
+	}
+	// generate some audit entries including a deny on the secret
+	k.E.Audit.Record(audit.Event{Result: "allow", Secret: "svc/console", Reason: "test"})
+	k.E.Audit.Record(audit.Event{Result: "deny", Secret: "svc/console", Reason: "test"})
+
+	sock := filepath.Join(t.TempDir(), "console.sock")
+	ln, err := k.ServeConsoleSocket(sock, os.Getuid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	paths := []string{
+		"/v1/console/status",
+		"/v1/console/secrets",
+		"/v1/console/log",
+		"/v1/console/log?secret=svc/console&n=50",
+	}
+	var all []byte
+	for _, p := range paths {
+		code, _, body := consoleHTTP(t, sock, http.MethodGet, p)
+		if code != 200 {
+			t.Fatalf("%s code=%d body=%s", p, code, string(body))
+		}
+		all = append(all, body...)
+		all = append(all, '\n')
+	}
+	// also include audit log on disk
+	auditBytes, _ := os.ReadFile(k.AuditPath())
+	all = append(all, auditBytes...)
+
+	forbidden := []string{
+		canary,
+		base64.StdEncoding.EncodeToString([]byte(canary)),
+		base64.RawURLEncoding.EncodeToString([]byte(canary)),
+		base64.RawStdEncoding.EncodeToString([]byte(canary)),
+		hex.EncodeToString([]byte(canary)),
+	}
+	for _, f := range forbidden {
+		if f == "" {
+			continue
+		}
+		if strings.Contains(string(all), f) {
+			t.Fatalf("forbidden value found in console output/audit: %q", f)
+		}
+	}
+	// sanity: secret name and note present
+	if !strings.Contains(string(all), "svc/console") {
+		t.Fatalf("expected secret name in output: %s", string(all))
+	}
+	if !strings.Contains(string(all), "note sans secret") {
+		t.Fatalf("expected note in output: %s", string(all))
+	}
+	// no fake token either
+	metas := k.List()
+	if len(metas) != 1 {
+		t.Fatalf("metas=%d", len(metas))
+	}
+	if strings.Contains(string(all), metas[0].Fake) {
+		t.Fatalf("fake token leaked in console output")
+	}
+	// console list should include expected fields
+	var secrets []map[string]any
+	_, _, body := consoleHTTP(t, sock, http.MethodGet, "/v1/console/secrets")
+	if err := json.Unmarshal(body, &secrets); err != nil {
+		t.Fatal(err)
+	}
+	if len(secrets) != 1 {
+		t.Fatalf("secrets=%d", len(secrets))
+	}
+	s := secrets[0]
+	for _, key := range []string{"name", "rule", "env_var", "note", "created", "replaced", "last_used"} {
+		if _, ok := s[key]; !ok {
+			t.Fatalf("missing key %s in %v", key, s)
+		}
+	}
+	// last_used should be set from audit
+	if s["last_used"] == "" {
+		t.Fatalf("last_used not set: %v", s)
+	}
+	// ensure no fake field
+	if _, ok := s["fake"]; ok {
+		t.Fatalf("fake field exposed: %v", s)
+	}
+}
+
+func TestConsoleLogPaginationAndChain(t *testing.T) {
+	k := newCore(t)
+	// create some events
+	for i := 0; i < 5; i++ {
+		k.E.Audit.Record(audit.Event{Result: "admin", Secret: "s1", Reason: "e"})
+	}
+	sock := filepath.Join(t.TempDir(), "console.sock")
+	ln, err := k.ServeConsoleSocket(sock, os.Getuid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	code, _, body := consoleHTTP(t, sock, http.MethodGet, "/v1/console/log?n=2")
+	if code != 200 {
+		t.Fatalf("code=%d body=%s", code, string(body))
+	}
+	var resp struct {
+		Lines []json.RawMessage `json:"lines"`
+		Chain struct {
+			OK    bool `json:"ok"`
+			Lines int  `json:"lines"`
+		} `json:"chain"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		t.Fatal(err)
+	}
+	if !resp.Chain.OK || resp.Chain.Lines == 0 {
+		t.Fatalf("chain: %+v", resp.Chain)
+	}
+	if len(resp.Lines) != 2 {
+		t.Fatalf("lines=%d", len(resp.Lines))
+	}
+
+	// tamper audit
+	b, _ := os.ReadFile(k.AuditPath())
+	// corrupt a character
+	if len(b) > 20 {
+		b[20] = 'X'
+	}
+	if err := os.WriteFile(k.AuditPath(), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, _, body = consoleHTTP(t, sock, http.MethodGet, "/v1/console/log?n=2")
+	if code != 200 {
+		t.Fatalf("code=%d", code)
+	}
+	var resp2 struct {
+		Chain struct {
+			OK           bool `json:"ok"`
+			AlteredAfter *int `json:"altered_after"`
+		} `json:"chain"`
+	}
+	if err := json.Unmarshal(body, &resp2); err != nil {
+		t.Fatal(err)
+	}
+	if resp2.Chain.OK || resp2.Chain.AlteredAfter == nil {
+		t.Fatalf("expected altered chain: %s", string(body))
+	}
+
+}

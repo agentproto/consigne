@@ -495,6 +495,15 @@ func (k *Core) Add(name string, value []byte, rule model.Rule, env string) (stri
 type AddOpts struct {
 	Env     string
 	Profile string
+	Note    string
+}
+
+func cleanMetaNote(s string) (string, error) {
+	n := cleanText(s, 200)
+	if len(n) > 400 {
+		return "", errors.New("note : trop longue")
+	}
+	return n, nil
 }
 
 func validOrigin(o string) error {
@@ -560,6 +569,10 @@ func (k *Core) putLocked(name string, value []byte, rule model.Rule, o AddOpts, 
 	if k.c.Values[browserKeyPrefix+name] != nil {
 		return none, errBrowserExists
 	}
+	note, err := cleanMetaNote(o.Note)
+	if err != nil {
+		return none, err
+	}
 	signed := prof != nil && prof.Sign != ""
 	if err := checkRule(rule, signed); err != nil {
 		return none, err
@@ -568,7 +581,7 @@ func (k *Core) putLocked(name string, value []byte, rule model.Rule, o AddOpts, 
 		rule.MaxOccurrences = 1
 	}
 	fk, _ := hex.DecodeString(k.c.Meta.FakeKey)
-	meta := model.SecretMeta{Name: name, EnvVar: o.Env, Rule: rule}
+	meta := model.SecretMeta{Name: name, EnvVar: o.Env, Rule: rule, Note: note}
 	if prof != nil {
 		meta.Profile = prof.Name
 	}
@@ -605,11 +618,21 @@ func (k *Core) putLocked(name string, value []byte, rule model.Rule, o AddOpts, 
 		meta.Fake = faketoken.New(fk, name, value, hints...)
 	}
 	meta.ID = newSecretID()
+	now := time.Now().UTC().Format(time.RFC3339)
+	meta.Created = now
+	meta.Replaced = now
 	replaced := false
 	for i := range k.c.Meta.Secrets {
 		if k.c.Meta.Secrets[i].Name == name {
-			if k.c.Meta.Secrets[i].ID != "" {
-				meta.ID = k.c.Meta.Secrets[i].ID // remplacement/rotation : même secret, même identifiant
+			old := k.c.Meta.Secrets[i]
+			if old.ID != "" {
+				meta.ID = old.ID // remplacement/rotation : même secret, même identifiant
+			}
+			if old.Created != "" {
+				meta.Created = old.Created
+			}
+			if o.Note == "" {
+				meta.Note = old.Note
 			}
 			k.c.Meta.Secrets[i] = meta
 			replaced = true
@@ -750,6 +773,38 @@ func Widening(old, nu model.Rule) []string {
 		d = append(d, "occurrences max")
 	}
 	return d
+}
+
+// UpdateNote remplace la note non secrète d'un secret.
+func (k *Core) UpdateNote(name, note string, clear bool) (model.SecretMeta, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	var none model.SecretMeta
+	if k.v == nil || !k.v.Unlocked() {
+		return none, errors.New("coffre verrouillé")
+	}
+	for i := range k.c.Meta.Secrets {
+		m := &k.c.Meta.Secrets[i]
+		if m.Name != name {
+			continue
+		}
+		if clear {
+			m.Note = ""
+		} else {
+			n, err := cleanMetaNote(note)
+			if err != nil {
+				return none, err
+			}
+			m.Note = n
+		}
+		meta := *m
+		if err := k.v.Save(k.c); err != nil {
+			return none, err
+		}
+		k.E.Audit.Record(audit.Event{Result: "admin", Secret: name, Reason: "note modifiée"})
+		return meta, k.rebuildLocked()
+	}
+	return none, errors.New("secret inconnu : " + name)
 }
 
 // UpdateRule remplace la règle d'un secret existant. La valeur, le faux jeton et le profil ne changent pas.
@@ -1062,6 +1117,15 @@ func (k *Core) Handler() http.Handler {
 		}
 		writeJSON(w, 200, map[string]any{"name": m.Name, "rule": m.Rule})
 	})
+	mux.HandleFunc("PUT /v1/secrets/{name}/note", func(w http.ResponseWriter, r *http.Request) {
+		noteRaw, _ := base64.StdEncoding.DecodeString(r.Header.Get("X-Note"))
+		m, err := k.UpdateNote(r.PathValue("name"), string(noteRaw), r.URL.Query().Get("clear") == "1")
+		if err != nil {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"name": m.Name, "note": m.Note})
+	})
 	mux.HandleFunc("POST /v1/secrets/{name}/rename", func(w http.ResponseWriter, r *http.Request) {
 		to := r.URL.Query().Get("to")
 		if err := k.Rename(r.PathValue("name"), to); err != nil {
@@ -1124,7 +1188,8 @@ func (k *Core) Handler() http.Handler {
 		}
 		val := readLimited(r.Body, 16<<10)
 		defer val.Wipe()
-		m, err := k.AddOpts(r.PathValue("name"), val.Bytes(), rule, AddOpts{Env: r.Header.Get("X-Env"), Profile: r.Header.Get("X-Profile")})
+		note, _ := base64.StdEncoding.DecodeString(r.Header.Get("X-Note"))
+		m, err := k.AddOpts(r.PathValue("name"), val.Bytes(), rule, AddOpts{Env: r.Header.Get("X-Env"), Profile: r.Header.Get("X-Profile"), Note: string(note)})
 		if err != nil {
 			writeJSON(w, 400, map[string]string{"error": err.Error()})
 			return
@@ -1173,7 +1238,8 @@ func (k *Core) Handler() http.Handler {
 		}
 		body := readLimited(r.Body, 64<<10)
 		defer body.Wipe()
-		fake, err := k.ImportOpts(r.PathValue("name"), string(body.Bytes()), rule, AddOpts{Env: r.Header.Get("X-Env"), Profile: r.Header.Get("X-Profile")})
+			note, _ := base64.StdEncoding.DecodeString(r.Header.Get("X-Note"))
+		fake, err := k.ImportOpts(r.PathValue("name"), string(body.Bytes()), rule, AddOpts{Env: r.Header.Get("X-Env"), Profile: r.Header.Get("X-Profile"), Note: string(note)})
 		if err != nil {
 			writeJSON(w, 400, map[string]string{"error": err.Error()})
 			return
