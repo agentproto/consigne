@@ -57,9 +57,9 @@ type SecretMeta struct {
 	Fake     string `json:"fake"` // secret simple : le faux jeton ; secret composé : celui de la première partie
 	EnvVar   string `json:"env_var,omitempty"`
 	Rule     Rule   `json:"rule"`
-	Profile  string `json:"profile,omitempty"` // profil fournisseur utilisé à la création (information)
-	Sign     string `json:"sign,omitempty"`    // "" (injection) | SignAWS | SignOVH
-	Parts    []Part `json:"parts,omitempty"`   // secret composé
+	Profile  string `json:"profile,omitempty"`  // profil fournisseur utilisé à la création (information)
+	Sign     string `json:"sign,omitempty"`     // "" (injection) | SignAWS | SignOVH
+	Parts    []Part `json:"parts,omitempty"`    // secret composé
 	Note     string `json:"note,omitempty"`     // texte non secret, choisi par l'humain
 	Created  string `json:"created,omitempty"`  // date de création (RFC3339)
 	Replaced string `json:"replaced,omitempty"` // date du dernier remplacement de la valeur (RFC3339)
