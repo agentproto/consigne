@@ -76,3 +76,10 @@ Installation isolée : le démon tourne sous un utilisateur dédié, l'état est
 - `consigne mcp` : MCP (JSON-RPC 2.0, stdio) ; outils `secrets_list`, `secrets_profiles`, `secrets_status`, `secrets_audit_tail`, `secrets_request_access`, `secrets_request_status`. Jamais de valeur, de faux jeton ni de phrase de passe ; schémas fermés ; il ne parle qu'à `agent.sock` (API minimale, 0600).
 - `requests [--all] [--json]`, `approve ID`, `deny ID` : l'humain décide ; `approve` étend la règle du secret (méthodes / préfixes de chemin), journalisé.
 - Preuve : `scripts/e2e-mcp.mjs BINAIRE`. Contrat : AIP-19 v2 (manifeste `secrets/v2` et interface `Broker`, paquet `@agentproto/secrets`).
+
+## Socket console (lecture seule)
+- `serve --console-sock CHEMIN --console-uid UID` expose un socket Unix séparé (0600) pour une console locale en lecture seule.
+- Routes (liste blanche) : `/v1/console/secrets` (métadonnées, sans valeur ni faux jeton), `/v1/console/log` (journal filtré/paginé + état de la chaîne), `/v1/console/status` (verrouillé, version, passkeys, empreinte UI).
+- Le pair est identifié (UID/PID) ; un autre UID ou une route hors liste est refusé et journalisé.
+- CLI : `consigne console list|log|status --console-sock CHEMIN --json` (ou `CONSIGNE_CONSOLE_SOCK`). Aucune option n'accepte une valeur de secret.
+- Détails : `docs/console.md`.

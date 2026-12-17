@@ -386,25 +386,50 @@ func updateSecret(p *parsed) {
 	if p.b["deny-private"] {
 		rule.AllowPrivate, changed = false, true
 	}
-	if !changed {
+	noteChanged := false
+	if _, ok := p.s["note"]; ok || p.b["clear-note"] {
+		noteChanged = true
+	}
+	if !changed && !noteChanged {
 		die(errors.New("update : aucune option à appliquer"))
 	}
-	rj, _ := json.Marshal(rule)
-	path := "/v1/secrets/" + url.PathEscape(name) + "/rule"
-	if p.b["widen"] {
-		path += "?widen=1"
+	if changed {
+		rj, _ := json.Marshal(rule)
+		path := "/v1/secrets/" + url.PathEscape(name) + "/rule"
+		if p.b["widen"] {
+			path += "?widen=1"
+		}
+		c, b := call(dir, "PUT", path, map[string]string{"X-Rule": base64.StdEncoding.EncodeToString(rj)}, nil)
+		if c != 200 {
+			apiErr(c, b)
+		}
+		if p.wantJSON() && !noteChanged {
+			fmt.Print(string(b))
+			return
+		}
+		fmt.Printf("règle de %s mise à jour (la valeur n'a pas changé)\n  origines : %s\n  droits   : %s%s\n", name, strings.Join(rule.AllowedOrigins, ", "), rightsOf(rule.Methods), extrasOf(rule))
+		if len(rule.PathPrefixes) > 0 {
+			fmt.Printf("  chemins  : %s\n", strings.Join(rule.PathPrefixes, ", "))
+		}
 	}
-	c, b := call(dir, "PUT", path, map[string]string{"X-Rule": base64.StdEncoding.EncodeToString(rj)}, nil)
-	if c != 200 {
-		apiErr(c, b)
-	}
-	if p.wantJSON() {
-		fmt.Print(string(b))
-		return
-	}
-	fmt.Printf("règle de %s mise à jour (la valeur n'a pas changé)\n  origines : %s\n  droits   : %s%s\n", name, strings.Join(rule.AllowedOrigins, ", "), rightsOf(rule.Methods), extrasOf(rule))
-	if len(rule.PathPrefixes) > 0 {
-		fmt.Printf("  chemins  : %s\n", strings.Join(rule.PathPrefixes, ", "))
+	if noteChanged {
+		path := "/v1/secrets/" + url.PathEscape(name) + "/note"
+		if p.b["clear-note"] {
+			path += "?clear=1"
+		}
+		c, b := call(dir, "PUT", path, map[string]string{"X-Note": base64.StdEncoding.EncodeToString([]byte(p.s["note"]))}, nil)
+		if c != 200 {
+			apiErr(c, b)
+		}
+		if p.wantJSON() {
+			fmt.Print(string(b))
+			return
+		}
+		if p.b["clear-note"] {
+			fmt.Printf("note de %s effacée\n", name)
+		} else {
+			fmt.Printf("note de %s mise à jour\n", name)
+		}
 	}
 }
 
