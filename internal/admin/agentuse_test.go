@@ -140,7 +140,7 @@ func TestAgentExecAndFill(t *testing.T) {
 		t.Fatalf("%d %s", rr.Code, rr.Body)
 	}
 	// refusals: outside the allowlist, secret without allowlist, unknown field
-	if rr := post("/v1/exec", ExecReq{Secrets: []string{"acct/pwd"}, Argv: []string{echo, "autre", "{acct/pwd}"}}); rr.Code != 400 {
+	if rr := post("/v1/exec", ExecReq{Secrets: []string{"acct/pwd"}, Argv: []string{echo, "other", "{acct/pwd}"}}); rr.Code != 400 {
 		t.Fatalf("prefix: %d", rr.Code)
 	}
 	if rr := post("/v1/exec", ExecReq{Secrets: []string{"acct/closed"}, Argv: []string{echo, "hi", "{acct/closed}"}}); rr.Code != 400 {
@@ -218,7 +218,7 @@ func TestPublicDirSafety(t *testing.T) {
 	// symbolic link refused
 	target := filepath.Join(base, "target")
 	os.Mkdir(target, 0o700)
-	link := filepath.Join(base, "lien")
+	link := filepath.Join(base, "link")
 	os.Symlink(target, link)
 	if err := prepareSockDir(link, state); err == nil {
 		t.Fatal("symbolic link accepted")
@@ -227,7 +227,7 @@ func TestPublicDirSafety(t *testing.T) {
 		t.Fatal("the link target was modified")
 	}
 	// parent writable by everyone (without sticky) refused
-	open := filepath.Join(base, "ouvert")
+	open := filepath.Join(base, "open")
 	os.Mkdir(open, 0o700)
 	os.Chmod(open, 0o777)
 	if err := prepareSockDir(filepath.Join(open, "pub"), state); err == nil {
@@ -321,7 +321,7 @@ func TestAgentSessionCaps(t *testing.T) {
 	for i := 0; i < maxAgentSessions+2; i++ {
 		agentDo(k, "POST", "/v1/run/session", `{}`)
 	}
-	if rr := agentDo(k, "POST", "/v1/run/session", `{}`); rr.Code != 400 || !strings.Contains(rr.Body.String(), "too many sessions") {
+	if rr := agentDo(k, "POST", "/v1/run/session", `{}`); rr.Code != 400 || !strings.Contains(rr.Body.String(), "too many agent sessions") {
 		t.Fatalf("session cap: %d %s", rr.Code, rr.Body)
 	}
 	if n := k.E.SessionCount(); n > maxAgentSessions {

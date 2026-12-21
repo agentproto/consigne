@@ -62,7 +62,7 @@ func TestExec(t *testing.T) {
 		t.Fatalf("output not filtered: %q", resp.Stdout)
 	}
 	log := logBuf.String()
-	if !strings.Contains(log, `"result":"exec"`) || !strings.Contains(log, "{acct/pwd}") || !strings.Contains(log, "(sortie 0)") || strings.Contains(log, "Tr0ub4dor") {
+	if !strings.Contains(log, `"result":"exec"`) || !strings.Contains(log, "{acct/pwd}") || !strings.Contains(log, "(exit 0)") || strings.Contains(log, "Tr0ub4dor") {
 		t.Fatalf("log: %s", log)
 	}
 }
@@ -152,7 +152,7 @@ func TestExecArgvOptInShortAndPin(t *testing.T) {
 	if _, err := k.UpdateRule("s2", rp, true); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := k.Exec(ExecReq{Secrets: []string{"s2"}, Argv: []string{echo, "hi", "{s2}"}}); err == nil || !strings.Contains(err.Error(), "empreinte") {
+	if _, err := k.Exec(ExecReq{Secrets: []string{"s2"}, Argv: []string{echo, "hi", "{s2}"}}); err == nil || !strings.Contains(err.Error(), "fingerprint") {
 		t.Fatalf("wrong fingerprint accepted: %v", err)
 	}
 }
@@ -228,7 +228,7 @@ func TestRemoveDeniesPendingAndRenameBlocksRace(t *testing.T) {
 	if _, err := k.AddOpts("a", []byte("0123456789abcdef"), rule0, AddOpts{}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := k.CreateRequest("a", []string{"POST"}, nil, "besoin", "t"); err != nil {
+	if _, err := k.CreateRequest("a", []string{"POST"}, nil, "need", "t"); err != nil {
 		t.Fatal(err)
 	}
 	if err := k.Remove("a"); err != nil {

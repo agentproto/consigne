@@ -90,7 +90,7 @@ func TestRoundTripAndTamper(t *testing.T) {
 		"tag": func(e *envelope) { e.Tag = "AAAA" + e.Tag[4:] },
 		"iv":  func(e *envelope) { e.IV = "AAAA" + e.IV[4:] },
 		"v":   func(e *envelope) { e.V = 2 },
-		"alg": func(e *envelope) { e.Alg = "autre" },
+		"alg": func(e *envelope) { e.Alg = "other" },
 	} {
 		e := env
 		mut(&e)

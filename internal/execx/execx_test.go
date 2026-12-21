@@ -70,7 +70,7 @@ func TestSubstituteAndRedact(t *testing.T) {
 		t.Fatalf("%q %v", args, n)
 	}
 	if Placeholders([]string{"c", "{PWD}", "x{PWD}y{PWD}"}, "PWD") != 3 {
-		t.Fatal("compte")
+		t.Fatal("count")
 	}
 	out := "echo " + string(val) + " " + shellSingle(string(val)) + " q=%s p=" + "p%40ss%20w%27rd%261" + " adb=p@ss%sw'rd&1"
 	got := string(Redact([]byte(out), [][]byte{val}))
@@ -144,7 +144,7 @@ func TestCheckBinaryAndPin(t *testing.T) {
 	h1, _ := FileSHA256(f)
 	os.WriteFile(f, []byte("y"), 0o755)
 	if h2, _ := FileSHA256(f); h1 == h2 || len(h1) != 64 {
-		t.Fatal("empreinte")
+		t.Fatal("fingerprint")
 	}
 }
 

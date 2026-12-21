@@ -287,12 +287,12 @@ func TestPageAllowed(t *testing.T) {
 	}
 	for _, bad := range []string{"*", "*.com", "https://a.com", "a.com/x", "*.github.io", "*.vercel.app", "*.co.uk", "*.Pages.dev", "a.*.example.com"} {
 		if ValidHosts([]string{bad}) == nil {
-			t.Errorf("ValidHosts accepte %q", bad)
+			t.Errorf("ValidHosts accepts %q", bad)
 		}
 	}
 	for _, good := range []string{"a.example.com", "*.example.com", "127.0.0.1:80", "mon.github.io", "*.mon.github.io"} {
 		if err := ValidHosts([]string{good}); err != nil {
-			t.Errorf("ValidHosts refuse %q : %v", good, err)
+			t.Errorf("ValidHosts refuses %q: %v", good, err)
 		}
 	}
 }

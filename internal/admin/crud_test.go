@@ -82,7 +82,7 @@ func TestUpdateRuleAndRotate(t *testing.T) {
 		t.Fatal("dangerous wildcard accepted")
 	}
 	if _, err := k.UpdateRule("nope", nr, true); err == nil {
-		t.Fatal("secret inconnu")
+		t.Fatal("unknown secret")
 	}
 	rm, err := k.Rotate("stripe/acme/test", []byte("sk_test_ffffffffffffffff"))
 	if err != nil || rm.Fake != m.Fake || rm.EnvVar != "STRIPE_API_KEY" || rm.Rule.AllowedOrigins[0] != "https://api2.example.com" || len(rm.Rule.Methods) != 0 {
@@ -91,11 +91,11 @@ func TestUpdateRuleAndRotate(t *testing.T) {
 	if string(k.c.Values["stripe/acme/test"].Bytes()) != "sk_test_ffffffffffffffff" {
 		t.Fatal("value not replaced")
 	}
-	if _, err := k.Rotate("stripe/acme/test", []byte("court")); err == nil {
+	if _, err := k.Rotate("stripe/acme/test", []byte("short")); err == nil {
 		t.Fatal("short value accepted")
 	}
 	if _, err := k.Rotate("nope", []byte("sk_test_ffffffffffffffff")); err == nil {
-		t.Fatal("secret inconnu")
+		t.Fatal("unknown secret")
 	}
 	if len(k.List()) != 1 {
 		t.Fatal("rotation must not duplicate")
@@ -140,10 +140,10 @@ func TestRename(t *testing.T) {
 	if _, err := k.AddOpts("other", []byte("0123456789abcdef"), rule0, AddOpts{}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := k.CreateRequest("google/alice@example.com/password", []string{"POST"}, nil, "besoin", "test"); err != nil {
+	if _, err := k.CreateRequest("google/alice@example.com/password", []string{"POST"}, nil, "need", "test"); err != nil {
 		t.Fatal(err)
 	}
-	if err := k.Rename("google/alice@example.com/password", "other"); err == nil || !strings.Contains(err.Error(), "existe") {
+	if err := k.Rename("google/alice@example.com/password", "other"); err == nil || !strings.Contains(err.Error(), "already exists") {
 		t.Fatalf("overwrite: %v", err)
 	}
 	for _, bad := range []string{"", "/x", "a/../b", "a\x00b", "a\nb"} {
@@ -152,7 +152,7 @@ func TestRename(t *testing.T) {
 		}
 	}
 	if err := k.Rename("nope", "x1"); err == nil {
-		t.Fatal("source inconnue")
+		t.Fatal("unknown source")
 	}
 	if err := k.Rename("google/alice@example.com/password", "google/alice@example.com/main"); err != nil {
 		t.Fatal(err)
@@ -171,10 +171,10 @@ func TestRename(t *testing.T) {
 		t.Fatal("route")
 	}
 	if rs := k.ListRequests("pending"); len(rs) != 1 || rs[0].Secret != "google/alice@example.com/main" {
-		t.Fatalf("demande : %+v", rs)
+		t.Fatalf("request: %+v", rs)
 	}
 	if lg := logBuf.String(); !strings.Contains(lg, "renamed") {
-		t.Fatalf("journal : %s", lg)
+		t.Fatalf("log: %s", lg)
 	}
 	if _, err := k.AddOpts("tiny", []byte("1234567"), rule0, AddOpts{}); err == nil {
 		t.Fatal("7-byte value accepted (minimum 8)")
