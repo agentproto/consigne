@@ -1,5 +1,5 @@
-// Package execx : garde-fous de « consigne exec » (liste blanche de commandes, substitution de {NOM} dans les arguments,
-// filtrage de la sortie). Rien ici ne lance de processus : c'est la logique pure, testable.
+// Package execx: guardrails of "consigne exec" (command allowlist, substitution of {NAME} in the arguments,
+// output filtering). Nothing here launches a process: this is pure, testable logic.
 package execx
 
 import (
@@ -17,12 +17,12 @@ import (
 	"strings"
 )
 
-// Mask : remplacement des valeurs trouvées dans la sortie.
+// Mask: replacement of the values found in the output.
 const Mask = "***"
 
-// risky : commandes qui, sans préfixe d'arguments précis, permettraient d'envoyer ou de transformer la valeur à volonté
-// (interpréteurs, lanceurs, clients réseau, éditeurs, outils capables d'exécuter une commande). Comparé au nom de base AVANT
-// et APRÈS résolution des liens, sans suffixe de version (python3.14 -> python, node22 -> node).
+// risky: commands that, without a precise argument prefix, would allow sending or transforming the value at will
+// (interpreters, launchers, network clients, editors, tools able to run a command). Compared to the base name BEFORE
+// and AFTER link resolution, without version suffix (python3.14 -> python, node22 -> node).
 var risky = map[string]bool{"sh": true, "bash": true, "zsh": true, "dash": true, "fish": true, "ksh": true, "csh": true, "tcsh": true, "ash": true,
 	"env": true, "xargs": true, "sudo": true, "doas": true, "su": true, "nohup": true, "time": true, "nice": true, "timeout": true, "watch": true, "stdbuf": true,
 	"python": true, "pypy": true, "perl": true, "ruby": true, "node": true, "nodejs": true, "deno": true, "bun": true, "php": true, "lua": true, "luajit": true,
@@ -33,23 +33,23 @@ var risky = map[string]bool{"sh": true, "bash": true, "zsh": true, "dash": true,
 	"less": true, "more": true, "man": true, "expect": true, "openssl": true, "gpg": true, "jq": true, "sqlite3": true, "lldb": true, "gdb": true, "zip": true,
 	"unzip": true, "base64": true, "xxd": true, "tee": true, "dd": true, "rev": true, "tr": true, "cut": true, "gzip": true, "xz": true, "bzip2": true}
 
-// family : nom de base en minuscules, sans suffixe de version ni extension de version.
+// family: lowercase base name, without version suffix or version extension.
 func family(path string) string {
 	b := strings.ToLower(filepath.Base(path))
 	return strings.TrimRight(b, "0123456789.-_")
 }
 
-// Risky : la commande exige-t-elle un préfixe d'arguments précis ?
+// Risky: does the command require a precise argument prefix?
 func Risky(path string) bool {
 	return risky[family(path)] || risky[strings.ToLower(filepath.Base(path))]
 }
 
-// Entry : une entrée de la liste blanche. Forme : /chemin/absolu[@sha256=HEX][:préfixe d'arguments séparés par des espaces].
-// Un préfixe dont le dernier mot est {SECRET} est EXACT : la ligne de commande est le préfixe puis un seul argument, qui est
-// le seul marqueur {NOM}. Sans {SECRET} final, des arguments libres peuvent suivre le préfixe.
+// Entry: an allowlist entry. Form: /absolute/path[@sha256=HEX][:argument prefix separated by spaces].
+// A prefix whose last word is {SECRET} is EXACT: the command line is the prefix then a single argument, which is
+// the single {NAME} marker. Without a final {SECRET}, free arguments may follow the prefix.
 type Entry struct {
 	Path   string
-	Pin    string // SHA-256 hexadécimal du binaire, ou ""
+	Pin    string // hexadecimal SHA-256 of the binary, or ""
 	Prefix []string
 	Exact  bool
 }
@@ -57,22 +57,22 @@ type Entry struct {
 var evalFlags = map[string]bool{"-c": true, "-e": true, "-r": true, "-x": true, "-m": true, "-exec": true, "--exec": true, "-eval": true, "--eval": true,
 	"-command": true, "--command": true, "-encodedcommand": true, "--to-command": true, "-i": true, "-ec": true, "-ce": true, "-lc": true, "-pe": true, "-ne": true}
 
-// ParseEntry analyse et valide une entrée.
+// ParseEntry parses and validates an entry.
 func ParseEntry(entry string) (Entry, error) {
 	p, pre, _ := strings.Cut(entry, ":")
 	var e Entry
 	p, pin, hasPin := strings.Cut(p, "@sha256=")
 	if hasPin {
 		if len(pin) != 64 || strings.Trim(pin, "0123456789abcdef") != "" {
-			return e, errors.New("exec-allow : @sha256= attend 64 caractères hexadécimaux minuscules")
+			return e, errors.New("exec-allow: @sha256= expects 64 lowercase hexadecimal characters")
 		}
 		e.Pin = pin
 	}
 	if !filepath.IsAbs(p) || filepath.Clean(p) != p {
-		return e, errors.New("exec-allow : chemin absolu et nettoyé attendu (/usr/bin/adb:shell input text {SECRET})")
+		return e, errors.New("exec-allow: clean absolute path expected (/usr/bin/adb:shell input text {SECRET})")
 	}
 	if strings.ContainsAny(entry, "\x00\r\n") {
-		return e, errors.New("exec-allow : caractère de contrôle interdit")
+		return e, errors.New("exec-allow: control character forbidden")
 	}
 	e.Path = p
 	e.Prefix = strings.Fields(pre)
@@ -81,24 +81,24 @@ func ParseEntry(entry string) (Entry, error) {
 	}
 	for i, t := range e.Prefix {
 		if strings.ContainsAny(t, "{}") && !(e.Exact && i == len(e.Prefix)-1) {
-			return e, errors.New("exec-allow : accolades interdites dans le préfixe (sauf {SECRET} en dernier mot)")
+			return e, errors.New("exec-allow: braces forbidden in the prefix (except {SECRET} as the last word)")
 		}
 	}
 	if Risky(p) {
 		if len(e.Prefix) == 0 {
-			return e, errors.New("exec-allow : " + filepath.Base(p) + " (interpréteur, lanceur ou outil réseau) exige un préfixe d'arguments précis")
+			return e, errors.New("exec-allow: " + filepath.Base(p) + " (interpreter, launcher or network tool) requires a precise argument prefix")
 		}
 		for _, t := range e.Prefix {
 			l := strings.ToLower(t)
 			if evalFlags[l] {
-				return e, errors.New("exec-allow : option d'évaluation de code interdite dans le préfixe (" + t + ")")
+				return e, errors.New("exec-allow: code evaluation option forbidden in the prefix (" + t + ")")
 			}
 		}
 	}
 	return e, nil
 }
 
-// ParseAllow : forme simple de ParseEntry (chemin et préfixe).
+// ParseAllow: simple form of ParseEntry (path and prefix).
 func ParseAllow(entry string) (path string, prefix []string, err error) {
 	e, err := ParseEntry(entry)
 	return e.Path, e.Prefix, err
@@ -108,8 +108,8 @@ func bareMarker(a string) bool {
 	return len(a) > 2 && a[0] == '{' && a[len(a)-1] == '}' && !strings.ContainsAny(a[1:len(a)-1], "{}")
 }
 
-// Match : l'entrée de la liste blanche qui correspond à la commande résolue (cmdPath) et aux arguments MODÈLES
-// (après la commande, avant substitution), ou false. resolve normalise le chemin d'une entrée (liens).
+// Match: the allowlist entry that matches the resolved command (cmdPath) and the TEMPLATE arguments
+// (after the command, before substitution), or false. resolve normalizes an entry's path (links).
 func Match(allow []string, cmdPath string, args []string, resolve func(string) string) (Entry, bool) {
 	for _, raw := range allow {
 		e, err := ParseEntry(raw)
@@ -143,14 +143,14 @@ func Match(allow []string, cmdPath string, args []string, resolve func(string) s
 	return Entry{}, false
 }
 
-// Allowed : voir Match.
+// Allowed: see Match.
 func Allowed(allow []string, cmdPath string, args []string, resolve func(string) string) bool {
 	_, ok := Match(allow, cmdPath, args, resolve)
 	return ok
 }
 
-// Substitute remplace {NOM} par la valeur dans chaque argument (pas dans args[0]). Renvoie les arguments et, par
-// secret, le nombre de remplacements.
+// Substitute replaces {NAME} by the value in each argument (not in args[0]). Returns the arguments and, per
+// secret, the number of replacements.
 func Substitute(args []string, values map[string][]byte) ([]string, map[string]int) {
 	count := map[string]int{}
 	out := append([]string(nil), args...)
@@ -171,7 +171,7 @@ func Substitute(args []string, values map[string][]byte) ([]string, map[string]i
 	return out, count
 }
 
-// Placeholders : nombre d'occurrences de {NOM} dans args[1:] (modèles).
+// Placeholders: number of occurrences of {NAME} in args[1:] (templates).
 func Placeholders(args []string, name string) int {
 	n := 0
 	for _, a := range args[1:] {
@@ -180,7 +180,7 @@ func Placeholders(args []string, name string) int {
 	return n
 }
 
-// pctAll : encodage pour cent de tout octet hors [A-Za-z0-9-._~] (RFC 3986), hexadécimal en majuscules ou minuscules.
+// pctAll: percent-encoding of every byte outside [A-Za-z0-9-._~] (RFC 3986), hexadecimal in uppercase or lowercase.
 func pctAll(v string, upper bool) string {
 	hexd := "0123456789abcdef"
 	if upper {
@@ -213,8 +213,8 @@ func shellBackslash(v string) string {
 	return b.String()
 }
 
-// b64Cores : sous-chaînes base64 stables de la valeur quelle que soit sa position (0, 1 ou 2 octets de décalage mod 3),
-// pour retrouver une valeur encodée DANS une concaténation (ex. « Authorization: Basic base64(utilisateur:valeur) »).
+// b64Cores: stable base64 substrings of the value whatever its position (0, 1 or 2 bytes of offset mod 3),
+// to find a value encoded INSIDE a concatenation (e.g. "Authorization: Basic base64(user:value)").
 func b64Cores(value []byte) []string {
 	var out []string
 	for k := 0; k < 3; k++ {
@@ -262,8 +262,8 @@ func ansiC(v string) string { // $'…' de bash / printf %q
 	return "$'" + strings.NewReplacer(`\`, `\\`, "'", `\'`, "\n", `\n`, "\t", `\t`).Replace(v) + "'"
 }
 
-// Variants : la valeur et ses formes courantes (url, pour cent, base64 et noyaux de concaténation, base32, hex en deux
-// casses, shell, $'…', JSON avec ou sans échappement ASCII, HTML, « %s » d'adb), sans doublon, vides exclues.
+// Variants: the value and its common forms (url, percent, base64 and concatenation kernels, base32, hex in two
+// cases, shell, $'…', JSON with or without ASCII escaping, HTML, adb's "%s"), without duplicates, empty ones excluded.
 func Variants(value []byte) [][]byte {
 	v := string(value)
 	forms := []string{v, url.QueryEscape(v), url.PathEscape(v), strings.ReplaceAll(v, " ", "%s"), strings.ReplaceAll(v, " ", "+"),
@@ -289,11 +289,11 @@ func Variants(value []byte) [][]byte {
 	return out
 }
 
-// MinValueLen : en dessous, le filtrage par motifs n'est pas fiable (oracle de masquage) : exec refuse.
+// MinValueLen: below this, pattern filtering is not reliable (masking oracle): exec refuses.
 const MinValueLen = 8
 
-// Redact remplace toutes les formes de toutes les valeurs par Mask (les plus longues d'abord). Fail-closed : si une
-// forme n'apparaît qu'une fois les fins de ligne retirées (base64 en lignes de 64 ou 76, PEM), toute la sortie est masquée.
+// Redact replaces all forms of all values by Mask (longest first). Fail-closed: if a
+// form only appears once line endings are removed (base64 in lines of 64 or 76, PEM), the whole output is masked.
 func Redact(data []byte, values [][]byte) []byte {
 	var pats [][]byte
 	for _, v := range values {
@@ -307,7 +307,7 @@ func Redact(data []byte, values [][]byte) []byte {
 		flat := strings.NewReplacer("\r", "", "\n", "", " ", "").Replace(string(data))
 		for _, p := range pats {
 			if len(p) >= 6 && strings.Contains(flat, string(p)) {
-				return []byte(Mask + " (sortie masquée : valeur encodée sur plusieurs lignes)\n")
+				return []byte(Mask + " (output masked: value encoded over several lines)\n")
 			}
 		}
 	}

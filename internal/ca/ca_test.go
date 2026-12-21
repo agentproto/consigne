@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-// Extensions exigées par Python >= 3.13 (X.509 strict) et le reste du cahier des charges.
+// Extensions required by Python >= 3.13 (strict X.509) and the rest of the specification.
 func TestCAExtensions(t *testing.T) {
 	a, err := New()
 	if err != nil {
@@ -14,7 +14,7 @@ func TestCAExtensions(t *testing.T) {
 	}
 	c := a.cert
 	if !c.IsCA || !c.BasicConstraintsValid || len(c.SubjectKeyId) == 0 || c.KeyUsage&x509.KeyUsageCertSign == 0 {
-		t.Fatal("AC : basicConstraints/SKI/keyUsage manquants")
+		t.Fatal("CA: basicConstraints/SKI/keyUsage missing")
 	}
 	crit := false
 	for _, e := range c.Extensions {
@@ -35,7 +35,7 @@ func TestCAExtensions(t *testing.T) {
 			t.Fatal("feuille : AKI/SKI/CA")
 		}
 		if ip := net.ParseIP(host); ip != nil && len(lf.IPAddresses) != 1 || ip == nil && len(lf.DNSNames) != 1 {
-			t.Fatal("SAN manquant pour " + host)
+			t.Fatal("SAN missing for " + host)
 		}
 		pool := x509.NewCertPool()
 		pool.AddCert(c)
@@ -43,7 +43,7 @@ func TestCAExtensions(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// aller-retour du coffre
+	// vault round trip
 	kd, _ := a.MarshalKey()
 	b, err := Load(a.CertPEM, kd)
 	if err != nil {

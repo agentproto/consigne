@@ -1,4 +1,4 @@
-// consigne : cœur du gestionnaire de secrets (coffre, règles, relais, interception, journal). Go, bibliothèque standard seule.
+// consigne: core of the secrets manager (vault, rules, relay, interception, audit log). Go, standard library only.
 package main
 
 import (
@@ -39,92 +39,92 @@ import (
 const version = "0.4.0-b8"
 const systemState = "/var/db/consigne"
 
-// testAdapter est posé par adapter_test_api.go (étiquette de compilation « testadapter » uniquement).
+// testAdapter is set by adapter_test_api.go (only under the "testadapter" build tag).
 var testAdapter func() bool
 
-const usageText = `consigne ` + version + ` — les agents ne voient que des faux jetons ; la vraie clé n'existe que dans le coffre et sur le fil vers l'hôte autorisé.
+const usageText = `consigne ` + version + ` — agents only see fake tokens; the real key exists only in the vault and on the wire to the allowed host.
 
-Démarrer
-  init     [--state DIR] [--passphrase-file F]     crée le coffre chiffré et l'autorité locale
+Getting started
+  init     [--state DIR] [--passphrase-file F]     creates the encrypted vault and the local authority
   serve    [--state DIR] [--listen 127.0.0.1:8899] [--unknown open|closed] [--auto-lock 30m] [--passphrase-file F]
-           [--agent-sock-public [--agent-sock-dir DIR]]   agent.sock (0666, routes run/exec/fill seulement) dans <état>.pub, dossier VOISIN ; l'état reste 0700
-           [--browser-sock CHEMIN --browser-verify-key F --browser-uid UID]   accès navigateur signé
-           [--console-sock CHEMIN --console-uid UID]   socket console lecture seule (métadonnées, journal, état)
-           [--agent-allow-host H,…] [--agent-max-ttl 1h] [--agent-uid N,…]   hôtes de tunnel, durée maximale des sessions, utilisateurs admis (fixés par l'humain)
-  doctor   [--state DIR] [--json]                  vérifie droits, socket, coffre, autorité locale, journal, environnement
+           [--agent-sock-public [--agent-sock-dir DIR]]   agent.sock (0666, run/exec/fill routes only) in <state>.pub, a NEIGHBORING directory; the state stays 0700
+           [--browser-sock PATH --browser-verify-key F --browser-uid UID]   signed browser access
+           [--console-sock PATH --console-uid UID]   read-only console socket (metadata, log, status)
+           [--agent-allow-host H,…] [--agent-max-ttl 1h] [--agent-uid N,…]   tunnel hosts, maximum session duration, admitted users (set by the human)
+  doctor   [--state DIR] [--json]                  checks permissions, socket, vault, local authority, log, environment
 
-Secrets  (la valeur se lit sur l'entrée standard, sans écho ; jamais dans les arguments)
-  profiles [--json]                                liste les profils fournisseurs prêts à l'emploi
-  add      NOM --profile P                         anthropic openai github qonto stripe fireworks ovh aws : origines, droits, emplacement,
-                                                   signature et faux jeton pré-remplis (aws/ovh : 2-3 lignes sur l'entrée standard)
-  add      NOM --origin URL [--origin URL…] [--env VAR] [--location header:authorization:bearer] [--method M…]
-               [--path-prefix P…] [--allow-write] [--read-only] [--allow-private] [--user LOGIN] [--note TEXTE]      lecture seule par défaut
-  add      --browser NOM --account COMPTE --site https://hôte --principal ID --instance NOM --access free|human|agent:ID|deny
-           enregistre un mot de passe à l’invite masquée. Ajouter --system pour viser le service macOS.
-  update --browser NOM --access free|human|agent:ID|deny [--system]
-  list | rotate | rm --browser NOM [--system]       métadonnées, remplacement ou révocation
-  migrate-env FICHIER.env [--apply] [--out MODELE]  plan de migration d'un .env (jamais les valeurs) ; --apply les range dans le coffre
-  import   NOM --origin URL … [--sealed-file F]    importe une enveloppe scellée (format @agentproto/secrets) lue sur l'entrée standard
-  list [PRÉFIXE] | rm NOM | seal-key               list stripe/ filtre par préfixe ; seal-key : clé publique à laquelle sceller les secrets à envoyer
-  update   NOM [--origin URL…] [--method M…] [--path-prefix P…] [--location …] [--user LOGIN]
-               [--allow-write | --read-only] [--allow-private | --deny-private] [--note TEXTE | --clear-note]   modifie la règle ou la note, jamais la valeur
-  add ... --allow-short                            autorise une valeur de moins de 8 octets (explicite par secret, visible dans list, journalisé)
+Secrets  (the value is read from standard input, no echo; never from arguments)
+  profiles [--json]                                lists ready-to-use provider profiles
+  add      NAME --profile P                         anthropic openai github qonto stripe fireworks ovh aws : origins, rights, location,
+                                                   signature and fake token pre-filled (aws/ovh: 2-3 lines on standard input)
+  add      NAME --origin URL [--origin URL…] [--env VAR] [--location header:authorization:bearer] [--method M…]
+               [--path-prefix P…] [--allow-write] [--read-only] [--allow-private] [--user LOGIN] [--note TEXT]      read-only by default
+  add      --browser NAME --account ACCOUNT --site https://host --principal ID --instance NAME --access free|human|agent:ID|deny
+           stores a password from the masked prompt. Add --system to target the macOS service.
+  update --browser NAME --access free|human|agent:ID|deny [--system]
+  list | rotate | rm --browser NAME [--system]       metadata, replacement or revocation
+  migrate-env FILE.env [--apply] [--out TEMPLATE]   migration plan for a .env (never the values); --apply stores them in the vault
+  import   NAME --origin URL … [--sealed-file F]    imports a sealed envelope (@agentproto/secrets format) read from standard input
+  list [PREFIX] | rm NAME | seal-key                list stripe/ filters by prefix; seal-key: public key to seal the secrets you send to
+  update   NAME [--origin URL…] [--method M…] [--path-prefix P…] [--location …] [--user LOGIN]
+               [--allow-write | --read-only] [--allow-private | --deny-private] [--note TEXT | --clear-note]   changes the rule or the note, never the value
+  add ... --allow-short                            allows a value shorter than 8 bytes (explicit per secret, visible in list, logged)
   add/update ... --exec-allow CMD[:ARGS|:ARGS {SECRET}] [--exec-pin] [--exec-argv] --fill-allow-host H… [--fill-field-types T…] [--fill-cdp URL | --fill-cdp-any]
-                                                   garde-fous d'exec et de fill (voir plus bas) ; update qui ÉLARGIT la règle exige --widen (journalisé)
-  rotate   NOM                                     nouvelle valeur sur l'entrée standard ; règle et variable inchangées
-  rename   ANCIEN NOUVEAU                          même valeur, règle et faux jeton ; refuse si NOUVEAU existe ; journalisé
-  Les noms peuvent avoir la forme service/compte/environnement (stripe/acme/test, google/alice@example.com/password) :
-  segments en [A-Za-z0-9_.@+-] séparés par « / », 128 caractères au plus ; relais : /relay/stripe~acme~test/…
+                                                   exec and fill guardrails (see below); an update that WIDENS the rule requires --widen (logged)
+  rotate   NAME                                     new value on standard input; rule and variable unchanged
+  rename   OLD NEW                                  same value, rule and fake token; refuses if NEW exists; logged
+  Names may take the form service/account/environment (stripe/acme/test, google/alice@example.com/password):
+  segments in [A-Za-z0-9_.@+-] separated by "/", 128 characters at most; relay: /relay/stripe~acme~test/…
 
-Profils fournisseurs utilisateur  (<état>/profiles.d/NOM.json, 0600 ; surchargent le catalogue intégré du même nom)
-  profile create NOM --origin https://hôte… [--method M…] [--path-prefix P…] [--location header:NOM:SCHÉMA] [--env VAR]
+User provider profiles  (<state>/profiles.d/NAME.json, 0600; override the built-in catalog entry of the same name)
+  profile create NAME --origin https://host… [--method M…] [--path-prefix P…] [--location header:NAME:SCHEME] [--env VAR]
                      [--fake-prefix P…] [--title T] [--note T]
-  profile list | show NOM | update NOM … | rm NOM [--force]   (surcharger un nom intégré : --override-builtin, journalisé)
+  profile list | show NAME | update NAME … | rm NAME [--force]   (overriding a built-in name: --override-builtin, logged)
 
-Saisie guidée (la valeur ne passe jamais par l'agent)
-  exec     --secret NOM [--secret …] [--stdin-secret NOM [--stdin-newline]] [--timeout 60s] -- COMMANDE ARGS…
-           le courtier lance la commande, remplace {NOM} dans les ARGUMENTS (jamais dans l'environnement), filtre la sortie
-           (valeur, url, base64, hex, shell… → ***) et renvoie le code de sortie. Exige --exec-allow sur le secret ; {NOM} dans les
-           arguments exige aussi --exec-argv (valeur visible dans ps pendant l'appel) : préférer --stdin-secret.
-  fill     --secret NOM --cdp http://127.0.0.1:PORT --selector 'input[type=password]' [--page-url-prefix URL]
-           écrit le secret dans un champ de la page (Chrome DevTools) si l'hôte de la page est dans --fill-allow-host du secret
-           et le champ du bon type (password par défaut). Ne relit ni n'affiche jamais la valeur.
+Guided input (the value never goes through the agent)
+  exec     --secret NAME [--secret …] [--stdin-secret NAME [--stdin-newline]] [--timeout 60s] -- COMMAND ARGS…
+           the broker runs the command, replaces {NAME} in the ARGUMENTS (never in the environment), filters the output
+           (value, url, base64, hex, shell… → ***) and returns the exit code. Requires --exec-allow on the secret; {NAME} in the
+           arguments also requires --exec-argv (value visible in ps during the call): prefer --stdin-secret.
+  fill     --secret NAME --cdp http://127.0.0.1:PORT --selector 'input[type=password]' [--page-url-prefix URL]
+           writes the secret into a page field (Chrome DevTools) if the page host is in the secret's --fill-allow-host
+           and the field has the right type (password by default). Never reads back or displays the value.
 
 Agents
-  run      [--label L] [--ttl 1h] [--open] [--allow-host H…] [--secret NOM…] [--quiet] -- COMMANDE…
-           session propre ; faux jetons en variables ; proxy et autorité locale dans l'environnement.
-           Par défaut la session est FERMÉE : les hôtes sans règle sont refusés (--allow-host pour des exceptions, --open pour tout relayer).
+  run      [--label L] [--ttl 1h] [--open] [--allow-host H…] [--secret NAME…] [--quiet] -- COMMAND…
+           own session; fake tokens in variables; proxy and local authority in the environment.
+           By default the session is CLOSED: hosts without a rule are refused (--allow-host for exceptions, --open to relay everything).
 
-Voie agent (autre utilisateur système, sans pouvoir administrer)
-  run | exec | fill  [--agent]     passent par agent.sock (CONSIGNE_AGENT_SOCK, ou <état>.pub/agent.sock) quand admin.sock est
-                                   inaccessible ou avec --agent. Seuls ces trois gestes, et seulement dans la règle de chaque secret :
-                                   ni add/update/rename/rotate/rm, ni approve/deny, ni profile, ni valeur, ni unlock/lock.
-                                   run : session fermée (pas de --open), limitée à --secret NOM… (tous par défaut).
+Agent path (other system user, without administration power)
+  run | exec | fill  [--agent]     go through agent.sock (CONSIGNE_AGENT_SOCK, or <state>.pub/agent.sock) when admin.sock is
+                                   inaccessible or with --agent. Only these three actions, and only within each secret's rule:
+                                   no add/update/rename/rotate/rm, no approve/deny, no profile, no value, no unlock/lock.
+                                   run: closed session (no --open), limited to --secret NAME… (all by default).
 
-Agents MCP et demandes d'accès
-  mcp      [--state DIR]                           serveur MCP (stdio) : secrets_list, secrets_profiles, secrets_status, secrets_audit_tail,
-                                                   secrets_request_access, secrets_request_status. Aucune valeur, aucune écriture.
-  requests [--all] [--json]                        demandes d'accès des agents (en attente par défaut)
-  approve ID [--note T] | deny ID [--note T]       décision humaine (étend la règle du secret / refuse)
+MCP agents and access requests
+  mcp      [--state DIR]                           MCP server (stdio): secrets_list, secrets_profiles, secrets_status, secrets_audit_tail,
+                                                   secrets_request_access, secrets_request_status. No value, no write.
+  requests [--all] [--json]                        agents' access requests (pending by default)
+  approve ID [--note T] | deny ID [--note T]       human decision (extends the secret's rule / refuses)
 
-État
-  status | unlock | lock | log [-n N] | verify-log     --system vise le service macOS ; --json pour une sortie machine (automatique si la sortie n'est pas un terminal)
-  console list|log|status --console-sock CHEMIN [--json]   lecture seule via le socket console (CONSIGNE_CONSOLE_SOCK accepté)
+Status
+  status | unlock | lock | log [-n N] | verify-log     --system targets the macOS service; --json for machine output (automatic when the output is not a terminal)
+  console list|log|status --console-sock PATH [--json]   read-only through the console socket (CONSIGNE_CONSOLE_SOCK accepted)
 
-Scellement (interopérable avec @agentproto/secrets, sans démon)
-  seal-keygen                  nouvelle paire X25519 (JSON)
-  seal --to CLÉ_PUBLIQUE       scelle l'entrée standard vers cette clé
-  unseal --key-file F          ouvre une enveloppe lue sur l'entrée standard avec une clé privée
+Sealing (interoperable with @agentproto/secrets, no daemon)
+  seal-keygen                  new X25519 key pair (JSON)
+  seal --to PUBLIC_KEY          seals standard input to this key
+  unseal --key-file F          opens an envelope read from standard input with a private key
 `
 
 func usage(code int) { fmt.Fprint(os.Stderr, usageText); os.Exit(code) }
-func die(err error)  { fmt.Fprintln(os.Stderr, "erreur :", err); os.Exit(1) }
+func die(err error)  { fmt.Fprintln(os.Stderr, "error:", err); os.Exit(1) }
 func isTTY(f *os.File) bool {
 	st, err := f.Stat()
 	return err == nil && st.Mode()&os.ModeCharDevice != 0
 }
 
-// ---------- analyse stricte des options : une option inconnue est une erreur, pas un silence ----------
+// ---------- strict option parsing: an unknown option is an error, not silence ----------
 
 type spec struct{ bools, strs, multis []string }
 type parsed struct {
@@ -132,7 +132,7 @@ type parsed struct {
 	s      map[string]string
 	m      map[string][]string
 	pos    []string
-	rem    []string // après « -- »
+	rem    []string // after "--"
 	hasSep bool
 }
 
@@ -166,7 +166,7 @@ func parse(cmd string, args []string, sp spec) *parsed {
 		case has(sp.strs, name) || has(sp.multis, name):
 			if !hasVal {
 				if i+1 >= len(args) {
-					die(fmt.Errorf("%s : l'option --%s attend une valeur", cmd, name))
+					die(fmt.Errorf("%s: option --%s expects a value", cmd, name))
 				}
 				i++
 				val = args[i]
@@ -177,7 +177,7 @@ func parse(cmd string, args []string, sp spec) *parsed {
 				p.s[name] = val
 			}
 		default:
-			die(fmt.Errorf("%s : option inconnue %q (consigne help)", cmd, a))
+			die(fmt.Errorf("%s: unknown option %q (consigne help)", cmd, a))
 		}
 	}
 	return p
@@ -199,7 +199,7 @@ func (p *parsed) dir() string {
 
 func (p *parsed) wantJSON() bool { return p.b["json"] || !isTTY(os.Stdout) }
 
-// readSecret lit une valeur sans écho (terminal) ou sur l'entrée standard (tube), sans la passer par les arguments.
+// readSecret reads a value without echo (terminal) or from standard input (pipe), without passing it through arguments.
 func readSecret(prompt string) []byte {
 	if isTTY(os.Stdin) {
 		fmt.Fprint(os.Stderr, prompt)
@@ -225,7 +225,7 @@ func passphrase(p *parsed) []byte {
 		}
 		return bytes.TrimRight(b, "\r\n")
 	}
-	return readSecret("Phrase de passe du coffre : ")
+	return readSecret("Vault passphrase: ")
 }
 
 func main() {
@@ -247,12 +247,12 @@ func main() {
 		p := parse(cmd, args, spec{strs: []string{"passphrase-file"}})
 		pass := passphrase(p)
 		if len(pass) < 12 {
-			die(errors.New("phrase de passe : 12 caractères au moins"))
+			die(errors.New("passphrase: at least 12 characters"))
 		}
 		if err := admin.Init(p.dir(), pass); err != nil {
 			die(err)
 		}
-		fmt.Printf("Coffre créé dans %s\n  autorité locale : %s\nSuite :\n  consigne serve --state %s          (dans un autre terminal)\n  consigne unlock --state %s\n  consigne add NOM --origin https://api.exemple.com --env NOM_API_KEY   (valeur sur l'entrée standard)\n  consigne run --state %s -- votre-commande\n  consigne doctor --state %s\n",
+		fmt.Printf("Vault created in %s\n  local authority: %s\nNext:\n  consigne serve --state %s          (in another terminal)\n  consigne unlock --state %s\n  consigne add NAME --origin https://api.example.com --env NAME_API_KEY   (value on standard input)\n  consigne run --state %s -- your-command\n  consigne doctor --state %s\n",
 			p.dir(), filepath.Join(p.dir(), "ca.pem"), p.dir(), p.dir(), p.dir(), p.dir())
 	case "serve":
 		serve(parse(cmd, args, spec{strs: []string{"listen", "unknown", "auto-lock", "passphrase-file", "agent-sock-dir", "agent-allow-host", "agent-max-ttl", "agent-uid", "browser-sock", "browser-verify-key", "browser-uid", "console-sock", "console-uid"}, bools: []string{"agent-sock-public"}}))
@@ -289,7 +289,7 @@ func main() {
 	case "seal":
 		p := parse(cmd, args, spec{strs: []string{"to"}})
 		if p.s["to"] == "" {
-			die(errors.New("seal : --to CLÉ_PUBLIQUE requis"))
+			die(errors.New("seal: --to PUBLIC_KEY required"))
 		}
 		pt, _ := io.ReadAll(os.Stdin)
 		pt = bytes.TrimRight(pt, "\n")
@@ -305,7 +305,7 @@ func main() {
 		p := parse(cmd, args, spec{strs: []string{"key-file"}})
 		kb, err := os.ReadFile(p.s["key-file"])
 		if err != nil {
-			die(errors.New("unseal : --key-file F requis (fichier contenant la clé privée base64 PKCS#8, ou le JSON de seal-keygen)"))
+			die(errors.New("unseal: --key-file F required (file containing the base64 PKCS#8 private key, or the seal-keygen JSON)"))
 		}
 		ks := strings.TrimSpace(string(kb))
 		if strings.HasPrefix(ks, "{") {
@@ -326,7 +326,7 @@ func main() {
 		os.Stdout.Write(pt.Bytes())
 		pt.Wipe()
 	default:
-		fmt.Fprintf(os.Stderr, "commande inconnue : %s\n\n", cmd)
+		fmt.Fprintf(os.Stderr, "unknown command: %s\n\n", cmd)
 		usage(2)
 	}
 }
@@ -345,7 +345,7 @@ func buildRevision() string {
 }
 
 func serve(p *parsed) {
-	syscall.Umask(0o077) // tout ce que le démon crée naît privé ; l'ouverture (0666 du socket public) est explicite
+	syscall.Umask(0o077) // everything the daemon creates is born private; opening up (0666 of the public socket) is explicit
 	dir := p.dir()
 	listen := p.s["listen"]
 	if listen == "" {
@@ -356,13 +356,13 @@ func serve(p *parsed) {
 		unknown = "open"
 	}
 	if unknown != "open" && unknown != "closed" {
-		die(errors.New("--unknown : open ou closed"))
+		die(errors.New("--unknown: open or closed"))
 	}
 	if !strings.HasPrefix(listen, "127.0.0.1:") && !strings.HasPrefix(listen, "[::1]:") && !strings.HasPrefix(listen, "localhost:") {
-		die(errors.New("le proxy n'écoute que sur la boucle locale"))
+		die(errors.New("the proxy only listens on loopback"))
 	}
 	if _, err := os.Stat(filepath.Join(dir, "vault.sbv")); err != nil {
-		die(fmt.Errorf("pas de coffre dans %s : consigne init --state %s", dir, dir))
+		die(fmt.Errorf("no vault in %s: consigne init --state %s", dir, dir))
 	}
 	os.MkdirAll(dir, 0o700)
 	os.Chmod(dir, 0o700)
@@ -370,16 +370,16 @@ func serve(p *parsed) {
 	if p.b["agent-sock-public"] || p.s["agent-sock-dir"] != "" {
 		agentDir = p.s["agent-sock-dir"]
 		if agentDir == "" {
-			// À CÔTÉ de l'état (<état>.pub) : le dossier d'état reste 0700, seul ce dossier-là est traversable.
+			// NEXT TO the state (<state>.pub): the state directory stays 0700, only this directory is traversable.
 			agentDir = filepath.Clean(dir) + ".pub"
 		}
 	}
-	// Reliquats d'une exécution précédente avec voie publique : <état>/pub (ancien emplacement) et <état>.pub.
+	// Leftovers from a previous run with a public path: <state>/pub (old location) and <state>.pub.
 	if agentDir == "" {
 		for _, old := range []string{filepath.Join(dir, "pub"), filepath.Clean(dir) + ".pub"} {
 			if st, err := os.Lstat(filepath.Join(old, "agent.sock")); err == nil && st.Mode()&os.ModeSocket != 0 {
 				os.Remove(filepath.Join(old, "agent.sock"))
-				os.Remove(old) // seulement s'il est vide
+				os.Remove(old) // only if empty
 			}
 		}
 	} else if st, err := os.Lstat(filepath.Join(dir, "pub", "agent.sock")); err == nil && st.Mode()&os.ModeSocket != 0 {
@@ -393,7 +393,7 @@ func serve(p *parsed) {
 	lg := audit.New(af)
 	if old, err := os.ReadFile(filepath.Join(dir, "audit.log")); err == nil && len(old) > 0 {
 		if n, err := audit.Verify(old); err != nil {
-			die(fmt.Errorf("journal altéré après %d lignes : %w", n, err))
+			die(fmt.Errorf("log altered after %d lines: %w", n, err))
 		}
 		var last struct{ Hash string }
 		ls := bytes.Split(bytes.TrimSpace(old), []byte("\n"))
@@ -409,7 +409,7 @@ func serve(p *parsed) {
 	if t := p.s["agent-max-ttl"]; t != "" {
 		d, err := time.ParseDuration(t)
 		if err != nil || d <= 0 || d > 8*time.Hour {
-			die(errors.New("--agent-max-ttl : durée entre 1s et 8h"))
+			die(errors.New("--agent-max-ttl: duration between 1s and 8h"))
 		}
 		core.AgentMaxTTL = d
 	}
@@ -417,7 +417,7 @@ func serve(p *parsed) {
 		for _, f := range strings.Split(u, ",") {
 			n, err := strconv.Atoi(strings.TrimSpace(f))
 			if err != nil || n < 0 {
-				die(errors.New("--agent-uid : liste d'UID numériques séparés par des virgules"))
+				die(errors.New("--agent-uid: comma-separated list of numeric UIDs"))
 			}
 			core.AgentUIDs = append(core.AgentUIDs, n)
 		}
@@ -455,7 +455,7 @@ func serve(p *parsed) {
 	var pl net.Listener
 	if agentDir != "" {
 		if pl, err = core.ServePublicAgentSocket(); err != nil {
-			die(fmt.Errorf("socket public : %w (choisir un dossier avec --agent-sock-dir)", err))
+			die(fmt.Errorf("public socket: %w (choose a directory with --agent-sock-dir)", err))
 		}
 	}
 	bl, err := serveBrowser(core, p)
@@ -468,7 +468,7 @@ func serve(p *parsed) {
 	}
 	srv := proxy.NewServer(&proxy.Handler{E: e})
 	go srv.Serve(proxy.PeekListener(l))
-	fmt.Fprintf(os.Stderr, "consigne %s : proxy %s, API %s (%s)\n", version, core.Listen, core.SockPath(), map[bool]string{true: "déverrouillé", false: "VERROUILLÉ — consigne unlock"}[core.Unlocked()])
+	fmt.Fprintf(os.Stderr, "consigne %s: proxy %s, API %s (%s)\n", version, core.Listen, core.SockPath(), map[bool]string{true: "unlocked", false: "LOCKED — consigne unlock"}[core.Unlocked()])
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 	<-sig
@@ -479,7 +479,7 @@ func serve(p *parsed) {
 		cl.Close()
 		os.Remove(p.s["console-sock"])
 	}
-	core.Lock() // efface les valeurs avant de quitter
+	core.Lock() // wipes the values before exiting
 	sl.Close()
 	al.Close()
 	if pl != nil {
@@ -499,20 +499,20 @@ func serveBrowser(core *admin.Core, p *parsed) (net.Listener, error) {
 	}
 	uid, err := strconv.Atoi(uidArg)
 	if err != nil || path == "" || keyPath == "" || uid < 0 {
-		return nil, errors.New("options --browser-sock, --browser-verify-key et --browser-uid requises ensemble")
+		return nil, errors.New("options --browser-sock, --browser-verify-key and --browser-uid are required together")
 	}
 	encoded, err := os.ReadFile(keyPath)
 	if err != nil {
-		return nil, fmt.Errorf("lecture de la clé de vérification navigateur : %w", err)
+		return nil, fmt.Errorf("reading the browser verification key: %w", err)
 	}
 	der, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(encoded)))
 	if err != nil {
-		return nil, errors.New("clé de vérification navigateur illisible")
+		return nil, errors.New("browser verification key unreadable")
 	}
 	parsedKey, err := x509.ParsePKIXPublicKey(der)
 	key, ok := parsedKey.(ed25519.PublicKey)
 	if err != nil || !ok {
-		return nil, errors.New("clé de vérification navigateur Ed25519 requise")
+		return nil, errors.New("Ed25519 browser verification key required")
 	}
 	return core.ServeBrowserSocket(path, key, uid)
 }
@@ -524,36 +524,36 @@ func serveConsole(core *admin.Core, p *parsed) (net.Listener, error) {
 	}
 	uid, err := strconv.Atoi(uidArg)
 	if err != nil || path == "" || uid < 0 {
-		return nil, errors.New("options --console-sock et --console-uid requises ensemble")
+		return nil, errors.New("options --console-sock and --console-uid are required together")
 	}
 	return core.ServeConsoleSocket(path, uid)
 }
 
-// ---------- client de l'API locale ----------
+// ---------- local API client ----------
 
-// agentMode : les appels passent par agent.sock (voie agent : run, exec, fill seulement) au lieu de admin.sock.
+// agentMode: calls go through agent.sock (agent path: run, exec, fill only) instead of admin.sock.
 var agentMode bool
 var agentSockPath string
 
-var errNoSock = errors.New("aucun agent.sock trouvé")
+var errNoSock = errors.New("no agent.sock found")
 
-// resolveAgentSock : CONSIGNE_AGENT_SOCK, sinon <état>/agent.sock (privé), sinon <état>.pub/agent.sock (public). Un socket dont
-// le propriétaire ou les dossiers parents ne sont pas de confiance n'est JAMAIS utilisé : erreur, pas de repli. Seule
-// l'option explicite CONSIGNE_TRUST_SOCK=1 (développement) saute le contrôle, avec un avertissement.
+// resolveAgentSock: CONSIGNE_AGENT_SOCK, otherwise <state>/agent.sock (private), otherwise <state>.pub/agent.sock (public). A socket whose
+// owner or parent directories are not trusted is NEVER used: error, no fallback. Only the explicit
+// option CONSIGNE_TRUST_SOCK=1 (development) skips the check, with a warning.
 func resolveAgentSock(dir string) (string, error) {
 	trust := os.Getenv("CONSIGNE_TRUST_SOCK") == "1"
 	check := func(c string) error {
 		if trust {
-			fmt.Fprintf(os.Stderr, "consigne : attention, CONSIGNE_TRUST_SOCK=1 : socket %s non contrôlé\n", c)
+			fmt.Fprintf(os.Stderr, "consigne: warning, CONSIGNE_TRUST_SOCK=1: socket %s not checked\n", c)
 			return nil
 		}
 		return trustSock(c, dir)
 	}
 	if s := os.Getenv("CONSIGNE_AGENT_SOCK"); s != "" {
 		if err := check(s); err != nil {
-			return "", fmt.Errorf("CONSIGNE_AGENT_SOCK refusé (%v)", err)
+			return "", fmt.Errorf("CONSIGNE_AGENT_SOCK refused (%v)", err)
 		}
-		fmt.Fprintf(os.Stderr, "consigne : attention, socket des agents imposé par CONSIGNE_AGENT_SOCK=%s\n", s)
+		fmt.Fprintf(os.Stderr, "consigne: warning, agent socket forced by CONSIGNE_AGENT_SOCK=%s\n", s)
 		return s, nil
 	}
 	var why []string
@@ -562,18 +562,18 @@ func resolveAgentSock(dir string) (string, error) {
 			continue
 		}
 		if err := check(c); err != nil {
-			why = append(why, fmt.Sprintf("%s écarté (%v)", c, err))
+			why = append(why, fmt.Sprintf("%s discarded (%v)", c, err))
 			continue
 		}
 		return c, nil
 	}
 	if len(why) > 0 {
-		return "", errors.New("aucun socket de confiance : " + strings.Join(why, " ; ") + " (développement : CONSIGNE_TRUST_SOCK=1)")
+		return "", errors.New("no trusted socket: " + strings.Join(why, "; ") + " (development: CONSIGNE_TRUST_SOCK=1)")
 	}
 	return "", errNoSock
 }
 
-// agentSockFor : comme resolveAgentSock, fatal si aucun socket n'est de confiance.
+// agentSockFor: like resolveAgentSock, fatal if no socket is trusted.
 func agentSockFor(dir string) string {
 	p, err := resolveAgentSock(dir)
 	if err != nil {
@@ -582,20 +582,20 @@ func agentSockFor(dir string) string {
 	return p
 }
 
-// trustSock : le socket est un vrai socket (pas un lien), appartient à l'utilisateur appelant, à root ou au propriétaire du
-// dossier d'état (l'utilisateur du démon) ; ses dossiers parents ne sont inscriptibles ni par le groupe ni par les autres
-// (sauf sticky d'un propriétaire de confiance) et appartiennent à root, à l'appelant ou au propriétaire du socket.
+// trustSock: the socket is a real socket (not a link), belongs to the calling user, to root or to the owner of the
+// state directory (the daemon's user); its parent directories are writable neither by the group nor by others
+// (except sticky with a trusted owner) and belong to root, to the caller or to the socket's owner.
 func trustSock(path, stateDir string) error {
 	st, err := os.Lstat(path)
 	if err != nil {
 		return err
 	}
 	if st.Mode()&os.ModeSocket == 0 {
-		return errors.New("pas un socket (ou lien symbolique)")
+		return errors.New("not a socket (or symbolic link)")
 	}
 	owner, ok := ownerOf(st)
 	if !ok {
-		return errors.New("propriétaire illisible")
+		return errors.New("owner unreadable")
 	}
 	trusted := map[int]bool{0: true, os.Getuid(): true}
 	if u, err := strconv.Atoi(os.Getenv("CONSIGNE_DAEMON_UID")); err == nil {
@@ -607,7 +607,7 @@ func trustSock(path, stateDir string) error {
 		}
 	}
 	if !trusted[owner] {
-		return fmt.Errorf("propriétaire uid=%d inattendu (attendu : l'utilisateur du démon, root ou vous ; CONSIGNE_DAEMON_UID=N pour en ajouter un)", owner)
+		return fmt.Errorf("unexpected owner uid=%d (expected: the daemon's user, root or you; CONSIGNE_DAEMON_UID=N to add one)", owner)
 	}
 	parent, err := filepath.EvalSymlinks(filepath.Dir(path))
 	if err != nil {
@@ -620,10 +620,10 @@ func trustSock(path, stateDir string) error {
 		}
 		u, _ := ownerOf(ds)
 		if !(u == 0 || u == os.Getuid() || u == owner) {
-			return fmt.Errorf("dossier %s appartient à uid=%d", d, u)
+			return fmt.Errorf("directory %s belongs to uid=%d", d, u)
 		}
 		if ds.Mode().Perm()&0o022 != 0 && !(ds.Mode()&os.ModeSticky != 0 && (u == 0 || u == owner)) {
-			return fmt.Errorf("dossier %s inscriptible par d'autres", d)
+			return fmt.Errorf("directory %s writable by others", d)
 		}
 		if filepath.Dir(d) == d {
 			break
@@ -640,8 +640,8 @@ func ownerOf(st os.FileInfo) (int, bool) {
 	return int(s.Uid), true
 }
 
-// pickTransport choisit la voie : --agent ou CONSIGNE_AGENT_SOCK la forcent ; sinon admin.sock, et agent.sock si
-// admin.sock est inaccessible (autre utilisateur) alors que agent.sock existe. L'administration n'existe pas côté agent.
+// pickTransport chooses the path: --agent or CONSIGNE_AGENT_SOCK force it; otherwise admin.sock, and agent.sock if
+// admin.sock is inaccessible (another user) while agent.sock exists. Administration does not exist on the agent side.
 func pickTransport(p *parsed, cmd string) {
 	if p.b["system"] {
 		return
@@ -654,9 +654,9 @@ func pickTransport(p *parsed, cmd string) {
 			c.Close()
 		} else if errors.Is(err, os.ErrPermission) {
 			if _, rerr := resolveAgentSock(dir); rerr == nil {
-				want = true // admin.sock appartient à un autre utilisateur : on prend la voie agent
+				want = true // admin.sock belongs to another user: take the agent path
 			} else if !errors.Is(rerr, errNoSock) {
-				die(rerr) // un socket existe mais n'est pas de confiance : on n'en prend pas un autre en silence
+				die(rerr) // a socket exists but is not trusted: we do not silently take another one
 			}
 		}
 	}
@@ -664,11 +664,11 @@ func pickTransport(p *parsed, cmd string) {
 		return
 	}
 	if cmd != "run" && cmd != "exec" && cmd != "fill" {
-		die(fmt.Errorf("%s : commande d'administration, indisponible par agent.sock (la voie agent ne permet que run, exec et fill)", cmd))
+		die(fmt.Errorf("%s: administration command, unavailable through agent.sock (the agent path only allows run, exec and fill)", cmd))
 	}
 	agentMode, agentSockPath = true, agentSockFor(dir)
 	if os.Getenv("CONSIGNE_AGENT_SOCK") == "" {
-		fmt.Fprintf(os.Stderr, "consigne : voie agent (%s)\n", agentSockPath)
+		fmt.Fprintf(os.Stderr, "consigne: agent path (%s)\n", agentSockPath)
 	}
 }
 
@@ -681,7 +681,7 @@ func apiClient(dir string) *http.Client {
 	}}}
 }
 
-// agentBackend : API restreinte des agents (agent.sock) ; seul accès du serveur MCP au démon.
+// agentBackend: restricted agent API (agent.sock); the MCP server's only access to the daemon.
 type agentBackend struct{ dir string }
 
 func (b agentBackend) Do(method, path string, body []byte) (int, []byte, error) {
@@ -714,9 +714,9 @@ func callRaw(dir, method, path string, hdr map[string]string, body []byte, fatal
 	if err != nil {
 		if fatal {
 			if dir == systemState && !agentMode {
-				die(fmt.Errorf("service système injoignable : %v ; contrôlez launchctl print system/dev.agentproto.consigne et exécutez la commande d’administration sous le compte de service", err))
+				die(fmt.Errorf("system service unreachable: %v; check launchctl print system/dev.agentproto.consigne and run the administration command under the service account", err))
 			}
-			die(fmt.Errorf("démon injoignable (consigne serve --state %s ?) : %v", dir, err))
+			die(fmt.Errorf("daemon unreachable (consigne serve --state %s ?): %v", dir, err))
 		}
 		return 0, nil
 	}
@@ -738,13 +738,13 @@ func apiErr(code int, b []byte) {
 	die(fmt.Errorf("%s (HTTP %d)", e.Error, code))
 }
 
-// parseLocations : --location header:NOM:bearer|basic|raw|userraw[:utilisateur] (répétable).
+// parseLocations: --location header:NAME:bearer|basic|raw|userraw[:user] (repeatable).
 func parseLocations(locs []string) []model.Location {
 	var out []model.Location
 	for _, l := range locs {
 		q := strings.Split(l, ":")
 		if len(q) < 3 || q[0] != "header" || !has([]string{"bearer", "basic", "raw", "userraw"}, q[2]) {
-			die(errors.New("--location header:NOM:bearer|basic|raw|userraw[:utilisateur]"))
+			die(errors.New("--location header:NAME:bearer|basic|raw|userraw[:user]"))
 		}
 		loc := model.Location{Type: "header", Name: q[1], Scheme: q[2]}
 		if len(q) > 3 {
@@ -764,7 +764,7 @@ func ruleFrom(p *parsed) (model.Rule, *profiles.Profile) {
 	if name := p.s["profile"]; name != "" {
 		pr, ok := profiles.GetIn(p.dir(), name)
 		if !ok {
-			die(fmt.Errorf("profil inconnu %q : %s (consigne profiles)", name, strings.Join(profiles.NamesIn(p.dir()), ", ")))
+			die(fmt.Errorf("unknown profile %q: %s (consigne profiles)", name, strings.Join(profiles.NamesIn(p.dir()), ", ")))
 		}
 		prof, rule = &pr, pr.Rule()
 	}
@@ -772,7 +772,7 @@ func ruleFrom(p *parsed) (model.Rule, *profiles.Profile) {
 		rule.AllowedOrigins = o
 	}
 	if len(rule.AllowedOrigins) == 0 {
-		die(errors.New("--origin URL ou --profile requis (ex. --profile anthropic, ou --origin https://api.exemple.com)"))
+		die(errors.New("--origin URL or --profile required (e.g. --profile anthropic, or --origin https://api.example.com)"))
 	}
 	if locs := p.m["location"]; len(locs) > 0 {
 		rule.Locations = parseLocations(locs)
@@ -793,11 +793,11 @@ func ruleFrom(p *parsed) (model.Rule, *profiles.Profile) {
 	case len(p.m["method"]) > 0:
 		rule.Methods = p.m["method"]
 	case p.b["allow-write"]:
-		rule.Methods = nil // toutes les méthodes
+		rule.Methods = nil // all methods
 	case p.b["read-only"]:
 		rule.Methods = []string{"GET", "HEAD"}
 	case prof == nil:
-		rule.Methods = []string{"GET", "HEAD", "OPTIONS"} // lecture seule par défaut
+		rule.Methods = []string{"GET", "HEAD", "OPTIONS"} // read-only by default
 	}
 	rule.MaxOccurrences = 1
 	rule.AllowPrivate = p.b["allow-private"]
@@ -810,21 +810,21 @@ func ruleFrom(p *parsed) (model.Rule, *profiles.Profile) {
 	rule.FillCDPAny = p.b["fill-cdp-any"]
 	if prof != nil && prof.Source == profiles.SourceUser {
 		if _, builtin := profiles.Get(prof.Name); builtin {
-			fmt.Fprintf(os.Stderr, "ATTENTION : le profil %q est une SURCHARGE utilisateur du profil intégré (origines : %s)\n", prof.Name, strings.Join(prof.Origins, ", "))
+			fmt.Fprintf(os.Stderr, "WARNING: profile %q is a user OVERRIDE of the built-in profile (origins: %s)\n", prof.Name, strings.Join(prof.Origins, ", "))
 		}
 	}
 	return rule, prof
 }
 
-// readValue lit la valeur : une ligne (secret simple) ou une ligne par partie (profil à signature), sans écho au terminal.
+// readValue reads the value: one line (simple secret) or one line per part (signing profile), without terminal echo.
 func readValue(prof *profiles.Profile) []byte {
 	if prof == nil || prof.Sign == "" {
-		return readSecret("Valeur du secret (non affichée) : ")
+		return readSecret("Secret value (not displayed): ")
 	}
 	var parts []string
 	if isTTY(os.Stdin) {
 		for _, d := range prof.Parts {
-			v := string(readSecret(d.Name + " — " + d.Desc + " (non affichée) : "))
+			v := string(readSecret(d.Name + " — " + d.Desc + " (not displayed): "))
 			if v == "" && d.Optional {
 				break
 			}
@@ -834,7 +834,7 @@ func readValue(prof *profiles.Profile) []byte {
 		in, _ := io.ReadAll(io.LimitReader(os.Stdin, 64<<10))
 		lines := strings.Split(strings.TrimRight(string(in), "\r\n"), "\n")
 		if len(lines) == 1 {
-			lines = strings.Split(lines[0], ":") // « a:b:c » sur une seule ligne
+			lines = strings.Split(lines[0], ":") // "a:b:c" on a single line
 		}
 		for _, l := range lines {
 			if l = strings.TrimRight(l, "\r"); l != "" {
@@ -847,7 +847,7 @@ func readValue(prof *profiles.Profile) []byte {
 
 func rightsOf(methods []string) string {
 	if len(methods) == 0 {
-		return "tout (écriture comprise)"
+		return "everything (writes included)"
 	}
 	for _, m := range methods {
 		if !has([]string{"GET", "HEAD", "OPTIONS"}, m) {
@@ -903,12 +903,12 @@ func client(cmd string, args []string) {
 		p = parse(cmd, args, spec{bools: []string{"json", "system"}})
 	}
 	if p.b["system"] && (runtime.GOOS != "darwin" || p.s["state"] != "" || p.b["agent"]) {
-		die(errors.New("--system vise le service macOS et exclut --state et --agent"))
+		die(errors.New("--system targets the macOS service and excludes --state and --agent"))
 	}
 	if (cmd == "add" || cmd == "update") && !p.b["browser"] {
 		for _, key := range []string{"account", "site", "principal", "instance", "access"} {
 			if _, provided := p.s[key]; provided {
-				die(fmt.Errorf("--%s nécessite --browser", key))
+				die(fmt.Errorf("--%s requires --browser", key))
 			}
 		}
 	}
@@ -940,17 +940,17 @@ func client(cmd string, args []string) {
 			Revision string `json:"revision"`
 		}
 		json.Unmarshal(b, &st)
-		state := "DÉVERROUILLÉ"
+		state := "UNLOCKED"
 		if st.Locked {
-			state = "VERROUILLÉ"
+			state = "LOCKED"
 		}
-		fmt.Printf("coffre : %s\nsecrets : %d   sessions : %d\nproxy : %s   hôtes sans règle (global) : %s\n", state, st.Secrets, st.Sessions, st.Listen, st.Unknown)
+		fmt.Printf("vault: %s\nsecrets: %d   sessions: %d\nproxy: %s   hosts without a rule (global): %s\n", state, st.Secrets, st.Sessions, st.Listen, st.Unknown)
 		if st.Version != "" {
 			fmt.Printf("service : %s %s\n", st.Version, st.Revision)
 		}
 	case "list":
 		if len(p.pos) > 1 {
-			die(errors.New("list [PRÉFIXE]   (ex. list stripe/)"))
+			die(errors.New("list [PREFIX]   (e.g. list stripe/)"))
 		}
 		prefix := ""
 		if len(p.pos) == 1 {
@@ -1008,10 +1008,10 @@ func client(cmd string, args []string) {
 		var full []map[string]any
 		json.Unmarshal(b, &full)
 		if len(rs) == 0 {
-			fmt.Println("aucune demande", map[string]string{"pending": "en attente", "all": ""}[st])
+			fmt.Println("no request", map[string]string{"pending": "pending", "all": ""}[st])
 			return
 		}
-		rows := [][]string{{"ID", "SECRET", "DEMANDE", "STATUT", "RAISON (texte de l'agent, non fiable)"}}
+		rows := [][]string{{"ID", "SECRET", "REQUEST", "STATUS", "REASON (agent text, untrusted)"}}
 		for i, r := range rs {
 			var what []string
 			for _, k := range []string{"methods", "path_prefixes"} {
@@ -1041,14 +1041,14 @@ func client(cmd string, args []string) {
 			fmt.Print(string(b))
 			return
 		}
-		verb := map[string]string{"approve": "approuvée : la règle du secret est étendue", "deny": "refusée"}[cmd]
-		fmt.Printf("demande %s %s\n", p.pos[0], verb)
+		verb := map[string]string{"approve": "approved: the secret's rule is extended", "deny": "refused"}[cmd]
+		fmt.Printf("request %s %s\n", p.pos[0], verb)
 	case "lock":
 		c, b := call(dir, "POST", "/v1/lock", nil, nil)
 		if c != 200 {
 			apiErr(c, b)
 		}
-		fmt.Println("coffre verrouillé : valeurs effacées de la mémoire")
+		fmt.Println("vault locked: values wiped from memory")
 	case "unlock":
 		pass := passphrase(p)
 		c, b := call(dir, "POST", "/v1/unlock", nil, pass)
@@ -1058,7 +1058,7 @@ func client(cmd string, args []string) {
 		if c != 200 {
 			apiErr(c, b)
 		}
-		fmt.Println("coffre déverrouillé")
+		fmt.Println("vault unlocked")
 	case "log":
 		n := p.s["n"]
 		_, b := call(dir, "GET", "/v1/log?n="+url.QueryEscape(n), nil, nil)
@@ -1070,9 +1070,9 @@ func client(cmd string, args []string) {
 		}
 		n, err := audit.Verify(b)
 		if err != nil {
-			die(fmt.Errorf("chaîne rompue après %d lignes", n))
+			die(fmt.Errorf("chain broken after %d lines", n))
 		}
-		fmt.Printf("journal intact : %d lignes\n", n)
+		fmt.Printf("log intact: %d lines\n", n)
 	case "rm":
 		if len(p.pos) != 1 {
 			die(errors.New("rm NOM"))
@@ -1081,7 +1081,7 @@ func client(cmd string, args []string) {
 		if c != 200 {
 			apiErr(c, b)
 		}
-		fmt.Println("secret supprimé :", p.pos[0])
+		fmt.Println("secret removed:", p.pos[0])
 	case "update":
 		updateSecret(p)
 	case "exec":
@@ -1092,7 +1092,7 @@ func client(cmd string, args []string) {
 		rotateSecret(p)
 	case "rename":
 		if len(p.pos) != 2 {
-			die(errors.New("rename ANCIEN NOUVEAU"))
+			die(errors.New("rename OLD NEW"))
 		}
 		c, b := call(dir, "POST", "/v1/secrets/"+url.PathEscape(p.pos[0])+"/rename?to="+url.QueryEscape(p.pos[1]), nil, nil)
 		if c != 200 {
@@ -1102,7 +1102,7 @@ func client(cmd string, args []string) {
 			fmt.Print(string(b))
 			return
 		}
-		fmt.Printf("secret renommé : %s -> %s (valeur, règle et faux jeton inchangés)\n", p.pos[0], p.pos[1])
+		fmt.Printf("secret renamed: %s -> %s (value, rule and fake token unchanged)\n", p.pos[0], p.pos[1])
 	case "seal-key":
 		c, b := call(dir, "GET", "/v1/seal-key", nil, nil)
 		if c != 200 {
@@ -1114,7 +1114,7 @@ func client(cmd string, args []string) {
 		}
 		var k struct{ PublicKey, KeyId, Alg string }
 		json.Unmarshal(b, &k)
-		fmt.Printf("clé publique de scellement (à donner à qui vous envoie un secret) :\n%s\nidentifiant : %s   algorithme : %s\n", k.PublicKey, k.KeyId, k.Alg)
+		fmt.Printf("sealing public key (give it to whoever sends you a secret):\n%s\nidentifier: %s   algorithm: %s\n", k.PublicKey, k.KeyId, k.Alg)
 	case "add", "import":
 		if len(p.pos) != 1 {
 			die(fmt.Errorf("%s NOM --origin URL [options]", cmd))
@@ -1158,27 +1158,27 @@ func client(cmd string, args []string) {
 		json.Unmarshal(b, &r)
 		access := "lecture seule (" + strings.Join(rule.Methods, ", ") + ")"
 		if len(rule.Methods) == 0 {
-			access = "toutes méthodes, écriture comprise"
+			access = "all methods, writes included"
 		} else if has(rule.Methods, "POST") || has(rule.Methods, "PUT") || has(rule.Methods, "DELETE") {
-			access = "méthodes " + strings.Join(rule.Methods, ", ")
+			access = "methods " + strings.Join(rule.Methods, ", ")
 		}
-		fmt.Printf("secret %s enregistré (%s)\n", name, access)
+		fmt.Printf("secret %s stored (%s)\n", name, access)
 		if len(r.Parts) > 0 {
 			for _, pt := range r.Parts {
-				fmt.Printf("  faux %-20s %s   -> $%s\n", pt.Name, pt.Fake[:min(len(pt.Fake), 12)]+"…", pt.EnvVar)
+				fmt.Printf("  fake %-20s %s   -> $%s\n", pt.Name, pt.Fake[:min(len(pt.Fake), 12)]+"…", pt.EnvVar)
 			}
-			fmt.Printf("  la signature (%s) est recalculée par le courtier avec les vraies clés\n", prof.Sign)
+			fmt.Printf("  the signature (%s) is recomputed by the broker with the real keys\n", prof.Sign)
 		} else {
-			fmt.Printf("  faux jeton : %s\n", r.Fake)
+			fmt.Printf("  fake token: %s\n", r.Fake)
 			env := p.s["env"]
 			if env == "" && prof != nil {
 				env = prof.Env
 			}
 			if env != "" {
-				fmt.Printf("  l'agent le reçoit dans $%s sous `consigne run -- …`\n", env)
+				fmt.Printf("  the agent receives it in $%s under `consigne run -- …`\n", env)
 			}
 		}
-		fmt.Printf("  origines autorisées : %s\n", strings.Join(rule.AllowedOrigins, ", "))
+		fmt.Printf("  allowed origins: %s\n", strings.Join(rule.AllowedOrigins, ", "))
 	}
 }
 
@@ -1203,10 +1203,10 @@ func run(p *parsed) {
 	pickTransport(p, "run")
 	dir := p.dir()
 	if !p.hasSep || len(p.rem) == 0 {
-		die(errors.New("run : consigne run [options] -- COMMANDE [arguments…]"))
+		die(errors.New("run: consigne run [options] -- COMMAND [arguments…]"))
 	}
 	if len(p.pos) > 0 {
-		die(fmt.Errorf("run : argument inattendu %q avant « -- »", p.pos[0]))
+		die(fmt.Errorf("run: unexpected argument %q before \"--\"", p.pos[0]))
 	}
 	ttl := p.s["ttl"]
 	if ttl == "" {
@@ -1217,7 +1217,7 @@ func run(p *parsed) {
 	if label == "" {
 		label = filepath.Base(cmdline[0])
 	}
-	closed := !p.b["open"] // fermée par défaut : tout hôte sans règle est refusé
+	closed := !p.b["open"] // closed by default: every host without a rule is refused
 	var sess struct {
 		ID string `json:"session_id"`
 	}
@@ -1226,13 +1226,13 @@ func run(p *parsed) {
 		Listen string `json:"listen"`
 	}
 	var capem []byte
-	var pairs [][2]string // variables de faux jetons
+	var pairs [][2]string // fake-token variables
 	endSession := func() { call(dir, "DELETE", "/v1/sessions/"+sess.ID, nil, nil) }
 	bundle := filepath.Join(dir, "ca-bundle.pem")
 	if agentMode {
-		// Voie agent : session fermée, limitée aux secrets demandés ; rien n'est écrit dans le dossier d'état.
+		// Agent path: closed session, limited to the requested secrets; nothing is written in the state directory.
 		if p.b["open"] {
-			die(errors.New("--open : réservé à l'administration (pas disponible par agent.sock)"))
+			die(errors.New("--open: reserved for administration (not available through agent.sock)"))
 		}
 		body, _ := json.Marshal(map[string]any{"label": label, "ttl": ttl, "secrets": p.m["secret"], "allow_hosts": p.m["allow-host"]})
 		c, rb := call(dir, "POST", "/v1/run/session", map[string]string{"Content-Type": "application/json"}, body)
@@ -1246,14 +1246,14 @@ func run(p *parsed) {
 			Env       []struct{ Name, Value string }
 		}
 		json.Unmarshal(rb, &rr)
-		// Le démon est de confiance seulement dans la mesure où le socket l'est ; on ne lance jamais ce qu'il envoie tel quel.
+		// The daemon is trusted only insofar as the socket is; we never run what it sends as-is.
 		if err := checkRunReply(rr.Listen, rr.CAPEM); err != nil {
-			die(fmt.Errorf("réponse du démon refusée : %v", err))
+			die(fmt.Errorf("daemon response refused: %v", err))
 		}
 		sess.ID, st.Listen, capem = rr.SessionID, rr.Listen, []byte(rr.CAPEM)
 		for _, e := range rr.Env {
 			if err := checkEnvName(e.Name); err != nil {
-				die(fmt.Errorf("réponse du démon refusée : %v", err))
+				die(fmt.Errorf("daemon response refused: %v", err))
 			}
 			pairs = append(pairs, [2]string{e.Name, e.Value})
 		}
@@ -1269,7 +1269,7 @@ func run(p *parsed) {
 		_, sb := call(dir, "GET", "/v1/status", nil, nil)
 		json.Unmarshal(sb, &st)
 		if st.Locked {
-			die(errors.New("coffre verrouillé : consigne unlock --state " + dir))
+			die(errors.New("vault locked: consigne unlock --state " + dir))
 		}
 		q := "?label=" + url.QueryEscape(label) + "&ttl=" + url.QueryEscape(ttl)
 		if closed {
@@ -1329,13 +1329,13 @@ func run(p *parsed) {
 	}
 	sort.Strings(exposed)
 	if !p.b["quiet"] {
-		mode := "FERMÉE (hôtes sans règle refusés)"
+		mode := "CLOSED (hosts without a rule refused)"
 		if !closed {
-			mode = "ouverte (hôtes sans règle relayés sans déchiffrement)"
+			mode = "open (hosts without a rule relayed without decryption)"
 		}
-		fmt.Fprintf(os.Stderr, "consigne : session %s « %s » %s\n", sess.ID, label, mode)
+		fmt.Fprintf(os.Stderr, "consigne: session %s \"%s\" %s\n", sess.ID, label, mode)
 		if len(exposed) > 0 {
-			fmt.Fprintf(os.Stderr, "  faux jetons dans : %s\n", strings.Join(exposed, " "))
+			fmt.Fprintf(os.Stderr, "  fake tokens in: %s\n", strings.Join(exposed, " "))
 		}
 		if al := p.m["allow-host"]; len(al) > 0 {
 			fmt.Fprintf(os.Stderr, "  exceptions : %s\n", strings.Join(al, ", "))
@@ -1355,10 +1355,10 @@ func run(p *parsed) {
 		}
 	}()
 	err := cmd.Wait()
-	endSession() // la session meurt avec la commande
+	endSession() // the session dies with the command
 	if ee, ok := err.(*exec.ExitError); ok {
 		if agentMode {
-			os.RemoveAll(filepath.Dir(bundle)) // os.Exit ne lance pas les defer ; dossier temporaire créé plus haut
+			os.RemoveAll(filepath.Dir(bundle)) // os.Exit does not run defers; temporary directory created above
 		}
 		os.Exit(ee.ExitCode())
 	}

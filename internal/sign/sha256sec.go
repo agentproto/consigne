@@ -7,9 +7,9 @@ import (
 	"math/bits"
 )
 
-// SHA-256 dont l'état, le bloc en cours et l'échéancier vivent dans des tampons secmem. La bibliothèque standard garde
-// l'état interne (qui, après le bloc de clé d'un HMAC, permettrait de calculer des HMAC avec cette clé) dans le tas Go.
-// Constantes : racines carrées/cubiques des premiers nombres premiers, calculées à l'init (le test les recoupe avec crypto/sha256).
+// SHA-256 whose state, current block and schedule live in secmem buffers. The standard library keeps
+// the internal state (which, after an HMAC's key block, would allow computing HMACs with that key) in the Go heap.
+// Constants: square/cube roots of the first primes, computed at init (the test cross-checks them with crypto/sha256).
 var k256, iv256 = func() ([64]uint32, [8]uint32) {
 	var primes []int
 	for n := 2; len(primes) < 64; n++ {
@@ -39,8 +39,8 @@ var k256, iv256 = func() ([64]uint32, [8]uint32) {
 
 type secSHA256 struct {
 	st, blk, w *secmem.Buf
-	n          int    // octets dans blk
-	total      uint64 // octets absorbés
+	n          int    // bytes in blk
+	total      uint64 // bytes absorbed
 }
 
 func newSecSHA256() *secSHA256 {
@@ -88,7 +88,7 @@ func (d *secSHA256) compress() {
 	}
 }
 
-// Sum écrit le condensé (32 o) dans out (tampon secmem) et efface l'état.
+// Sum writes the digest (32 B) into out (secmem buffer) and wipes the state.
 func (d *secSHA256) Sum(out []byte) {
 	total := d.total
 	pad := []byte{0x80}

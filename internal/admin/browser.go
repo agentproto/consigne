@@ -35,8 +35,8 @@ type BrowserCredential struct {
 const browserKeyPrefix = "/browser/"
 
 var (
-	errBrowserExists  = errors.New("cette référence existe déjà")
-	errBrowserMissing = errors.New("référence navigateur inconnue")
+	errBrowserExists  = errors.New("this reference already exists")
+	errBrowserMissing = errors.New("unknown browser reference")
 )
 
 var browserApprover = regexp.MustCompile(`^agent:[a-z][a-z0-9_-]*(?:@[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*)?$`)
@@ -54,21 +54,21 @@ func (m BrowserCredential) policy() string {
 
 func (m BrowserCredential) Validate() error {
 	if !validBrowserAccess(m.Access) {
-		return errors.New("accès navigateur : free, human, agent:identifiant ou deny")
+		return errors.New("browser access: free, human, agent:identifier or deny")
 	}
 	if !nameRe(m.Name) || !nameRe(m.Principal) || !nameRe(m.Instance) || m.Account == "" ||
 		len(m.Account) > 256 || strings.IndexFunc(m.Account, func(r rune) bool { return r < ' ' || r == 127 }) >= 0 {
-		return errors.New("nom, compte, principal et instance valides requis")
+		return errors.New("valid name, account, principal and instance required")
 	}
 	u, err := url.Parse(m.Origin)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil ||
 		strings.ContainsAny(m.Origin, "*?#") || m.Origin != "https://"+strings.ToLower(u.Host) {
-		return errors.New("origine HTTPS exacte requise, sans chemin ni joker")
+		return errors.New("exact HTTPS origin required, without path or wildcard")
 	}
 	if port := u.Port(); port != "" {
 		n, err := strconv.Atoi(port)
 		if err != nil || n <= 0 || n > 65535 || n == 443 || strconv.Itoa(n) != port {
-			return errors.New("port non canonique dans l’origine HTTPS")
+			return errors.New("non-canonical port in the HTTPS origin")
 		}
 	}
 	host := u.Hostname()
@@ -83,12 +83,12 @@ func (m BrowserCredential) Validate() error {
 		last := labels[len(labels)-1]
 		if strings.Trim(last, "0123456789") == "" ||
 			strings.HasPrefix(last, "0x") && strings.Trim(last[2:], "0123456789abcdef") == "" {
-			return errors.New("hôte HTTPS non canonique")
+			return errors.New("non-canonical HTTPS host")
 		}
 		for _, label := range labels {
 			if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' ||
 				strings.IndexFunc(label, func(r rune) bool { return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-') }) >= 0 {
-				return errors.New("hôte HTTPS non canonique")
+				return errors.New("non-canonical HTTPS host")
 			}
 		}
 	}
@@ -96,7 +96,7 @@ func (m BrowserCredential) Validate() error {
 		wantHost += ":" + u.Port()
 	}
 	if wantHost != u.Host {
-		return errors.New("hôte HTTPS non canonique")
+		return errors.New("non-canonical HTTPS host")
 	}
 	return nil
 }
@@ -105,7 +105,7 @@ func decodeBrowser(record []byte) (BrowserCredential, []byte, error) {
 	header, value, ok := bytes.Cut(record, []byte{'\n'})
 	var metadata BrowserCredential
 	if !ok || json.Unmarshal(header, &metadata) != nil {
-		return metadata, nil, errors.New("enregistrement navigateur illisible")
+		return metadata, nil, errors.New("browser record unreadable")
 	}
 	return metadata, value, nil
 }
@@ -125,7 +125,7 @@ func (k *Core) saveBrowserLocked(name string, next *secmem.Buf) error {
 			k.c.Values[key] = previous
 		}
 		next.Wipe()
-		return errors.New("écriture du coffre impossible")
+		return errors.New("cannot write the vault")
 	}
 	previous.Wipe()
 	return nil
@@ -136,7 +136,7 @@ func (k *Core) changeBrowser(name string, metadata *BrowserCredential, value []b
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	if k.v == nil || !k.v.Unlocked() {
-		return empty, errors.New("coffre verrouillé")
+		return empty, errors.New("vault locked")
 	}
 	previous := k.c.Values[browserKeyPrefix+name]
 	if metadata != nil {
@@ -168,7 +168,7 @@ func (k *Core) changeBrowser(name string, metadata *BrowserCredential, value []b
 			return empty, err
 		}
 		if !utf8.Valid(value) {
-			return empty, errors.New("saisie UTF-8 requise")
+			return empty, errors.New("UTF-8 input required")
 		}
 		if err := metadata.Validate(); err != nil {
 			return empty, err
@@ -186,14 +186,14 @@ func (k *Core) changeBrowser(name string, metadata *BrowserCredential, value []b
 			return empty, err
 		}
 	}
-	reason := "secret navigateur enregistré"
+	reason := "browser secret stored"
 	switch operation {
 	case http.MethodPut:
-		reason = "secret navigateur remplacé"
+		reason = "browser secret replaced"
 	case http.MethodPatch:
-		reason = "politique du secret navigateur modifiée"
+		reason = "browser secret policy changed"
 	case http.MethodDelete:
-		reason = "secret navigateur révoqué"
+		reason = "browser secret revoked"
 	}
 	k.E.Audit.Record(audit.Event{Result: "admin", Secret: name, Reason: reason})
 	return *metadata, nil
@@ -204,7 +204,7 @@ func (k *Core) registerBrowserAdmin(mux *http.ServeMux) {
 		k.mu.Lock()
 		defer k.mu.Unlock()
 		if k.c == nil {
-			writeJSON(w, http.StatusLocked, map[string]string{"error": "coffre verrouillé"})
+			writeJSON(w, http.StatusLocked, map[string]string{"error": "vault locked"})
 			return
 		}
 		b := k.c.Values[browserKeyPrefix+r.PathValue("name")]
@@ -235,7 +235,7 @@ func (k *Core) registerBrowserAdmin(mux *http.ServeMux) {
 		defer value.Wipe()
 		n, err := io.ReadFull(r.Body, value.Bytes())
 		if n > 16<<10 || err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
-			writeJSON(w, 400, map[string]string{"error": "saisie illisible ou trop longue"})
+			writeJSON(w, 400, map[string]string{"error": "input unreadable or too long"})
 			return
 		}
 		result, err := k.changeBrowser(name, m, value.Bytes()[:n], r.Method, r.Header.Get("X-Browser-Access"))

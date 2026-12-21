@@ -67,7 +67,7 @@ func browserNonce() string {
 // signed intent per connection. It shares no routes with either admin socket.
 func (k *Core) ServeBrowserSocket(path string, key ed25519.PublicKey, uid int) (net.Listener, error) {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path || len(key) != ed25519.PublicKeySize || uid < 0 {
-		return nil, errors.New("configuration du socket navigateur invalide")
+		return nil, errors.New("invalid browser socket configuration")
 	}
 	parent, err := openBrowserSocketDirectory(filepath.Dir(path))
 	if err != nil {
@@ -81,12 +81,12 @@ func (k *Core) ServeBrowserSocket(path string, key ed25519.PublicKey, uid int) (
 
 	if st, err := os.Lstat(path); err == nil {
 		if st.Mode()&os.ModeSocket == 0 {
-			return nil, errors.New("le chemin navigateur contient déjà un fichier")
+			return nil, errors.New("the browser path already contains a file")
 		}
 		dialed, dialErr := net.DialTimeout("unix", path, 100*time.Millisecond)
 		if dialErr == nil {
 			dialed.Close()
-			return nil, errors.New("socket navigateur déjà actif")
+			return nil, errors.New("browser socket already active")
 		}
 		if err := os.Remove(path); err != nil {
 			return nil, err
@@ -103,7 +103,7 @@ func (k *Core) ServeBrowserSocket(path string, key ed25519.PublicKey, uid int) (
 	after, err := os.Lstat(filepath.Dir(path))
 	if err != nil || !os.SameFile(original, after) {
 		l.Close()
-		return nil, errors.New("dossier du socket navigateur remplacé")
+		return nil, errors.New("browser socket directory replaced")
 	}
 	if err := os.Chmod(path, 0o666); err != nil {
 		l.Close()
@@ -154,7 +154,7 @@ func openBrowserSocketDirectory(path string) (*os.File, error) {
 			(fi.Mode().Perm()&0o022 != 0 && (final || fi.Mode()&os.ModeSticky == 0)) ||
 			(final && info.Uid != uid) {
 			f.Close()
-			return nil, errors.New("dossier du socket navigateur modifiable par un tiers ou propriétaire inattendu")
+			return nil, errors.New("browser socket directory writable by a third party or unexpected owner")
 		}
 		if final {
 			return f, nil
@@ -164,7 +164,7 @@ func openBrowserSocketDirectory(path string) (*os.File, error) {
 			var actual os.FileInfo
 			actual, err = next.Stat(".")
 			if err == nil && !os.SameFile(fi, actual) {
-				err = errors.New("ancêtre du socket navigateur remplacé")
+				err = errors.New("browser socket ancestor replaced")
 			}
 			if err != nil {
 				next.Close()
@@ -177,7 +177,7 @@ func openBrowserSocketDirectory(path string) (*os.File, error) {
 		root.Close()
 		root = next
 	}
-	return nil, errors.New("dossier du socket navigateur absent")
+	return nil, errors.New("browser socket directory missing")
 }
 
 func (k *Core) browserExchange(conn net.Conn, key ed25519.PublicKey) {
@@ -220,7 +220,7 @@ func (k *Core) browserExchange(conn net.Conn, key ed25519.PublicKey) {
 		}
 		reply, err := read()
 		if err != nil || reply.Error != "" || !json.Valid(reply.Result) {
-			return nil, errors.New("commande navigateur refusée")
+			return nil, errors.New("browser command refused")
 		}
 		return reply.Result, nil
 	}
@@ -244,7 +244,7 @@ func (k *Core) browserExchange(conn net.Conn, key ed25519.PublicKey) {
 	m, value, err := decodeBrowser(record.Bytes())
 	if err != nil || m.Name != intent.Reference || m.Principal != intent.Principal || m.Instance != intent.Instance || m.Origin != intent.Origin ||
 		!strings.HasPrefix(intent.Origin, "https://") {
-		k.E.Audit.Record(audit.Event{Result: "deny", Secret: intent.Reference, Reason: "périmètre navigateur refusé"})
+		k.E.Audit.Record(audit.Event{Result: "deny", Secret: intent.Reference, Reason: "browser scope refused"})
 		refuse("scope_denied")
 		return
 	}
@@ -293,7 +293,7 @@ func (k *Core) browserExchange(conn net.Conn, key ed25519.PublicKey) {
 		return
 	}
 	if cdp.FillDocument(intent.Selector, cdp.Document{Origin: m.Origin, Loader: intent.Loader, Account: m.Account, AccountSelector: intent.AccountSelector}, value, call) != nil {
-		k.E.Audit.Record(audit.Event{Result: "deny", Secret: m.Name, Reason: "document ou champ navigateur refusé"})
+		k.E.Audit.Record(audit.Event{Result: "deny", Secret: m.Name, Reason: "browser document or field refused"})
 		refuse("document_denied")
 		return
 	}
@@ -302,6 +302,6 @@ func (k *Core) browserExchange(conn net.Conn, key ed25519.PublicKey) {
 		k.browserReceipts = make(map[string]browserReceipt)
 	}
 	k.browserReceipts[receipt] = browserReceipt{intent: intent, record: record, expires: now.Add(time.Minute)}
-	k.E.Audit.Record(audit.Event{Result: "allow", Secret: m.Name, Reason: "champ navigateur rempli"})
+	k.E.Audit.Record(audit.Event{Result: "allow", Secret: m.Name, Reason: "browser field filled"})
 	_ = write(browserWire{Receipt: receipt})
 }

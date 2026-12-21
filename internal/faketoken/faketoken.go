@@ -1,5 +1,5 @@
-// Package faketoken fabrique des faux jetons qui gardent le format d'une vraie clé
-// (préfixe du fournisseur, alphabet, longueur) en ASCII strict [A-Za-z0-9_-].
+// Package faketoken builds fake tokens that keep the format of a real key
+// (provider prefix, alphabet, length) in strict ASCII [A-Za-z0-9_-].
 package faketoken
 
 import (
@@ -21,7 +21,7 @@ const (
 	upper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
 )
 
-// Prefix retourne le préfixe reconnu de real, ou le début générique « lettres + séparateur ».
+// Prefix returns the recognized prefix of real, or the generic start "letters + separator".
 func Prefix(real []byte, hints ...string) string {
 	s := string(real)
 	for _, p := range append(append([]string(nil), hints...), knownPrefixes...) {
@@ -72,8 +72,8 @@ func alphabetOf(rest []byte, prefix string) string {
 	return alnum
 }
 
-// New dérive un faux jeton stable (HMAC de la clé de l'installation et du nom), de même longueur que real
-// (minimum 16 caractères) et distinct de real. real n'est lu que pour en tirer la forme ; rien n'en est conservé.
+// New derives a stable fake token (HMAC of the installation key and the name), of the same length as real
+// (minimum 16 characters) and distinct from real. real is only read to take its shape; nothing of it is kept.
 func New(hmacKey []byte, name string, real []byte, hints ...string) string {
 	pfx := Prefix(real, hints...)
 	n := len(real)
@@ -103,7 +103,7 @@ func New(hmacKey []byte, name string, real []byte, hints ...string) string {
 	return string(out)
 }
 
-// KnownPrefix : le préfixe public d'un fournisseur reconnu au début de real (jamais un fragment de la valeur au-delà de cette liste).
+// KnownPrefix: the public prefix of a recognized provider at the start of real (never a fragment of the value beyond this list).
 func KnownPrefix(real []byte, hints ...string) string {
 	s := string(real)
 	best := ""

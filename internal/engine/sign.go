@@ -11,7 +11,7 @@ import (
 	"strings"
 )
 
-// HostHeader : valeur de l'en-tête Host envoyée à l'amont (port par défaut omis).
+// HostHeader: value of the Host header sent to the upstream (default port omitted).
 func HostHeader(scheme, auth string) string {
 	h, p, _ := net.SplitHostPort(auth)
 	if (scheme == "https" && p == "443") || (scheme == "http" && p == "80") {
@@ -23,7 +23,7 @@ func HostHeader(scheme, auth string) string {
 	return auth
 }
 
-// signHeaderMatch : cet en-tête porte un faux élément à un emplacement attendu pour la signature du secret.
+// signHeaderMatch: this header carries a fake element at an expected location for the secret's signature.
 func signHeaderMatch(s *model.Secret, name, val string) bool {
 	switch s.Sign {
 	case model.SignAWS:
@@ -45,7 +45,7 @@ func signHeaderMatch(s *model.Secret, name, val string) bool {
 	return false
 }
 
-// resign recalcule la signature avec les vraies clés (secmem) ; les identifiants réels passent par marqueurs (posés sur le fil).
+// resign recomputes the signature with the real keys (secmem); the real identifiers go through markers (placed on the wire).
 func (e *Engine) resign(s *model.Secret, r *Req, h http.Header) ([]Injection, *Decision) {
 	outScheme := r.Scheme
 	if e.PlainUpstream {
@@ -58,7 +58,7 @@ func (e *Engine) resign(s *model.Secret, r *Req, h http.Header) ([]Injection, *D
 	case model.SignOVH:
 		return e.resignOVH(s, r, h, val, outScheme)
 	}
-	return nil, deny(500, "type de signature inconnu ("+s.Name+")")
+	return nil, deny(500, "unknown signature type ("+s.Name+")")
 }
 
 func isHex64(s string) bool {
@@ -71,11 +71,11 @@ func isHex64(s string) bool {
 
 func resignAWS(s *model.Secret, r *Req, h http.Header, val []byte, outScheme string) ([]Injection, *Decision) {
 	if len(h.Values("Authorization")) != 1 || len(h.Values("X-Amz-Date")) != 1 {
-		return nil, deny(403, "SigV4 : Authorization et X-Amz-Date requis, une fois ("+s.Name+")")
+		return nil, deny(403, "SigV4: Authorization and X-Amz-Date required, once ("+s.Name+")")
 	}
 	a, ok := sign.ParseAWSAuth(h.Get("Authorization"))
 	if !ok || a.AccessKeyID != s.Parts[0].Fake {
-		return nil, deny(403, "SigV4 : en-tête Authorization illisible ("+s.Name+")")
+		return nil, deny(403, "SigV4: Authorization header unreadable ("+s.Name+")")
 	}
 	payload := "UNSIGNED-PAYLOAD"
 	switch xh := h.Get("X-Amz-Content-Sha256"); {
@@ -87,7 +87,7 @@ func resignAWS(s *model.Secret, r *Req, h http.Header, val []byte, outScheme str
 			h.Set("X-Amz-Content-Sha256", payload)
 		}
 	default:
-		return nil, deny(403, "SigV4 : corps en flux (aws-chunked) non pris en charge ("+s.Name+")")
+		return nil, deny(403, "SigV4: streaming body (aws-chunked) not supported ("+s.Name+")")
 	}
 	var token []byte
 	if len(s.Parts) > 2 {
@@ -116,16 +116,16 @@ func resignAWS(s *model.Secret, r *Req, h http.Header, val []byte, outScheme str
 
 func (e *Engine) resignOVH(s *model.Secret, r *Req, h http.Header, val []byte, outScheme string) ([]Injection, *Decision) {
 	if len(h.Values("X-Ovh-Application")) != 1 || h.Get("X-Ovh-Application") != s.Parts[0].Fake {
-		return nil, deny(403, "OVH : X-Ovh-Application (faux) requis ("+s.Name+")")
+		return nil, deny(403, "OVH: X-Ovh-Application (fake) required ("+s.Name+")")
 	}
 	if len(h.Values("X-Ovh-Consumer")) != 1 || h.Get("X-Ovh-Consumer") != s.Parts[2].Fake {
-		return nil, deny(403, "OVH : X-Ovh-Consumer (faux) requis ("+s.Name+")")
+		return nil, deny(403, "OVH: X-Ovh-Consumer (fake) required ("+s.Name+")")
 	}
 	ts := h.Get("X-Ovh-Timestamp")
 	if ts == "" {
 		ts = strconv.FormatInt(timeNow().Unix(), 10)
 	} else if _, err := strconv.ParseUint(ts, 10, 40); err != nil {
-		return nil, deny(403, "OVH : X-Ovh-Timestamp invalide ("+s.Name+")")
+		return nil, deny(403, "OVH: invalid X-Ovh-Timestamp ("+s.Name+")")
 	}
 	phA, phC := newPlaceholder(), newPlaceholder()
 	h.Set("X-Ovh-Application", phA)

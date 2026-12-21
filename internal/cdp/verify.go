@@ -13,7 +13,7 @@ import (
 var browserNames = []string{"google chrome", "google-chrome", "google-chrome-stable", "chrome", "chromium", "chromium-browser", "headless_shell",
 	"microsoft edge", "msedge", "microsoft-edge", "brave browser", "brave", "brave-browser", "vivaldi", "opera", "chrome-headless-shell"}
 
-// BrowserName : le nom d'exécutable est-il celui d'un navigateur Chromium connu ?
+// BrowserName: is the executable name that of a known Chromium browser?
 func BrowserName(exe string) bool {
 	b := strings.ToLower(filepath.Base(exe))
 	for _, n := range browserNames {
@@ -24,17 +24,17 @@ func BrowserName(exe string) bool {
 	return false
 }
 
-// VerifyListener authentifie le processus qui écoute sur host:port : son exécutable doit être un navigateur connu.
-// Échoue fermé (lsof absent, processus introuvable, plusieurs écouteurs : refus). Ce contrôle écarte un faux serveur
-// CDP lancé par un script ; il ne protège pas d'un agent qui pilote un vrai navigateur (voir docs/LIMITES.md).
+// VerifyListener authenticates the process listening on host:port: its executable must be a known browser.
+// Fails closed (lsof missing, process not found, several listeners: refusal). This check rules out a fake CDP
+// server launched by a script; it does not protect against an agent that drives a real browser (see docs/LIMITS.md).
 func VerifyListener(host, port string) error {
 	lsof, err := exec.LookPath("lsof")
 	if err != nil {
-		return errors.New("lsof introuvable : impossible d'identifier le processus du port CDP (fixer le point dans la règle : --fill-cdp)")
+		return errors.New("lsof not found: cannot identify the CDP port's process (fix the endpoint in the rule: --fill-cdp)")
 	}
 	out, err := exec.Command(lsof, "-nP", "-iTCP@"+host+":"+port, "-sTCP:LISTEN", "-Fp").Output()
 	if err != nil && len(out) == 0 {
-		return errors.New("aucun processus n'écoute sur ce port")
+		return errors.New("no process is listening on this port")
 	}
 	var pids []string
 	for _, l := range strings.Split(string(out), "\n") {
@@ -43,7 +43,7 @@ func VerifyListener(host, port string) error {
 		}
 	}
 	if len(pids) != 1 {
-		return fmt.Errorf("%d processus à l'écoute (un seul attendu)", len(pids))
+		return fmt.Errorf("%d processes listening (only one expected)", len(pids))
 	}
 	var exe string
 	if runtime.GOOS == "linux" {
@@ -52,7 +52,7 @@ func VerifyListener(host, port string) error {
 		exe = strings.TrimSpace(string(b))
 	}
 	if exe == "" || !BrowserName(exe) {
-		return fmt.Errorf("le processus à l'écoute n'est pas un navigateur connu (%s)", filepath.Base(exe))
+		return fmt.Errorf("the listening process is not a known browser (%s)", filepath.Base(exe))
 	}
 	return nil
 }

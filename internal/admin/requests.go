@@ -18,15 +18,15 @@ import (
 	"unicode"
 )
 
-// Request : demande d'accès supplémentaire faite par un agent (méthodes et/ou chemins en plus sur un secret existant).
-// Elle reste en attente jusqu'à la décision de l'humain (CLI approve / deny, ou un relais d'approbation branché dessus).
+// Request: additional access request made by an agent (extra methods and/or paths on an existing secret).
+// It stays pending until the human decides (CLI approve / deny, or an approval relay plugged into it).
 type Request struct {
 	ID           string   `json:"id"`
 	Secret       string   `json:"secret"`
 	Methods      []string `json:"methods,omitempty"`
 	PathPrefixes []string `json:"path_prefixes,omitempty"`
 	Reason       string   `json:"reason"`
-	Client       string   `json:"client,omitempty"` // étiquette fournie par l'agent (non fiable)
+	Client       string   `json:"client,omitempty"` // label supplied by the agent (untrusted)
 	Status       string   `json:"status"`           // pending | approved | denied
 	Created      string   `json:"created"`
 	Decided      string   `json:"decided,omitempty"`
@@ -43,7 +43,7 @@ type reqStore struct {
 	load bool
 }
 
-// cleanText : texte destiné à l'humain, sans caractères de contrôle ni mise en forme de terminal (anti-injection d'affichage).
+// cleanText: text meant for the human, without control characters or terminal formatting (display anti-injection).
 func cleanText(s string, max int) string {
 	var b strings.Builder
 	n := 0
@@ -93,22 +93,22 @@ func (k *Core) PendingCount() int {
 	return n
 }
 
-// CreateRequest enregistre une demande en attente. Jamais de valeur : le texte est filtré contre les vraies valeurs du coffre.
+// CreateRequest records a pending request. Never a value: the text is filtered against the vault's real values.
 func (k *Core) CreateRequest(secret string, methods, prefixes []string, reason, client string) (*Request, error) {
 	secret = strings.TrimSpace(secret)
 	reason, client = cleanText(reason, 500), cleanText(client, 80)
 	if reason == "" {
-		return nil, errors.New("raison requise (1 à 500 caractères)")
+		return nil, errors.New("reason required (1 to 500 characters)")
 	}
 	if k.E.LeaksSecret([]byte(secret + " " + reason + " " + client + " " + strings.Join(prefixes, " "))) {
-		k.E.Audit.Record(audit.Event{Result: "leak-guard", Secret: secret, Reason: "demande d'accès refusée : contient une valeur de secret"})
-		return nil, errors.New("refusé : la demande contient une valeur de secret")
+		k.E.Audit.Record(audit.Event{Result: "leak-guard", Secret: secret, Reason: "access request refused: contains a secret value"})
+		return nil, errors.New("refused: the request contains a secret value")
 	}
 	var ms []string
 	for _, m := range methods {
 		m = strings.ToUpper(strings.TrimSpace(m))
 		if !has(validMethods, m) {
-			return nil, errors.New("méthode non reconnue : " + cleanText(m, 12))
+			return nil, errors.New("unrecognized method: " + cleanText(m, 12))
 		}
 		if !has(ms, m) {
 			ms = append(ms, m)
@@ -117,17 +117,17 @@ func (k *Core) CreateRequest(secret string, methods, prefixes []string, reason, 
 	var ps []string
 	for _, p := range prefixes {
 		if !strings.HasPrefix(p, "/") || len(p) > 200 || strings.ContainsAny(p, " \t\r\n?#") || cleanText(p, 200) != p {
-			return nil, errors.New("préfixe de chemin invalide (commence par /, sans espace ni ? #)")
+			return nil, errors.New("invalid path prefix (starts with /, no space or ? #)")
 		}
 		ps = append(ps, p)
 	}
 	if len(ms) == 0 && len(ps) == 0 {
-		return nil, errors.New("demandez au moins une méthode ou un préfixe de chemin")
+		return nil, errors.New("request at least one method or one path prefix")
 	}
 	k.mu.Lock()
 	if k.c == nil {
 		k.mu.Unlock()
-		return nil, errors.New("coffre verrouillé : l'utilisateur doit le déverrouiller")
+		return nil, errors.New("vault locked: the user must unlock it")
 	}
 	var meta *model.SecretMeta
 	for i := range k.c.Meta.Secrets {
@@ -138,15 +138,15 @@ func (k *Core) CreateRequest(secret string, methods, prefixes []string, reason, 
 	}
 	k.mu.Unlock()
 	if meta == nil {
-		return nil, errors.New("secret inconnu (secrets_list donne les noms) ; un nouveau secret doit être ajouté par l'utilisateur")
+		return nil, errors.New("unknown secret (secrets_list gives the names); a new secret must be added by the user")
 	}
 	if len(extendNeeded(meta.Rule, ms, nil)) == 0 && coversPrefixes(meta.Rule, ps) {
-		return nil, errors.New("déjà autorisé par la règle actuelle")
+		return nil, errors.New("already allowed by the current rule")
 	}
 	k.rs.mu.Lock()
 	defer k.rs.mu.Unlock()
 	k.loadReqs()
-	k.mu.Lock() // le secret existe-t-il ENCORE (renommé ou supprimé entre-temps) ? ordre : demandes puis coffre
+	k.mu.Lock() // does the secret STILL exist (renamed or deleted in the meantime)? order: requests then vault
 	still := false
 	if k.c != nil {
 		for i := range k.c.Meta.Secrets {
@@ -157,7 +157,7 @@ func (k *Core) CreateRequest(secret string, methods, prefixes []string, reason, 
 	}
 	k.mu.Unlock()
 	if !still {
-		return nil, errors.New("secret inconnu (renommé ou supprimé entre-temps)")
+		return nil, errors.New("unknown secret (renamed or deleted in the meantime)")
 	}
 	pending := 0
 	for _, r := range k.rs.list {
@@ -166,11 +166,11 @@ func (k *Core) CreateRequest(secret string, methods, prefixes []string, reason, 
 		}
 		pending++
 		if r.Secret == secret && strings.Join(r.Methods, ",") == strings.Join(ms, ",") && strings.Join(r.PathPrefixes, ",") == strings.Join(ps, ",") {
-			return r, nil // même demande déjà en attente
+			return r, nil // same request already pending
 		}
 	}
 	if pending >= maxPending {
-		return nil, errors.New("trop de demandes en attente (50) : l'utilisateur doit en traiter")
+		return nil, errors.New("too many pending requests (50): the user must process some")
 	}
 	id := make([]byte, 5)
 	rand.Read(id)
@@ -179,7 +179,7 @@ func (k *Core) CreateRequest(secret string, methods, prefixes []string, reason, 
 	if err := k.saveReqs(); err != nil {
 		return nil, err
 	}
-	k.E.Audit.Record(audit.Event{Result: "request", Secret: secret, Method: strings.Join(ms, ","), Reason: r.ID + " : demande d'accès en attente"})
+	k.E.Audit.Record(audit.Event{Result: "request", Secret: secret, Method: strings.Join(ms, ","), Reason: r.ID + ": access request pending"})
 	return r, nil
 }
 
@@ -192,7 +192,7 @@ func has(l []string, x string) bool {
 	return false
 }
 
-// extendNeeded : méthodes demandées non couvertes par la règle (règle sans méthodes = toutes).
+// extendNeeded: requested methods not covered by the rule (a rule without methods = all).
 func extendNeeded(r model.Rule, ms, _ []string) []string {
 	if len(r.Methods) == 0 {
 		return nil
@@ -256,7 +256,7 @@ func (k *Core) GetRequest(id string) (Request, bool) {
 	return Request{}, false
 }
 
-// Decide approuve (la règle du secret est étendue, coffre enregistré) ou refuse. Réservé à l'API d'administration.
+// Decide approves (the secret's rule is extended, vault saved) or refuses. Reserved to the administration API.
 func (k *Core) Decide(id string, approve bool, note string) (*Request, error) {
 	note = cleanText(note, 200)
 	k.rs.mu.Lock()
@@ -269,10 +269,10 @@ func (k *Core) Decide(id string, approve bool, note string) (*Request, error) {
 		}
 	}
 	if r == nil {
-		return nil, errors.New("demande inconnue")
+		return nil, errors.New("unknown request")
 	}
 	if r.Status != "pending" {
-		return nil, errors.New("demande déjà traitée (" + r.Status + ")")
+		return nil, errors.New("request already processed (" + r.Status + ")")
 	}
 	if approve {
 		if err := k.extendRule(r); err != nil {
@@ -295,7 +295,7 @@ func (k *Core) extendRule(r *Request) error {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	if k.v == nil || !k.v.Unlocked() {
-		return errors.New("coffre verrouillé : déverrouillez avant d'approuver")
+		return errors.New("vault locked: unlock before approving")
 	}
 	for i := range k.c.Meta.Secrets {
 		m := &k.c.Meta.Secrets[i]
@@ -317,19 +317,19 @@ func (k *Core) extendRule(r *Request) error {
 		}
 		return k.rebuildLocked()
 	}
-	return errors.New("secret supprimé depuis la demande")
+	return errors.New("secret deleted since the request")
 }
 
-// ---------- API restreinte pour les agents (serveur MCP) : lecture + demande ----------
+// ---------- Restricted API for agents (MCP server): read + request ----------
 
-// guarded : écrit une réponse JSON après vérification qu'elle ne contient aucune vraie valeur connue du coffre.
+// guarded: writes a JSON response after checking that it contains no real value known to the vault.
 func (k *Core) guarded(w http.ResponseWriter, code int, v any) {
 	b, _ := json.Marshal(v)
 	if k.E.LeaksSecret(b) {
-		k.E.Audit.Record(audit.Event{Result: "leak-guard", Reason: "réponse de l'API agent bloquée : contenait une valeur de secret"})
+		k.E.Audit.Record(audit.Event{Result: "leak-guard", Reason: "agent API response blocked: contained a secret value"})
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(500)
-		w.Write([]byte(`{"error":"garde anti-fuite : réponse bloquée"}`))
+		w.Write([]byte(`{"error":"leak guard: response blocked"}`))
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -344,18 +344,18 @@ type agentSecret struct {
 	EnvVars      []string `json:"env_vars,omitempty"`
 	Parts        []string `json:"parts,omitempty"`
 	Origins      []string `json:"origins"`
-	Methods      []string `json:"methods"` // vide = toutes
+	Methods      []string `json:"methods"` // empty = all
 	PathPrefixes []string `json:"path_prefixes,omitempty"`
 	Headers      []string `json:"headers,omitempty"`
 }
 
-// AgentHandler : sous-ensemble volontairement minimal de l'API : état, liste sans valeurs ni faux jetons, journal, demandes.
-// Ni déverrouillage, ni ajout, ni suppression, ni décision sur une demande.
+// AgentHandler: deliberately minimal subset of the API: status, list without values or fake tokens, log, requests.
+// No unlock, no add, no delete, no decision on a request.
 func (k *Core) AgentHandler() http.Handler { return k.agentMux(false) }
 
-// PublicAgentHandler : la voie ouverte à tout utilisateur local (agent.sock en 0666) : LISTE BLANCHE stricte. Rien d'autre
-// que run (session de faux jetons), exec, fill, une liste de noms réduite et un état minimal. Ni journal (il
-// contient des empreintes de sessions et des noms), ni demandes d'accès, ni détail des règles.
+// PublicAgentHandler: the path open to any local user (agent.sock at 0666): strict ALLOWLIST. Nothing other
+// than run (fake-token session), exec, fill, a reduced name list and a minimal status. No log (it
+// contains session fingerprints and names), no access requests, no rule details.
 func (k *Core) PublicAgentHandler() http.Handler {
 	mux := http.NewServeMux()
 	k.registerAgentUse(mux, true)
@@ -426,7 +426,7 @@ func (k *Core) agentMux(public bool) http.Handler {
 		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10))
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(&in); err != nil {
-			k.guarded(w, 400, map[string]string{"error": "requête illisible (champs : secret, methods, path_prefixes, reason, client)"})
+			k.guarded(w, 400, map[string]string{"error": "request unreadable (fields: secret, methods, path_prefixes, reason, client)"})
 			return
 		}
 		req, err := k.CreateRequest(in.Secret, in.Methods, in.PathPrefixes, in.Reason, in.Client)
@@ -439,7 +439,7 @@ func (k *Core) agentMux(public bool) http.Handler {
 	mux.HandleFunc("GET /v1/requests/{id}", func(w http.ResponseWriter, r *http.Request) {
 		req, ok := k.GetRequest(r.PathValue("id"))
 		if !ok {
-			k.guarded(w, 404, map[string]string{"error": "demande inconnue"})
+			k.guarded(w, 404, map[string]string{"error": "unknown request"})
 			return
 		}
 		k.guarded(w, 200, req)
@@ -448,7 +448,7 @@ func (k *Core) agentMux(public bool) http.Handler {
 	return limitBody(mux)
 }
 
-// limitBody borne tous les corps de requête (le routeur n'en lit aucun lui-même).
+// limitBody bounds every request body (the router reads none itself).
 func limitBody(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.Body = http.MaxBytesReader(w, r.Body, 512<<10)
@@ -456,15 +456,15 @@ func limitBody(h http.Handler) http.Handler {
 	})
 }
 
-// publicRequests : demandes d'accès par la voie publique, limitées par UID : le pair doit être identifié, au plus
-// maxAgentReqUID demandes en attente par UID, l'UID est inscrit dans la demande (étiquette « client », vue par l'humain) et
-// seul l'UID demandeur en relit l'état.
+// publicRequests: access requests through the public path, limited by UID: the peer must be identified, at most
+// maxAgentReqUID pending requests per UID, the UID is written into the request (label "client", seen by the human) and
+// only the requesting UID reads its status back.
 func (k *Core) publicRequests(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/requests", func(w http.ResponseWriter, r *http.Request) {
 		p := peerOf(r)
 		if !p.OK {
-			k.logAgent(true, audit.Event{Result: "agent-denied", Method: r.Method, Reason: "POST /v1/requests : pair non identifié"})
-			k.guarded(w, 403, map[string]string{"error": "pair non identifié"})
+			k.logAgent(true, audit.Event{Result: "agent-denied", Method: r.Method, Reason: "POST /v1/requests: peer not identified"})
+			k.guarded(w, 403, map[string]string{"error": "peer not identified"})
 			return
 		}
 		var in struct {
@@ -476,10 +476,10 @@ func (k *Core) publicRequests(mux *http.ServeMux) {
 		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10))
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(&in); err != nil {
-			k.guarded(w, 400, map[string]string{"error": "requête illisible (champs : secret, methods, path_prefixes, reason)"})
+			k.guarded(w, 400, map[string]string{"error": "request unreadable (fields: secret, methods, path_prefixes, reason)"})
 			return
 		}
-		// ordre des verrous : demandes puis état agent ; on ne tient jamais agent en appelant GetRequest
+		// lock order: requests then agent state; we never hold agent while calling GetRequest
 		k.as.mu.Lock()
 		var mine []string
 		for id, uid := range k.as.reqOwner {
@@ -499,8 +499,8 @@ func (k *Core) publicRequests(mux *http.ServeMux) {
 			}
 		}
 		if pending >= maxAgentReqUID {
-			k.logAgent(true, audit.Event{Peer: p.String(), Result: "agent-denied", Reason: "POST /v1/requests : trop de demandes en attente pour cet utilisateur"})
-			k.guarded(w, 429, map[string]string{"error": fmt.Sprintf("%d demandes en attente au plus par utilisateur", maxAgentReqUID)})
+			k.logAgent(true, audit.Event{Peer: p.String(), Result: "agent-denied", Reason: "POST /v1/requests: too many pending requests for this user"})
+			k.guarded(w, 429, map[string]string{"error": fmt.Sprintf("at most %d pending requests per user", maxAgentReqUID)})
 			return
 		}
 		req, err := k.CreateRequest(in.Secret, in.Methods, in.PathPrefixes, in.Reason, fmt.Sprintf("uid=%d", p.UID))
@@ -513,8 +513,8 @@ func (k *Core) publicRequests(mux *http.ServeMux) {
 			k.as.reqOwner = map[string]int{}
 		}
 		if owner, taken := k.as.reqOwner[req.ID]; taken && owner != p.UID {
-			k.as.mu.Unlock() // la même demande est déjà en attente pour un autre utilisateur : on ne la lui rattache pas
-			k.guarded(w, 409, map[string]string{"error": "une demande identique est déjà en attente"})
+			k.as.mu.Unlock() // the same request is already pending for another user: do not attach it to this one
+			k.guarded(w, 409, map[string]string{"error": "an identical request is already pending"})
 			return
 		}
 		k.as.reqOwner[req.ID] = p.UID
@@ -529,14 +529,14 @@ func (k *Core) publicRequests(mux *http.ServeMux) {
 		k.as.mu.Unlock()
 		req, ok := k.GetRequest(r.PathValue("id"))
 		if !ok || !mine || !p.OK || p.UID != uid {
-			k.guarded(w, 404, map[string]string{"error": "demande inconnue"})
+			k.guarded(w, 404, map[string]string{"error": "unknown request"})
 			return
 		}
 		k.guarded(w, 200, req)
 	})
 }
 
-// registerPublicReads : les deux seules lectures de la voie publique, réduites au nécessaire pour lancer un processus.
+// registerPublicReads: the only two reads of the public path, reduced to what is needed to launch a process.
 func (k *Core) registerPublicReads(mux *http.ServeMux) {
 	k.publicRequests(mux)
 	mux.HandleFunc("GET /v1/status", func(w http.ResponseWriter, r *http.Request) {
@@ -564,7 +564,7 @@ func (k *Core) registerPublicReads(mux *http.ServeMux) {
 	})
 }
 
-// onlyUIDs : si serve --agent-uid est posé, refuse (journalisé) tout pair hors de la liste, ou inconnu.
+// onlyUIDs: if serve --agent-uid is set, refuses (logged) any peer outside the list, or unknown.
 func (k *Core) onlyUIDs(h http.Handler) http.Handler {
 	if len(k.AgentUIDs) == 0 {
 		return h
@@ -578,8 +578,8 @@ func (k *Core) onlyUIDs(h http.Handler) http.Handler {
 			}
 		}
 		if !ok {
-			k.logAgent(true, audit.Event{Peer: p.String(), Result: "agent-denied", Method: r.Method, Reason: "utilisateur hors de la liste --agent-uid"})
-			k.guarded(w, 403, map[string]string{"error": "utilisateur non autorisé"})
+			k.logAgent(true, audit.Event{Peer: p.String(), Result: "agent-denied", Method: r.Method, Reason: "user outside the --agent-uid list"})
+			k.guarded(w, 403, map[string]string{"error": "user not authorized"})
 			return
 		}
 		h.ServeHTTP(w, r)

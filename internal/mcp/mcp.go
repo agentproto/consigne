@@ -1,6 +1,6 @@
-// Package mcp : serveur MCP (Model Context Protocol) du courtier, JSON-RPC 2.0 sur stdio, bibliothèque standard seule.
-// Il n'expose que des outils de lecture et de demande ; il n'a ni la phrase de passe, ni accès aux valeurs, et ne parle
-// qu'au socket restreint des agents. Chaque réponse passe par une garde anti-fuite.
+// Package mcp: the broker's MCP (Model Context Protocol) server, JSON-RPC 2.0 over stdio, standard library only.
+// It only exposes read and request tools; it has neither the passphrase nor access to values, and only talks
+// to the agents' restricted socket. Every response goes through a leak guard.
 package mcp
 
 import (
@@ -19,7 +19,7 @@ const ProtocolLatest = "2025-06-18"
 
 var supportedProtocols = []string{"2025-06-18", "2025-03-26", "2024-11-05"}
 
-// Backend : l'API restreinte des agents du démon.
+// Backend: the daemon's restricted agent API.
 type Backend interface {
 	Do(method, path string, body []byte) (status int, resp []byte, err error)
 }
@@ -27,8 +27,8 @@ type Backend interface {
 type Server struct {
 	Backend Backend
 	Version string
-	Log     io.Writer // diagnostics (jamais de valeur) ; peut être nil
-	// StateDir : dossier d'état, pour fusionner les profils utilisateur (profiles.d) au catalogue ; vide = intégrés seuls.
+	Log     io.Writer // diagnostics (never a value); may be nil
+	// StateDir: state directory, to merge user profiles (profiles.d) into the catalog; empty = built-ins only.
 	StateDir string
 	mu       sync.Mutex
 	client   string
@@ -53,7 +53,7 @@ func (s *Server) logf(f string, a ...any) {
 	}
 }
 
-// Serve lit des messages JSON-RPC (un par ligne, UTF-8) sur in et écrit les réponses sur out jusqu'à la fin de l'entrée.
+// Serve reads JSON-RPC messages (one per line, UTF-8) on in and writes responses on out until the input ends.
 func (s *Server) Serve(in io.Reader, out io.Writer) error {
 	rd := bufio.NewReaderSize(in, 1<<16)
 	var wmu sync.Mutex
@@ -88,7 +88,7 @@ func readLine(r *bufio.Reader, max int) ([]byte, error) {
 		}
 		if len(buf)+len(chunk) > max {
 			buf = nil
-			for isPrefix { // message trop long : on le jette
+			for isPrefix { // message too long: discard it
 				_, isPrefix, err = r.ReadLine()
 				if err != nil {
 					return nil, err
@@ -117,17 +117,17 @@ func okResp(id json.RawMessage, result any) map[string]any {
 func (s *Server) handle(line []byte) any {
 	trim := bytes.TrimSpace(line)
 	if len(trim) > 0 && trim[0] == '[' {
-		return errResp(nil, -32600, "les lots JSON-RPC ne sont pas pris en charge")
+		return errResp(nil, -32600, "JSON-RPC batches are not supported")
 	}
 	var r rpcReq
 	if err := json.Unmarshal(trim, &r); err != nil {
-		return errResp(nil, -32700, "JSON invalide")
+		return errResp(nil, -32700, "invalid JSON")
 	}
 	if r.Method == "__too_long__" {
-		return errResp(nil, -32600, "message trop long")
+		return errResp(nil, -32600, "message too long")
 	}
 	if r.JSONRPC != "2.0" || r.Method == "" {
-		return errResp(r.ID, -32600, "requête JSON-RPC 2.0 invalide")
+		return errResp(r.ID, -32600, "invalid JSON-RPC 2.0 request")
 	}
 	isNotification := len(r.ID) == 0
 	switch r.Method {
@@ -152,8 +152,8 @@ func (s *Server) handle(line []byte) any {
 		return okResp(r.ID, map[string]any{
 			"protocolVersion": proto,
 			"capabilities":    map[string]any{"tools": map[string]any{"listChanged": false}},
-			"serverInfo":      map[string]any{"name": "consigne", "title": "Courtier de secrets (lecture et demandes seulement)", "version": s.Version},
-			"instructions":    "Aucun outil ne renvoie ni n'accepte de valeur de secret. Pour obtenir plus de droits, utilisez secrets_request_access : un humain approuve en CLI.",
+			"serverInfo":      map[string]any{"name": "consigne", "title": "Secrets broker (read and requests only)", "version": s.Version},
+			"instructions":    "No tool returns or accepts a secret value. To obtain more rights, use secrets_request_access: a human approves in the CLI.",
 		})
 	case "ping":
 		return okResp(r.ID, map[string]any{})
@@ -169,9 +169,9 @@ func (s *Server) handle(line []byte) any {
 		return s.call(r)
 	}
 	if strings.HasPrefix(r.Method, "notifications/") || isNotification {
-		return nil // notifications : jamais de réponse
+		return nil // notifications: never a response
 	}
-	return errResp(r.ID, -32601, "méthode inconnue : "+clip(r.Method, 40))
+	return errResp(r.ID, -32601, "unknown method: "+clip(r.Method, 40))
 }
 
 func clip(s string, n int) string {
@@ -202,19 +202,19 @@ func obj(props map[string]any, required ...string) map[string]any {
 func toolDefs() []tool {
 	ro := map[string]any{"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
 	return []tool{
-		{"secrets_list", "Lister les secrets", "Noms, profils, origines autorisées, méthodes et chemins de chaque secret. Jamais de valeur ni de faux jeton.", obj(map[string]any{}), ro},
-		{"secrets_profiles", "Catalogue des profils", "Les profils fournisseurs prêts à l'emploi (origines, méthodes, emplacement du jeton ou signature).", obj(map[string]any{}), ro},
-		{"secrets_status", "État du courtier", "Verrouillé ou non, nombre de secrets et de sessions, demandes en attente, intégrité du journal.", obj(map[string]any{}), ro},
-		{"secrets_audit_tail", "Dernières entrées du journal", "Dernières décisions du journal chaîné (sans valeur).", obj(map[string]any{"n": map[string]any{"type": "integer", "minimum": 1, "maximum": 100, "description": "nombre d'entrées (20 par défaut)"}}), ro},
-		{"secrets_request_access", "Demander plus d'accès", "Demande à l'humain d'ajouter des méthodes et/ou des préfixes de chemin à un secret existant. La demande reste en attente jusqu'à `consigne approve` ou `deny`. Ne transmet aucune valeur.",
+		{"secrets_list", "List secrets", "Names, profiles, allowed origins, methods and paths of each secret. Never a value or a fake token.", obj(map[string]any{}), ro},
+		{"secrets_profiles", "Profile catalog", "Ready-to-use provider profiles (origins, methods, token location or signature).", obj(map[string]any{}), ro},
+		{"secrets_status", "Broker status", "Locked or not, number of secrets and sessions, pending requests, log integrity.", obj(map[string]any{}), ro},
+		{"secrets_audit_tail", "Latest log entries", "Latest decisions of the chained log (without values).", obj(map[string]any{"n": map[string]any{"type": "integer", "minimum": 1, "maximum": 100, "description": "number of entries (20 by default)"}}), ro},
+		{"secrets_request_access", "Request more access", "Asks the human to add methods and/or path prefixes to an existing secret. The request stays pending until `consigne approve` or `deny`. Transmits no value.",
 			obj(map[string]any{
-				"secret":        map[string]any{"type": "string", "description": "nom du secret (voir secrets_list)"},
-				"methods":       map[string]any{"type": "array", "items": map[string]any{"type": "string", "enum": []string{"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"}}, "description": "méthodes HTTP supplémentaires"},
-				"path_prefixes": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "préfixes de chemin supplémentaires (commencent par /)"},
-				"reason":        map[string]any{"type": "string", "maxLength": 500, "description": "pourquoi, pour l'humain qui décide"},
+				"secret":        map[string]any{"type": "string", "description": "secret name (see secrets_list)"},
+				"methods":       map[string]any{"type": "array", "items": map[string]any{"type": "string", "enum": []string{"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"}}, "description": "additional HTTP methods"},
+				"path_prefixes": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "additional path prefixes (start with /)"},
+				"reason":        map[string]any{"type": "string", "maxLength": 500, "description": "why, for the human who decides"},
 			}, "secret", "reason"),
 			map[string]any{"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}},
-		{"secrets_request_status", "Suivre une demande", "État (pending, approved, denied) d'une demande faite avec secrets_request_access.", obj(map[string]any{"id": map[string]any{"type": "string"}}, "id"), ro},
+		{"secrets_request_status", "Track a request", "Status (pending, approved, denied) of a request made with secrets_request_access.", obj(map[string]any{"id": map[string]any{"type": "string"}}, "id"), ro},
 	}
 }
 
@@ -239,7 +239,7 @@ func (s *Server) call(r rpcReq) any {
 		Arguments json.RawMessage `json:"arguments"`
 	}
 	if err := json.Unmarshal(r.Params, &p); err != nil || p.Name == "" {
-		return errResp(r.ID, -32602, "paramètres invalides : name requis")
+		return errResp(r.ID, -32602, "invalid parameters: name required")
 	}
 	var def *tool
 	for _, t := range toolDefs() {
@@ -249,18 +249,18 @@ func (s *Server) call(r rpcReq) any {
 		}
 	}
 	if def == nil {
-		return errResp(r.ID, -32602, "outil inconnu : "+clip(p.Name, 40)+" (ce serveur n'écrit, ne déverrouille et n'approuve rien)")
+		return errResp(r.ID, -32602, "unknown tool: "+clip(p.Name, 40)+" (this server writes, unlocks and approves nothing)")
 	}
 	args := map[string]json.RawMessage{}
 	if len(bytes.TrimSpace(p.Arguments)) > 0 && string(bytes.TrimSpace(p.Arguments)) != "null" {
 		if err := json.Unmarshal(p.Arguments, &args); err != nil {
-			return errResp(r.ID, -32602, "arguments : objet JSON attendu")
+			return errResp(r.ID, -32602, "arguments: JSON object expected")
 		}
 	}
 	props, _ := def.InputSchema["properties"].(map[string]any)
-	for k := range args { // champs inconnus refusés, en particulier tout champ « value », « passphrase », « secret_value »…
+	for k := range args { // unknown fields refused, in particular any "value", "passphrase", "secret_value" field…
 		if _, ok := props[k]; !ok {
-			return errResp(r.ID, -32602, "argument refusé : « "+clip(k, 30)+" » (aucun outil n'accepte de valeur, de phrase de passe ni de champ inconnu)")
+			return errResp(r.ID, -32602, "argument refused: \""+clip(k, 30)+"\" (no tool accepts a value, a passphrase or an unknown field)")
 		}
 	}
 	text := func(k string) string { var v string; json.Unmarshal(args[k], &v); return v }
@@ -297,14 +297,14 @@ func (s *Server) call(r rpcReq) any {
 		n := 20
 		if raw, ok := args["n"]; ok {
 			if json.Unmarshal(raw, &n) != nil || n < 1 || n > 100 {
-				return errResp(r.ID, -32602, "n : entier de 1 à 100")
+				return errResp(r.ID, -32602, "n: integer from 1 to 100")
 			}
 		}
 		return s.fwd(r.ID, "GET", fmt.Sprintf("/v1/log?n=%d", n), nil, "entries")
 	case "secrets_request_status":
 		id := text("id")
 		if !regexp.MustCompile(`^req_[0-9a-f]{10}$`).MatchString(id) {
-			return errResp(r.ID, -32602, "id : forme req_xxxxxxxxxx attendue")
+			return errResp(r.ID, -32602, "id: form req_xxxxxxxxxx expected")
 		}
 		return s.fwd(r.ID, "GET", "/v1/requests/"+id, nil, "")
 	case "secrets_request_access":
@@ -313,7 +313,7 @@ func (s *Server) call(r rpcReq) any {
 			if raw, ok := args[k]; ok {
 				var l []string
 				if json.Unmarshal(raw, &l) != nil || len(l) > 10 {
-					return errResp(r.ID, -32602, k+" : liste de 10 chaînes au plus")
+					return errResp(r.ID, -32602, k+": list of 10 strings at most")
 				}
 				in[k] = l
 			}
@@ -322,29 +322,29 @@ func (s *Server) call(r rpcReq) any {
 		in["client"] = s.client
 		s.mu.Unlock()
 		if g := Guard(text("reason") + " " + text("secret")); strings.Contains(g, "[REDACTED]") {
-			return okResp(r.ID, toolResult(map[string]any{"error": "refusé : la demande contient ce qui ressemble à une valeur de secret ; ne transmettez jamais de valeur"}, true))
+			return okResp(r.ID, toolResult(map[string]any{"error": "refused: the request contains what looks like a secret value; never transmit a value"}, true))
 		}
 		b, _ := json.Marshal(in)
 		return s.fwd(r.ID, "POST", "/v1/requests", b, "")
 	}
-	return errResp(r.ID, -32602, "outil non implémenté")
+	return errResp(r.ID, -32602, "tool not implemented")
 }
 
-// fwd appelle l'API restreinte du démon et emballe la réponse (enveloppe un tableau dans {wrap: [...]}).
+// fwd calls the daemon's restricted API and wraps the response (wraps an array in {wrap: [...]}).
 func (s *Server) fwd(id json.RawMessage, method, path string, body []byte, wrap string) any {
 	st, resp, err := s.Backend.Do(method, path, body)
 	if err != nil {
-		return okResp(id, toolResult(map[string]any{"error": "courtier injoignable (consigne serve est-il lancé ?)"}, true))
+		return okResp(id, toolResult(map[string]any{"error": "broker unreachable (is consigne serve running?)"}, true))
 	}
 	var v any
 	if json.Unmarshal(resp, &v) != nil {
-		return okResp(id, toolResult(map[string]any{"error": "réponse illisible du courtier"}, true))
+		return okResp(id, toolResult(map[string]any{"error": "broker response unreadable"}, true))
 	}
 	if st != 200 {
 		if m, ok := v.(map[string]any); ok && m["error"] != nil {
 			return okResp(id, toolResult(map[string]any{"error": m["error"]}, true))
 		}
-		return okResp(id, toolResult(map[string]any{"error": fmt.Sprintf("refus du courtier (HTTP %d)", st)}, true))
+		return okResp(id, toolResult(map[string]any{"error": fmt.Sprintf("broker refusal (HTTP %d)", st)}, true))
 	}
 	if wrap != "" {
 		v = map[string]any{wrap: v}
@@ -352,12 +352,12 @@ func (s *Server) fwd(id json.RawMessage, method, path string, body []byte, wrap 
 	return okResp(id, toolResult(v, false))
 }
 
-// ---------- garde anti-fuite ----------
+// ---------- leak guard ----------
 
-// Le serveur MCP ne détient aucune valeur : cette garde est une seconde ligne de défense qui masque tout ce qui a la forme d'une
-// clé de fournisseur, d'un en-tête d'autorisation ou d'une clé privée, quoi qu'un outil renvoie. (La garde exacte, contre les vraies
-// valeurs du coffre, est dans le démon : API des agents.)
+// The MCP server holds no value: this guard is a second line of defense that masks anything shaped like a
+// provider key, an authorization header or a private key, whatever a tool returns. (The exact guard, against the vault's real
+// values, is in the daemon: agent API.)
 var leakRe = regexp.MustCompile(`\b(?:sk-ant-|sk-proj-|sk-svcacct-|sk-or-v1-|sk_live_|sk_test_|rk_live_|rk_test_|github_pat_|ghp_|gho_|ghu_|ghs_|ghr_|xox[bp]-|glpat-|hf_|gsk_|fw_|AKIA|ASIA|sk-)[A-Za-z0-9_\-]{12,}|(?i:bearer)\s+[A-Za-z0-9._~+/\-]{16,}=*|-----BEGIN [A-Z ]*PRIVATE KEY-----|eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{5,}`)
 
-// Guard masque les formes de secrets dans un texte de sortie.
+// Guard masks secret shapes in an output text.
 func Guard(s string) string { return leakRe.ReplaceAllString(s, "[REDACTED]") }

@@ -1,5 +1,5 @@
-// Package cdp : client minimal du protocole Chrome DevTools (WebSocket RFC 6455, stdlib seule) et remplissage garanti
-// de champ mot de passe. Boucle locale uniquement.
+// Package cdp: minimal client of the Chrome DevTools protocol (WebSocket RFC 6455, stdlib only) and guaranteed filling
+// of a password field. Loopback only.
 package cdp
 
 import (
@@ -27,7 +27,7 @@ type Conn struct {
 	next int
 }
 
-// IsLoopbackHost : localhost, 127.0.0.0/8 ou ::1 (nom d'hôte sans port).
+// IsLoopbackHost: localhost, 127.0.0.0/8 or ::1 (hostname without port).
 func IsLoopbackHost(h string) bool {
 	if h == "localhost" {
 		return true
@@ -36,11 +36,11 @@ func IsLoopbackHost(h string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// Dial ouvre ws://hôte:port/chemin ; refuse tout hôte hors boucle locale.
+// Dial opens ws://host:port/path; refuses any non-loopback host.
 func Dial(wsURL string, timeout time.Duration) (*Conn, error) {
 	u, err := url.Parse(wsURL)
 	if err != nil || u.Scheme != "ws" || !IsLoopbackHost(u.Hostname()) {
-		return nil, errors.New("cdp : ws://127.0.0.1:PORT/… attendu (boucle locale seulement)")
+		return nil, errors.New("cdp: ws://127.0.0.1:PORT/… expected (loopback only)")
 	}
 	nc, err := net.DialTimeout("tcp", u.Host, timeout)
 	if err != nil {
@@ -52,17 +52,17 @@ func Dial(wsURL string, timeout time.Duration) (*Conn, error) {
 	nc.SetDeadline(time.Now().Add(timeout))
 	fmt.Fprintf(nc, "GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n", u.RequestURI(), u.Host, k)
 	br := bufio.NewReaderSize(nc, 4096)
-	readLine := func() (string, error) { // ligne bornée : un faux serveur ne fait pas grossir la mémoire du démon
+	readLine := func() (string, error) { // bounded line: a fake server cannot grow the daemon's memory
 		l, err := br.ReadSlice('\n')
 		if err != nil {
-			return "", errors.New("cdp : en-tête de poignée de main trop long ou tronqué")
+			return "", errors.New("cdp: handshake header too long or truncated")
 		}
 		return string(l), nil
 	}
 	status, err := readLine()
 	if err != nil || !strings.Contains(status, " 101 ") {
 		nc.Close()
-		return nil, errors.New("cdp : poignée de main WebSocket refusée")
+		return nil, errors.New("cdp: WebSocket handshake refused")
 	}
 	sum := sha1.Sum([]byte(k + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
 	want := base64.StdEncoding.EncodeToString(sum[:])
@@ -71,7 +71,7 @@ func Dial(wsURL string, timeout time.Duration) (*Conn, error) {
 		l, err := readLine()
 		if err != nil || n > 64 {
 			nc.Close()
-			return nil, errors.New("cdp : poignée de main invalide (en-têtes)")
+			return nil, errors.New("cdp: invalid handshake (headers)")
 		}
 		if l = strings.TrimRight(l, "\r\n"); l == "" {
 			break
@@ -111,10 +111,10 @@ func (c *Conn) writeFrame(op byte, p []byte) error {
 	return err
 }
 
-// readMessage lit un message complet (texte), répond aux ping, échoue sur close.
+// readMessage reads a complete (text) message, answers pings, fails on close.
 func (c *Conn) readMessage() ([]byte, error) {
 	var msg []byte
-	started := false // un message fragmenté est en cours
+	started := false // a fragmented message is in progress
 	for {
 		var hd [2]byte
 		if _, err := io.ReadFull(c.r, hd[:]); err != nil {
@@ -122,11 +122,11 @@ func (c *Conn) readMessage() ([]byte, error) {
 		}
 		fin, op, masked := hd[0]&0x80 != 0, hd[0]&0x0f, hd[1]&0x80 != 0
 		if masked || hd[0]&0x70 != 0 {
-			return nil, errors.New("cdp : trame serveur invalide (masquée ou bits réservés)")
+			return nil, errors.New("cdp: invalid server frame (masked or reserved bits)")
 		}
 		n := uint64(hd[1] & 0x7f)
 		if op >= 0x8 && (!fin || n > 125) {
-			return nil, errors.New("cdp : trame de contrôle invalide")
+			return nil, errors.New("cdp: invalid control frame")
 		}
 		switch n {
 		case 126:
@@ -143,7 +143,7 @@ func (c *Conn) readMessage() ([]byte, error) {
 			n = binary.BigEndian.Uint64(e[:])
 		}
 		if n > maxMsg || uint64(len(msg))+n > maxMsg {
-			return nil, errors.New("cdp : message trop grand")
+			return nil, errors.New("cdp: message too large")
 		}
 		p := make([]byte, n)
 		if _, err := io.ReadFull(c.r, p); err != nil {
@@ -151,7 +151,7 @@ func (c *Conn) readMessage() ([]byte, error) {
 		}
 		switch op {
 		case 0x8:
-			return nil, errors.New("cdp : connexion fermée")
+			return nil, errors.New("cdp: connection closed")
 		case 0x9:
 			c.writeFrame(0xA, p)
 			continue
@@ -160,11 +160,11 @@ func (c *Conn) readMessage() ([]byte, error) {
 		}
 		switch {
 		case op == 0 && !started:
-			return nil, errors.New("cdp : continuation sans trame initiale")
+			return nil, errors.New("cdp: continuation without an initial frame")
 		case op != 0 && started:
-			return nil, errors.New("cdp : nouvelle trame de données au milieu d'un message fragmenté")
+			return nil, errors.New("cdp: new data frame in the middle of a fragmented message")
 		case op != 0 && op != 1 && op != 2:
-			return nil, errors.New("cdp : opcode inconnu")
+			return nil, errors.New("cdp: unknown opcode")
 		}
 		started = true
 		msg = append(msg, p...)
@@ -174,7 +174,7 @@ func (c *Conn) readMessage() ([]byte, error) {
 	}
 }
 
-// Call envoie une commande CDP et attend sa réponse (les événements sont ignorés). result est le JSON brut.
+// Call sends a CDP command and waits for its response (events are ignored). result is the raw JSON.
 func (c *Conn) Call(method string, params any, timeout time.Duration) (json.RawMessage, error) {
 	c.next++
 	id := c.next

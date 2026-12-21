@@ -16,11 +16,11 @@ import (
 )
 
 func readBrowserPassword() ([]byte, error) {
-	const prompt = "Valeur du secret (saisie masquée, Ctrl+C pour annuler) : "
+	const prompt = "Secret value (input masked, Ctrl+C to cancel): "
 	fd := int(os.Stdin.Fd())
 	var original syscall.Termios
 	if err := browserTerminalMode(fd, browserTerminalGet, &original); err != nil {
-		return nil, errors.New("ouvrez un terminal local pour saisir ce secret")
+		return nil, errors.New("open a local terminal to enter this secret")
 	}
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGTSTP)
@@ -31,12 +31,12 @@ func readBrowserPassword() ([]byte, error) {
 	masked.Cc[syscall.VMIN] = 0
 	masked.Cc[syscall.VTIME] = 1
 	if err := browserTerminalMode(fd, browserTerminalFlush, &masked); err != nil {
-		return nil, errors.New("impossible de masquer la saisie")
+		return nil, errors.New("cannot mask the input")
 	}
 	defer func() {
 		// Restore and discard unread input in the same terminal operation.
 		if err := browserTerminalMode(fd, browserTerminalFlush, &original); err != nil {
-			fmt.Fprintln(os.Stderr, "restauration du terminal impossible ; exécutez stty sane")
+			fmt.Fprintln(os.Stderr, "cannot restore the terminal; run stty sane")
 		}
 		fmt.Fprintln(os.Stderr)
 	}()
@@ -49,7 +49,7 @@ func readBrowserPassword() ([]byte, error) {
 		select {
 		case <-stop:
 			clear(value[:cap(value)])
-			return nil, errors.New("saisie annulée")
+			return nil, errors.New("input cancelled")
 		default:
 		}
 		start := time.Now()
@@ -59,7 +59,7 @@ func readBrowserPassword() ([]byte, error) {
 			continue
 		case err != nil || n == 0 && time.Since(start) < 50*time.Millisecond:
 			clear(value[:cap(value)])
-			return nil, errors.New("saisie interrompue")
+			return nil, errors.New("input interrupted")
 		case n == 0:
 			// A terminal timeout lets us check the signal channel again.
 			continue
@@ -67,10 +67,10 @@ func readBrowserPassword() ([]byte, error) {
 		switch b := character[0]; b {
 		case 3, 4, 26:
 			clear(value[:cap(value)])
-			return nil, errors.New("saisie annulée")
+			return nil, errors.New("input cancelled")
 		case '\r', '\n':
 			if len(value) == 0 {
-				return nil, errors.New("saisie annulée")
+				return nil, errors.New("input cancelled")
 			}
 			return value, nil
 		case 8, 127:
@@ -84,7 +84,7 @@ func readBrowserPassword() ([]byte, error) {
 		}
 	}
 	clear(value)
-	return nil, errors.New("saisie trop longue")
+	return nil, errors.New("input too long")
 }
 
 func browserCredential(cmd string, p *parsed, dir string) error {
@@ -98,14 +98,14 @@ func browserCredential(cmd string, p *parsed, dir string) error {
 			cmd == "add" && (key == "account" || key == "site" || key == "principal" || key == "instance") {
 			continue
 		}
-		return fmt.Errorf("--%s est incompatible avec %s --browser", key, cmd)
+		return fmt.Errorf("--%s is incompatible with %s --browser", key, cmd)
 	}
 	for key := range p.m {
-		return fmt.Errorf("--%s est incompatible avec --browser", key)
+		return fmt.Errorf("--%s is incompatible with --browser", key)
 	}
 	for key := range p.b {
 		if key != "system" && key != "browser" && key != "json" {
-			return fmt.Errorf("--%s est incompatible avec --browser", key)
+			return fmt.Errorf("--%s is incompatible with --browser", key)
 		}
 	}
 	var method string
@@ -127,7 +127,7 @@ func browserCredential(cmd string, p *parsed, dir string) error {
 		}
 		if c, b := call(dir, http.MethodGet, path, nil, nil); c != http.StatusNotFound {
 			if c == http.StatusOK {
-				return errors.New("cette référence existe déjà ; utilisez rotate --browser pour la remplacer")
+				return errors.New("this reference already exists; use rotate --browser to replace it")
 			}
 			apiErr(c, b)
 		}
@@ -165,10 +165,10 @@ func browserCredential(cmd string, p *parsed, dir string) error {
 	}
 	var m admin.BrowserCredential
 	if err := json.Unmarshal(b, &m); err != nil {
-		return errors.New("réponse du coffre illisible")
+		return errors.New("vault response unreadable")
 	}
-	message := map[string]string{"add": "Secret enregistré", "rotate": "Secret remplacé", "rm": "Secret révoqué", "list": "Secret enregistré", "update": "Accès mis à jour"}
-	fmt.Printf("%s : %s\nCompte : %s\nRemplissage : %s · principal %s · instance %s · accès %s\n",
+	message := map[string]string{"add": "Secret stored", "rotate": "Secret replaced", "rm": "Secret revoked", "list": "Secret stored", "update": "Access updated"}
+	fmt.Printf("%s: %s\nAccount: %s\nFill: %s · principal %s · instance %s · access %s\n",
 		message[cmd], m.Name, m.Account, m.Origin, m.Principal, m.Instance, m.Access)
 	return nil
 }

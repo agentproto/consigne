@@ -18,10 +18,10 @@ func (h *Handler) connect(w http.ResponseWriter, r *http.Request) {
 	auth := engine.NormAuthority("https", r.Host)
 	host, _, err := net.SplitHostPort(auth)
 	if err != nil {
-		refuse(w, 400, "cible CONNECT invalide")
+		refuse(w, 400, "invalid CONNECT target")
 		return
 	}
-	// état et session : mêmes règles que pour une requête ordinaire
+	// state and session: same rules as for an ordinary request
 	probe := h.E.Evaluate(&engine.Req{Session: sess, Scheme: "https", Authority: auth, Method: "CONNECT", Header: http.Header{}})
 	if !probe.Allow {
 		if probe.Status == 401 {
@@ -35,22 +35,22 @@ func (h *Handler) connect(w http.ResponseWriter, r *http.Request) {
 	isIP := net.ParseIP(host) != nil
 	switch {
 	case h.E.HostHasRule(auth) && isIP:
-		refuse(w, 403, "adresse IP brute refusée pour un hôte à règle")
+		refuse(w, 403, "raw IP address refused for a host with a rule")
 	case h.E.HostHasRule(auth):
 		h.mitm(w, r, sess, auth, host)
 	case !h.E.BlindAllowed(sess, auth):
-		h.E.Audit.Record(audit.Event{Session: sess, Host: auth, Method: "CONNECT", Result: "deny", Reason: "hôte sans règle (session fermée)"})
-		refuse(w, 403, "hôte sans règle (session fermée)")
+		h.E.Audit.Record(audit.Event{Session: sess, Host: auth, Method: "CONNECT", Result: "deny", Reason: "host without a rule (closed session)"})
+		refuse(w, 403, "host without a rule (closed session)")
 	default:
 		h.blind(w, r, auth, sess)
 	}
 }
 
-// blind : tunnel non déchiffré (hôte sans règle en mode « ouvert »).
+// blind: undecrypted tunnel (host without a rule in "open" mode).
 func (h *Handler) blind(w http.ResponseWriter, r *http.Request, auth, sess string) {
 	up, err := h.dialRaw(r.Context(), auth, h.E.Unknown == "closed" || h.E.SessionStrict(sess))
 	if err != nil {
-		refuse(w, 502, "destination injoignable ou refusée")
+		refuse(w, 502, "destination unreachable or refused")
 		return
 	}
 	hj, ok := w.(http.Hijacker)
@@ -80,15 +80,15 @@ func (h *Handler) blind(w http.ResponseWriter, r *http.Request, auth, sess strin
 	c.Close()
 }
 
-// mitm : interception TLS pour un hôte à règle. SNI et Host intérieur doivent égaler l'hôte du CONNECT.
+// mitm: TLS interception for a host with a rule. SNI and inner Host must equal the CONNECT host.
 func (h *Handler) mitm(w http.ResponseWriter, r *http.Request, sess, auth, host string) {
 	if h.E.CA == nil {
-		refuse(w, 503, "autorité locale indisponible")
+		refuse(w, 503, "local authority unavailable")
 		return
 	}
 	hj, ok := w.(http.Hijacker)
 	if !ok {
-		refuse(w, 500, "interception impossible")
+		refuse(w, 500, "interception unavailable")
 		return
 	}
 	conn, _, err := hj.Hijack()
@@ -99,8 +99,8 @@ func (h *Handler) mitm(w http.ResponseWriter, r *http.Request, sess, auth, host 
 	cfg := &tls.Config{MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"},
 		GetCertificate: func(chi *tls.ClientHelloInfo) (*tls.Certificate, error) {
 			if !strings.EqualFold(chi.ServerName, host) {
-				h.E.Audit.Record(audit.Event{Session: sess, Host: auth, Method: "CONNECT", Result: "deny", Reason: "SNI différent de l'hôte du CONNECT"})
-				return nil, errors.New("SNI différent de l'hôte du CONNECT")
+				h.E.Audit.Record(audit.Event{Session: sess, Host: auth, Method: "CONNECT", Result: "deny", Reason: "SNI differs from the CONNECT host"})
+				return nil, errors.New("SNI differs from the CONNECT host")
 			}
 			return h.E.CA.Leaf(host)
 		}}
@@ -113,12 +113,12 @@ func (h *Handler) mitm(w http.ResponseWriter, r *http.Request, sess, auth, host 
 	tc.SetDeadline(time.Time{})
 	inner := http.HandlerFunc(func(w2 http.ResponseWriter, r2 *http.Request) {
 		if r2.URL.IsAbs() || r2.Method == http.MethodConnect {
-			refuse(w2, 400, "forme de requête invalide dans le tunnel")
+			refuse(w2, 400, "invalid request form inside the tunnel")
 			return
 		}
 		if engine.NormAuthority("https", r2.Host) != auth {
-			h.E.Audit.Record(audit.Event{Session: sess, Host: auth, Method: r2.Method, Result: "deny", Reason: "Host différent de l'hôte du CONNECT"})
-			refuse(w2, 400, "Host différent de l'hôte du CONNECT")
+			h.E.Audit.Record(audit.Event{Session: sess, Host: auth, Method: r2.Method, Result: "deny", Reason: "Host differs from the CONNECT host"})
+			refuse(w2, 400, "Host differs from the CONNECT host")
 			return
 		}
 		h.serve(w2, r2, sess, "https", auth, r2.RequestURI)

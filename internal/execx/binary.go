@@ -11,10 +11,10 @@ import (
 	"syscall"
 )
 
-// CheckBinary refuse un binaire (fichier ou dossier parent) qu'un autre utilisateur que root ou le propriétaire courant
-// peut modifier : droit d'écriture pour le groupe ou pour tous (hors dossier « sticky » appartenant à root), ou
-// propriétaire tiers. Le contrôle suit les liens (chemin déjà résolu par l'appelant). Une empreinte (@sha256=) remplace
-// ce contrôle.
+// CheckBinary refuses a binary (file or parent directory) that a user other than root or the current owner
+// can modify: write permission for the group or for everyone (except a "sticky" directory owned by root), or
+// third-party owner. The check follows links (path already resolved by the caller). A fingerprint (@sha256=) replaces
+// this check.
 func CheckBinary(path string) error {
 	uid := uint32(os.Getuid())
 	for p := path; ; p = filepath.Dir(p) {
@@ -27,10 +27,10 @@ func CheckBinary(path string) error {
 			return errors.New("droits illisibles")
 		}
 		if st.Uid != 0 && st.Uid != uid {
-			return fmt.Errorf("%s appartient à l'uid %d", p, st.Uid)
+			return fmt.Errorf("%s belongs to uid %d", p, st.Uid)
 		}
 		if fi.Mode().Perm()&0o022 != 0 && !(fi.IsDir() && fi.Mode()&os.ModeSticky != 0 && st.Uid == 0) {
-			return fmt.Errorf("%s est modifiable par le groupe ou tous (%04o)", p, fi.Mode().Perm())
+			return fmt.Errorf("%s is writable by the group or everyone (%04o)", p, fi.Mode().Perm())
 		}
 		if p == "/" || filepath.Dir(p) == p {
 			return nil
@@ -38,7 +38,7 @@ func CheckBinary(path string) error {
 	}
 }
 
-// FileSHA256 : empreinte hexadécimale d'un fichier.
+// FileSHA256: hexadecimal fingerprint of a file.
 func FileSHA256(path string) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {

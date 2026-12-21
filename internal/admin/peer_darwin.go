@@ -31,7 +31,7 @@ func getsockopt(fd, level, name int, p unsafe.Pointer, n *uint32) error {
 	return nil
 }
 
-// peerCred : UID et PID du processus à l'autre bout d'un socket Unix (LOCAL_PEERCRED), ou ok=false.
+// peerCred: UID and PID of the process at the other end of a Unix socket (LOCAL_PEERCRED), or ok=false.
 func peerCred(c net.Conn) (uid, pid int, ok bool) {
 	uc, isUnix := c.(*net.UnixConn)
 	if !isUnix {

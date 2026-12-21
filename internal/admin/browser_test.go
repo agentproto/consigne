@@ -50,7 +50,7 @@ func TestBrowserCredentialLifecycle(t *testing.T) {
 	call(h, "PUT", replacement, 200)
 	k.Lock()
 	call(h, "GET", "", 423)
-	if err := k.Unlock([]byte("passphrase de test 123")); err != nil {
+	if err := k.Unlock([]byte("test passphrase 123")); err != nil {
 		t.Fatal(err)
 	}
 	rec := call(h, "GET", "", 200)

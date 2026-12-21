@@ -1,5 +1,5 @@
 {
-  "source": "agentproto/secrets src/crypto/__tests__/golden-vectors.ts (capture pré-refactor, commit 98084516) ; test golden.test.ts « seal envelope »",
+  "source": "agentproto/secrets src/crypto/__tests__/golden-vectors.ts (pre-refactor capture, commit 98084516) ; test golden.test.ts \"seal envelope\"",
   "recipient": {
     "pub": "MCowBQYDK2VuAyEA9g736kFg03Iq76wRWkotIp2nMvizVOFK8CJUNqNqSX8=",
     "priv": "MC4CAQAwBQYDK2VuBCIEINCb5jNG/nQ6EID4nZ0A8NJBunSYCntWk/BhUr41ySRb"

@@ -1,5 +1,5 @@
-// Package proxy : relais HTTP (/relay/<route>/…), proxy HTTP en forme absolue, tunnel CONNECT (aveugle ou intercepté).
-// La vraie valeur n'est posée qu'au dernier moment, sur le fil (injectConn), jamais dans un en-tête Go (string).
+// Package proxy: HTTP relay (/relay/<route>/…), absolute-form HTTP proxy, CONNECT tunnel (blind or intercepted).
+// The real value is only placed at the last moment, on the wire (injectConn), never in a Go header (string).
 package proxy
 
 import (
@@ -25,13 +25,13 @@ import (
 
 const (
 	maxBody   = 8 << 20
-	maxHeader = 32 << 10 // en-têtes < tampon d'écriture 64 Ko : un marqueur n'est jamais coupé entre deux écritures
+	maxHeader = 32 << 10 // headers < 64 KB write buffer: a marker is never split between two writes
 	maxDecode = 256 << 20
 )
 
 type Handler struct {
 	E    *engine.Engine
-	Test func(w http.ResponseWriter, r *http.Request) bool // adaptateur d'essai (build testadapter seulement)
+	Test func(w http.ResponseWriter, r *http.Request) bool // test adapter (testadapter build only)
 	tr   *http.Transport
 	once sync.Once
 }
@@ -56,7 +56,7 @@ func (h *Handler) transport() *http.Transport {
 	return h.tr
 }
 
-// NewServer construit le serveur : pas de connexion persistante, Host brut conservé, en-têtes bornés.
+// NewServer builds the server: no persistent connection, raw Host kept, bounded headers.
 func NewServer(h *Handler) *http.Server {
 	s := &http.Server{Handler: h, ReadHeaderTimeout: 15 * time.Second, MaxHeaderBytes: maxHeader, ErrorLog: log.New(io.Discard, "", 0),
 		ConnContext: func(ctx context.Context, c net.Conn) context.Context { return context.WithValue(ctx, keyPeek, c) }}
@@ -64,7 +64,7 @@ func NewServer(h *Handler) *http.Server {
 	return s
 }
 
-// PeekListener enveloppe les connexions pour lire le(s) en-tête(s) Host bruts (Go les masque en forme absolue).
+// PeekListener wraps connections to read the raw Host header(s) (Go hides them in absolute form).
 func PeekListener(l net.Listener) net.Listener { return peekListener{l} }
 
 type peekListener struct{ net.Listener }
@@ -114,7 +114,7 @@ func (c *peekConn) rawHosts() []string {
 	return append([]string(nil), c.hosts...)
 }
 
-// ---------- entrée ----------
+// ---------- entry ----------
 
 func refuse(w http.ResponseWriter, status int, reason string) {
 	w.Header().Set("Content-Type", "application/json")
@@ -135,7 +135,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.URL.IsAbs():
 		if r.URL.Scheme != "http" {
-			refuse(w, 400, "seul http:// est accepté en forme absolue (utiliser CONNECT pour https)")
+			refuse(w, 400, "only http:// is accepted in absolute form (use CONNECT for https)")
 			return
 		}
 		auth := engine.NormAuthority("http", r.URL.Host)
@@ -143,7 +143,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			for _, hv := range pc.rawHosts() {
 				if engine.NormAuthority("http", hv) != auth {
 					h.E.Evaluate(denyProbe(sess, auth, r.Method))
-					refuse(w, 400, "Host différent de l'hôte contacté")
+					refuse(w, 400, "Host differs from the contacted host")
 					return
 				}
 			}
@@ -159,16 +159,16 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		rt, ok := h.E.Route(name)
 		if !ok {
-			refuse(w, 404, "route inconnue")
+			refuse(w, 404, "unknown route")
 			return
 		}
 		h.serve(w, r, sess, rt.Scheme, engine.NormAuthority(rt.Scheme, rt.Authority), target)
 	default:
-		refuse(w, 400, "requête de proxy attendue (/relay/<route>/… ou forme absolue)")
+		refuse(w, 400, "proxy request expected (/relay/<route>/… or absolute form)")
 	}
 }
 
-// denyProbe : journalise un refus sans passer par la politique (incohérence d'hôte).
+// denyProbe: logs a refusal without going through the policy (host inconsistency).
 func denyProbe(sess, auth, method string) *engine.Req {
 	return &engine.Req{Session: "", Authority: auth, Method: method, Header: http.Header{}, Scheme: "http"}
 }
@@ -224,7 +224,7 @@ func hostHeader(scheme, auth string) string {
 func (h *Handler) serve(w http.ResponseWriter, r *http.Request, sess, scheme, auth, target string) {
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxBody+1))
 	if err != nil || len(body) > maxBody {
-		refuse(w, 413, "corps trop gros ou illisible")
+		refuse(w, 413, "body too large or unreadable")
 		return
 	}
 	hdr, upgrade := cleanHeader(r.Header)
@@ -239,7 +239,7 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, sess, scheme, au
 	}
 	u, err := url.Parse(outScheme + "://" + auth + target)
 	if err != nil {
-		refuse(w, 400, "chemin invalide")
+		refuse(w, 400, "invalid path")
 		return
 	}
 	ctx := context.WithValue(r.Context(), keyInj, dec.Injections)
@@ -249,7 +249,7 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, sess, scheme, au
 	}
 	out, err := http.NewRequestWithContext(ctx, r.Method, u.String(), rd)
 	if err != nil {
-		refuse(w, 400, "requête invalide")
+		refuse(w, 400, "invalid request")
 		return
 	}
 	out.Header = dec.Header
@@ -258,7 +258,7 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, sess, scheme, au
 	resp, err := h.transport().RoundTrip(out)
 	if err != nil {
 		h.E.Audit.Record(audit.Event{Session: sess, Host: auth, Method: r.Method, Result: "error", Reason: "transport: " + truncate(err.Error(), 160)})
-		refuse(w, 502, "erreur amont")
+		refuse(w, 502, "upstream error")
 		return
 	}
 	defer resp.Body.Close()
@@ -296,10 +296,10 @@ func (h *Handler) relayResponse(w http.ResponseWriter, resp *http.Response) {
 					body = flate.NewReader(br)
 				}
 			default:
-				err = errors.New("encodage non pris en charge")
+				err = errors.New("unsupported encoding")
 			}
 			if err != nil {
-				refuse(w, 502, "réponse à encodage illisible ou non pris en charge (fail-closed)")
+				refuse(w, 502, "response encoding unreadable or unsupported (fail-closed)")
 				return
 			}
 			decoded = true
@@ -325,14 +325,14 @@ func (h *Handler) relayResponse(w http.ResponseWriter, resp *http.Response) {
 		n, err := body.Read(buf)
 		if n > 0 {
 			if _, werr := w.Write(buf[:n]); werr != nil {
-				return // l'agent est parti : la fermeture du contexte coupe l'amont
+				return // the agent left: closing the context cuts the upstream
 			}
 			rc.Flush()
 		}
 		if err == io.EOF {
 			return
 		}
-		if err != nil { // coupure amont en cours de flux : l'agent doit le voir (pas de fin « propre »)
+		if err != nil { // upstream cut mid-stream: the agent must see it (no "clean" end)
 			panic(http.ErrAbortHandler)
 		}
 	}
@@ -342,7 +342,7 @@ func (h *Handler) upgrade(w http.ResponseWriter, resp *http.Response) {
 	rwc, ok := resp.Body.(io.ReadWriteCloser)
 	hj, ok2 := w.(http.Hijacker)
 	if !ok || !ok2 {
-		refuse(w, 502, "upgrade impossible")
+		refuse(w, 502, "upgrade not possible")
 		return
 	}
 	conn, brw, err := hj.Hijack()
@@ -367,7 +367,7 @@ func (h *Handler) upgrade(w http.ResponseWriter, resp *http.Response) {
 	<-done
 }
 
-// peekReader : détecte l'en-tête zlib d'un « deflate » (certains serveurs envoient du deflate brut).
+// peekReader: detects the zlib header of a "deflate" (some servers send raw deflate).
 type peekReader struct {
 	r   io.Reader
 	buf []byte

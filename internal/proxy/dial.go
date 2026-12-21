@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-// resolve : adresse imposée, sinon DNS ; refuse loopback/privé/lien-local sauf autorisation (anti-rebond DNS, anti-SSRF).
+// resolve: forced address, otherwise DNS; refuses loopback/private/link-local unless allowed (anti DNS rebinding, anti-SSRF).
 func (h *Handler) resolve(ctx context.Context, authority string, strict bool) ([]string, error) {
 	host, port, err := net.SplitHostPort(authority)
 	if err != nil {
@@ -35,11 +35,11 @@ func (h *Handler) resolve(ctx context.Context, authority string, strict bool) ([
 		}
 	}
 	if len(ips) == 0 {
-		return nil, errors.New("aucune adresse")
+		return nil, errors.New("no address")
 	}
 	for _, ip := range ips {
 		if (ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() || ip.IsLinkLocalMulticast()) && strict && !h.E.AllowPrivate(authority) {
-			return nil, errors.New("destination privée refusée")
+			return nil, errors.New("private destination refused")
 		}
 	}
 	var out []string
@@ -98,8 +98,8 @@ func wrapInject(ctx context.Context, c net.Conn) net.Conn {
 	return &injectConn{Conn: c, inj: inj}
 }
 
-// injectConn remplace, à l'écriture, chaque marqueur par la vraie valeur (bearer/raw) ou base64(user:valeur) (basic).
-// La copie contenant la valeur vit dans un tampon secmem, effacé juste après l'écriture.
+// injectConn replaces, on write, each marker with the real value (bearer/raw) or base64(user:value) (basic).
+// The copy containing the value lives in a secmem buffer, wiped right after the write.
 type injectConn struct {
 	net.Conn
 	inj []engine.Injection
@@ -136,13 +136,13 @@ func (c *injectConn) Write(p []byte) (int, error) {
 			raw.Wipe()
 			rep = repBuf.Bytes()
 		} else if in.Scheme == "part" {
-			rep = model.PartBytes(val, in.Part) // tranche de la valeur (secmem), sans copie
+			rep = model.PartBytes(val, in.Part) // slice of the value (secmem), no copy
 		} else {
 			rep = val
 		}
 		if len(cur)-len(ph)+len(rep) > cap(tmp.Bytes()) {
 			repBuf.Wipe()
-			return 0, errors.New("tampon d'injection insuffisant")
+			return 0, errors.New("injection buffer too small")
 		}
 		tail := secmem.New(len(cur) - i - len(ph))
 		copy(tail.Bytes(), cur[i+len(ph):])

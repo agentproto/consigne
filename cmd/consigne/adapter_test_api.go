@@ -2,7 +2,7 @@
 
 package main
 
-// Adaptateur d'essai (contrat /_test/* de une suite d'attaques en boîte noire). Jamais compilé dans le binaire de production.
+// Test adapter (/_test/* contract of a black-box attack suite). Never compiled into the production binary.
 
 import (
 	"bytes"
@@ -58,7 +58,7 @@ func runTestAdapter() bool {
 	handler := newTestHandler(e, logbuf)
 	l, err := net.Listen("tcp", "127.0.0.1:"+port)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "écoute impossible:", err)
+		fmt.Fprintln(os.Stderr, "cannot listen:", err)
 		os.Exit(1)
 	}
 	srv := newServer(handler)
@@ -88,13 +88,13 @@ func testHook(e *engine.Engine, logbuf *safeBuf) func(http.ResponseWriter, *http
 			wjson(w, 200, map[string]any{"modes": []string{"relay", "interception"}, "session": true, "fault": true, "tls": true, "lock": true, "memscan": true, "impl": "consigne-go"})
 		case "/_test/setup":
 			var c struct {
-				External      bool              `json:"external"` // les secrets viennent de l'API admin (coffre), pas d'ici
+				External      bool              `json:"external"` // secrets come from the admin API (vault), not from here
 				HostOverrides map[string]string `json:"host_overrides"`
 				Routes        map[string]string `json:"routes"`
 				Secrets       []struct {
 					Name           string           `json:"name"`
 					Real           string           `json:"real"`
-					RealMasked     string           `json:"real_masked"` // essais mémoire : valeur XOR masque (hex), pour ne pas la laisser en clair dans le tas de l'adaptateur
+					RealMasked     string           `json:"real_masked"` // memory tests: value XOR mask (hex), so as not to leave it in clear in the adapter's heap
 					Mask           string           `json:"mask"`
 					Fake           string           `json:"fake"`
 					AllowedOrigins []string         `json:"allowed_origins"`
@@ -131,7 +131,7 @@ func testHook(e *engine.Engine, logbuf *safeBuf) func(http.ResponseWriter, *http
 				e.Install(ss)
 			}
 			wjson(w, 200, map[string]bool{"ok": true})
-		case "/_test/routes": // ré-applique les routes d'essai (le coffre les remplace par celles de ses règles à chaque import)
+		case "/_test/routes": // re-applies the test routes (the vault replaces them with those of its rules on every import)
 			e.SetRoutesOnly(lastRoutes)
 			wjson(w, 200, map[string]bool{"ok": true})
 		case "/_test/alias":
@@ -168,7 +168,7 @@ func testHook(e *engine.Engine, logbuf *safeBuf) func(http.ResponseWriter, *http
 			wjson(w, 200, map[string]bool{"locked": true})
 		case "/_test/audit":
 			w.Write([]byte(logbuf.String()))
-		case "/_test/plant": // témoin du détecteur : place volontairement une chaîne dans le tas
+		case "/_test/plant": // detector canary: deliberately places a string in the heap
 			var b struct {
 				Needle [2]string `json:"needle"`
 			}
@@ -176,9 +176,9 @@ func testHook(e *engine.Engine, logbuf *safeBuf) func(http.ResponseWriter, *http
 			planted = append(planted, []byte(b.Needle[0]+b.Needle[1]))
 			wjson(w, 200, map[string]bool{"ok": true})
 		case "/_test/memscan":
-			// vidage du tas Go vivant (WriteHeapDump) et recherche de la valeur témoin (brute, base64, hex) — après GC.
+			// dump of the live Go heap (WriteHeapDump) and search for the canary value (raw, base64, hex) — after GC.
 			var b struct {
-				Needles [][2]string `json:"needles"` // chaque motif est fourni en deux moitiés : le motif entier n'existe jamais dans le tas de l'adaptateur
+				Needles [][2]string `json:"needles"` // each pattern is supplied in two halves: the whole pattern never exists in the adapter's heap
 			}
 			readJSON(r, &b)
 			debug.FreeOSMemory()

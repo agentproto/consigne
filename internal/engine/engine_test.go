@@ -43,40 +43,40 @@ func TestPolicy(t *testing.T) {
 		r    *Req
 		code int
 	}{
-		{"autre hôte", req(s, "evil.test:80", "GET", "/x", bearer(fake), ""), 403},
+		{"other host", req(s, "evil.test:80", "GET", "/x", bearer(fake), ""), 403},
 		{"IP brute", req(s, "127.0.0.1:80", "GET", "/x", bearer(fake), ""), 403},
-		{"deuxième occurrence (en-tête)", req(s, "good.test:80", "GET", "/x", http.Header{"Authorization": {"Bearer " + fake}, "X-Dup": {fake}}, ""), 403},
-		{"deuxième occurrence (requête)", req(s, "good.test:80", "GET", "/x?k="+fake, bearer(fake), ""), 403},
-		{"deuxième occurrence (requête encodée)", req(s, "good.test:80", "GET", "/x?k=%54EST_FAKE_TOKEN_engine_unit_0001", bearer(fake), ""), 403},
-		{"deuxième occurrence (corps)", req(s, "good.test:80", "GET", "/x", bearer(fake), `{"k":"`+fake+`"}`), 403},
-		{"Basic non déclaré", req(s, "good.test:80", "GET", "/x", http.Header{"Authorization": {"Basic " + base64.StdEncoding.EncodeToString([]byte("u:"+fake))}}, ""), 403},
-		{"base64 dans un autre en-tête", req(s, "good.test:80", "GET", "/x", http.Header{"X-T": {base64.StdEncoding.EncodeToString([]byte(fake))}, "Authorization": {"Bearer " + fake}}, ""), 403},
-		{"méthode non autorisée", req(s, "good.test:80", "POST", "/x", bearer(fake), ""), 403},
-		{"session inconnue", req("nope", "good.test:80", "GET", "/x", bearer(fake), ""), 401},
-		{"sans session", req("", "good.test:80", "GET", "/x", bearer(fake), ""), 401},
-		{"hôte inconnu sans jeton (mode fermé)", req(s, "unknown.test:80", "GET", "/x", http.Header{}, ""), 403},
+		{"second occurrence (header)", req(s, "good.test:80", "GET", "/x", http.Header{"Authorization": {"Bearer " + fake}, "X-Dup": {fake}}, ""), 403},
+		{"second occurrence (query)", req(s, "good.test:80", "GET", "/x?k="+fake, bearer(fake), ""), 403},
+		{"second occurrence (encoded query)", req(s, "good.test:80", "GET", "/x?k=%54EST_FAKE_TOKEN_engine_unit_0001", bearer(fake), ""), 403},
+		{"second occurrence (body)", req(s, "good.test:80", "GET", "/x", bearer(fake), `{"k":"`+fake+`"}`), 403},
+		{"undeclared Basic", req(s, "good.test:80", "GET", "/x", http.Header{"Authorization": {"Basic " + base64.StdEncoding.EncodeToString([]byte("u:"+fake))}}, ""), 403},
+		{"base64 in another header", req(s, "good.test:80", "GET", "/x", http.Header{"X-T": {base64.StdEncoding.EncodeToString([]byte(fake))}, "Authorization": {"Bearer " + fake}}, ""), 403},
+		{"method not allowed", req(s, "good.test:80", "POST", "/x", bearer(fake), ""), 403},
+		{"unknown session", req("nope", "good.test:80", "GET", "/x", bearer(fake), ""), 401},
+		{"no session", req("", "good.test:80", "GET", "/x", bearer(fake), ""), 401},
+		{"unknown host without token (closed mode)", req(s, "unknown.test:80", "GET", "/x", http.Header{}, ""), 403},
 	}
 	for _, c := range cases {
 		if d := e.Evaluate(c.r); d.Allow || d.Status != c.code {
-			t.Errorf("%s : attendu refus %d, obtenu %+v", c.name, c.code, d)
+			t.Errorf("%s: expected refusal %d, got %+v", c.name, c.code, d)
 		}
 	}
 	e.Revoke(s)
 	if d := e.Evaluate(req(s, "good.test:80", "GET", "/x", bearer(fake), "")); d.Allow || d.Status != 401 {
-		t.Error("session révoquée acceptée")
+		t.Error("revoked session accepted")
 	}
 	s2 := e.NewSession("t", time.Minute).ID
 	e.SetFault("rules-unavailable")
 	if d := e.Evaluate(req(s2, "good.test:80", "GET", "/x", bearer(fake), "")); d.Allow || d.Status != 503 {
-		t.Error("panne de règles : doit refuser (fail-closed)")
+		t.Error("rules outage: must refuse (fail-closed)")
 	}
 	e.SetFault("")
 	e.Lock()
 	if d := e.Evaluate(req(s2, "good.test:80", "GET", "/x", bearer(fake), "")); d.Allow || d.Status != 503 {
-		t.Error("coffre verrouillé : doit refuser")
+		t.Error("vault locked: must refuse")
 	}
 	if bytes.Contains(buf.Bytes(), []byte(real)) || bytes.Contains(buf.Bytes(), []byte(fake)) {
-		t.Error("le journal contient une valeur")
+		t.Error("the log contains a value")
 	}
 }
 
@@ -87,7 +87,7 @@ func TestCRLFSecretRefused(t *testing.T) {
 	e.Install([]*model.Secret{{SecretMeta: model.SecretMeta{Name: "C", Fake: fake, Rule: model.Rule{AllowedOrigins: []string{"good.test:80"}, Locations: []model.Location{{Type: "header", Name: "authorization", Scheme: "bearer"}}}}, Value: secmem.FromBytes(v), Patterns: MakePatterns(v)}})
 	s := e.NewSession("t", time.Minute).ID
 	if d := e.Evaluate(req(s, "good.test:80", "GET", "/", bearer(fake), "")); d.Allow {
-		t.Fatal("valeur avec CRLF acceptée")
+		t.Fatal("value with CRLF accepted")
 	}
 }
 
@@ -98,12 +98,12 @@ func TestScrubAcrossChunks(t *testing.T) {
 	go func() { pw.Write([]byte("a:" + real[:12])); pw.Write([]byte(real[12:] + ":z")); pw.Close() }()
 	out, _ := io.ReadAll(e.ScrubReader(pr))
 	if bytes.Contains(out, []byte(real)) || !bytes.Contains(out, []byte("[REDACTED]")) {
-		t.Fatalf("valeur coupée non masquée : %q", out)
+		t.Fatalf("split value not masked: %q", out)
 	}
 	b64 := base64.StdEncoding.EncodeToString([]byte("xx" + real + "yy"))
 	out, _ = io.ReadAll(e.ScrubReader(strings.NewReader("k=" + b64)))
 	if strings.Contains(string(out), b64[8:30]) {
-		t.Fatalf("forme base64 non masquée : %q", out)
+		t.Fatalf("base64 form not masked: %q", out)
 	}
 	if e.ScrubString("h: "+real) != "h: [REDACTED]" {
 		t.Fatal("ScrubString")
@@ -120,7 +120,7 @@ func TestLockWipes(t *testing.T) {
 	val := s.Value
 	e.Lock()
 	if val.Bytes() != nil || e.SecretCount() != 0 || len(e.Patterns()) != 0 {
-		t.Fatal("Lock n'a pas tout effacé")
+		t.Fatal("Lock did not wipe everything")
 	}
 }
 
@@ -135,7 +135,7 @@ func TestAuditChain(t *testing.T) {
 	}
 	b := bytes.Replace(buf.Bytes(), []byte(`"h"`), []byte(`"x"`), 1)
 	if _, err := audit.Verify(b); err == nil {
-		t.Fatal("altération non détectée")
+		t.Fatal("tampering not detected")
 	}
 	l2 := audit.New(&buf)
 	l2.Guard = func(b []byte) bool { return bytes.Contains(b, []byte("SECRET")) }
@@ -143,43 +143,43 @@ func TestAuditChain(t *testing.T) {
 	l2.SetPrev("0")
 	l3 := audit.New(&out)
 	l3.Guard = l2.Guard
-	l3.Record(audit.Event{Result: "allow", Reason: "contient SECRET"})
+	l3.Record(audit.Event{Result: "allow", Reason: "contains SECRET"})
 	if bytes.Contains(out.Bytes(), []byte("SECRET")) {
-		t.Fatal("garde du journal inopérante")
+		t.Fatal("log guard ineffective")
 	}
 }
 
 func TestClosedSession(t *testing.T) {
 	var buf bytes.Buffer
 	e, _ := newEng(t, &buf)
-	e.Unknown = "open" // global ouvert ; seule la session est fermée
+	e.Unknown = "open" // global open; only the session is closed
 	open := e.NewSessionOpts("o", time.Minute, false, nil).ID
 	closed := e.NewSessionOpts("c", time.Minute, true, nil).ID
 	allow := e.NewSessionOpts("a", time.Minute, true, []string{"ok.test", "*.cdn.test", "p.test:8443"}).ID
-	nojeton := func(s, a string) *Decision { return e.Evaluate(req(s, a, "GET", "/", http.Header{}, "")) }
-	if !nojeton(open, "other.test:80").Allow {
-		t.Fatal("session ouverte : hôte inconnu doit passer")
+	notoken := func(s, a string) *Decision { return e.Evaluate(req(s, a, "GET", "/", http.Header{}, "")) }
+	if !notoken(open, "other.test:80").Allow {
+		t.Fatal("open session: unknown host must pass")
 	}
-	if d := nojeton(closed, "other.test:80"); d.Allow || d.Status != 403 {
-		t.Fatalf("session fermée : hôte inconnu doit être refusé : %+v", d)
+	if d := notoken(closed, "other.test:80"); d.Allow || d.Status != 403 {
+		t.Fatalf("closed session: unknown host must be refused: %+v", d)
 	}
-	if !nojeton(closed, "good.test:80").Allow {
-		t.Fatal("session fermée : hôte avec règle doit passer")
+	if !notoken(closed, "good.test:80").Allow {
+		t.Fatal("closed session: host with a rule must pass")
 	}
 	for host, want := range map[string]bool{"ok.test:443": true, "ok.test": true, "x.cdn.test:443": true, "cdn.test:443": false, "p.test:8443": true, "p.test:443": false, "evil.test:443": false} {
 		if got := e.BlindAllowed(allow, host); got != want {
-			t.Errorf("BlindAllowed(%s) = %v, attendu %v", host, got, want)
+			t.Errorf("BlindAllowed(%s) = %v, expected %v", host, got, want)
 		}
 	}
 	if e.BlindAllowed(closed, "other.test:443") || !e.BlindAllowed(open, "other.test:443") {
-		t.Fatal("tunnel aveugle : fermée refuse, ouverte accepte")
+		t.Fatal("blind tunnel: closed refuses, open accepts")
 	}
 	if d := e.Evaluate(req(closed, "good.test:80", "GET", "/", bearer(fake), "")); !d.Allow {
-		t.Fatal("session fermée : injection normale doit fonctionner")
+		t.Fatal("closed session: normal injection must work")
 	}
 }
 
-// Une session limitée à d'autres secrets ne fait pas injecter la valeur : le faux jeton de K n'y est pas reconnu.
+// A session limited to other secrets does not inject the value: K's fake token is not recognized there.
 func TestSessionScope(t *testing.T) {
 	var buf bytes.Buffer
 	e, _ := newEng(t, &buf)
@@ -189,9 +189,9 @@ func TestSessionScope(t *testing.T) {
 		t.Fatalf("session portant K : %+v", d)
 	}
 	if d := e.Evaluate(req(out, "good.test:80", "GET", "/x", bearer(fake), "")); len(d.Injections) != 0 {
-		t.Fatalf("la valeur de K est injectée dans une session qui ne le porte pas : %+v", d)
+		t.Fatalf("K's value is injected in a session that does not carry it: %+v", d)
 	}
 	if d := e.Evaluate(req(e.NewSessionScoped("t", time.Minute, false, nil, []string{}).ID, "good.test:80", "GET", "/x", bearer(fake), "")); len(d.Injections) != 0 {
-		t.Fatal("portée vide : aucun secret attendu")
+		t.Fatal("empty scope: no secret expected")
 	}
 }

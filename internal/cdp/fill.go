@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-// DefaultFieldTypes : types de champ permis sans option explicite.
+// DefaultFieldTypes: field types allowed without an explicit option.
 var DefaultFieldTypes = []string{"password"}
 
 var knownTypes = []string{"password", "text", "email", "tel", "number", "search", "url"}
@@ -26,18 +26,18 @@ func has(l []string, x string) bool {
 	return false
 }
 
-// ValidFieldTypes : types d'<input> reconnus.
+// ValidFieldTypes: recognized <input> types.
 func ValidFieldTypes(ts []string) error {
 	for _, t := range ts {
 		if !has(knownTypes, t) {
-			return fmt.Errorf("fill-field-types : %q inconnu (%s)", t, strings.Join(knownTypes, " "))
+			return fmt.Errorf("fill-field-types: %q unknown (%s)", t, strings.Join(knownTypes, " "))
 		}
 	}
 	return nil
 }
 
-// publicSuffixes : suffixes où des tiers publient du contenu (un joker dessus autoriserait la page d'un inconnu).
-// Liste volontairement courte et non exhaustive : préférer des hôtes précis.
+// publicSuffixes: suffixes where third parties publish content (a wildcard on them would allow a stranger's page).
+// Deliberately short and non-exhaustive: prefer specific hosts.
 var publicSuffixes = []string{"github.io", "githubusercontent.com", "gitlab.io", "vercel.app", "netlify.app", "pages.dev", "workers.dev",
 	"herokuapp.com", "web.app", "firebaseapp.com", "appspot.com", "azurewebsites.net", "cloudfront.net", "amazonaws.com", "blogspot.com",
 	"wordpress.com", "myshopify.com", "ngrok.io", "ngrok-free.app", "trycloudflare.com", "onrender.com", "fly.dev", "surge.sh", "glitch.me",
@@ -45,21 +45,21 @@ var publicSuffixes = []string{"github.io", "githubusercontent.com", "gitlab.io",
 	"co.uk", "org.uk", "ac.uk", "gov.uk", "com.au", "net.au", "org.au", "co.jp", "or.jp", "ne.jp", "com.br", "co.in", "co.nz", "co.za", "com.cn",
 	"com.mx", "com.tr", "com.ar", "co.kr", "com.sg", "com.hk", "com.tw", "co.il", "co.id", "com.ua", "com.pl"}
 
-// ValidHosts : hôte, hôte:port ou *.domaine ; ni schéma, ni chemin, ni joker seul, trop large ou posé sur un suffixe public.
+// ValidHosts: host, host:port or *.domain; no scheme, no path, no lone, too broad or public-suffix wildcard.
 func ValidHosts(hs []string) error {
 	for _, h := range hs {
 		if h == "" || strings.ContainsAny(h, "/?# @\\\x00") || strings.ContainsFunc(h, func(r rune) bool { return r < 0x21 || r > 0x7e }) {
-			return fmt.Errorf("fill-allow-host : hôte ou hôte:port attendu, pas %q", h)
+			return fmt.Errorf("fill-allow-host: host or host:port expected, not %q", h)
 		}
 		name, _, _ := strings.Cut(h, ":")
 		if strings.Contains(name, "*") {
 			if !strings.HasPrefix(name, "*.") || strings.Count(name, "*") != 1 || strings.Count(name, ".") < 2 {
-				return errors.New("fill-allow-host : le joker n'est permis qu'en tête d'un domaine (*.exemple.com)")
+				return errors.New("fill-allow-host: the wildcard is only allowed at the head of a domain (*.example.com)")
 			}
 			base := strings.ToLower(name[2:])
 			for _, ps := range publicSuffixes {
 				if base == ps {
-					return fmt.Errorf("fill-allow-host : joker refusé sur le suffixe public %s (n'importe qui y publie une page)", ps)
+					return fmt.Errorf("fill-allow-host: wildcard refused on the public suffix %s (anyone can publish a page there)", ps)
 				}
 			}
 		}
@@ -74,9 +74,9 @@ func defaultPort(scheme string) string {
 	return "80"
 }
 
-// PageAllowed : l'origine de la page (URL) est-elle dans la liste ? https exigé, sauf hôte de la boucle locale.
-// Une entrée sans port n'accepte que le port par défaut du schéma (443) ; hôte:port exige ce port exact ;
-// *.domaine désigne les sous-domaines au port par défaut (ou *.domaine:port).
+// PageAllowed: is the page origin (URL) in the list? https required, except for a loopback host.
+// An entry without a port only accepts the scheme's default port (443); host:port requires that exact port;
+// *.domain designates subdomains on the default port (or *.domain:port).
 func PageAllowed(allow []string, pageURL string) (origin string, ok bool) {
 	u, err := url.Parse(pageURL)
 	if err != nil || u.Host == "" || u.User != nil {
@@ -111,21 +111,21 @@ func PageAllowed(allow []string, pageURL string) (origin string, ok bool) {
 	return origin, false
 }
 
-// Request : paramètres d'un remplissage. Value n'est jamais renvoyée ni journalisée.
+// Request: parameters of a fill. Value is never returned or logged.
 type Request struct {
 	CDP           string // http://127.0.0.1:PORT
 	Selector      string
 	PageURLPrefix string
 	AllowHosts    []string
-	FieldTypes    []string // défaut : password
+	FieldTypes    []string // default: password
 	Value         []byte
 	Timeout       time.Duration
-	// Verify authentifie le point CDP (processus à l'écoute) avant tout envoi de la valeur. Nil = pas de contrôle
-	// (l'appelant a posé le point dans la règle, ou l'option explicite « tout point CDP » est active).
+	// Verify authenticates the CDP endpoint (listening process) before any value is sent. Nil = no check
+	// (the caller set the endpoint in the rule, or the explicit "any CDP endpoint" option is active).
 	Verify func(host, port string) error
 }
 
-// Result : ce qui peut être dit à l'appelant (jamais la valeur).
+// Result: what may be told to the caller (never the value).
 type Result struct {
 	Origin string `json:"origin"`
 	Type   string `json:"field_type"`
@@ -137,15 +137,15 @@ type target struct {
 	WS   string `json:"webSocketDebuggerUrl"`
 }
 
-// ParseEndpoint : http://127.0.0.1:PORT ou http://[::1]:PORT, rien d'autre (pas « localhost » : le nom se résout).
+// ParseEndpoint: http://127.0.0.1:PORT or http://[::1]:PORT, nothing else (not "localhost": the name resolves).
 func ParseEndpoint(base string) (host, port string, err error) {
 	u, e := url.Parse(base)
 	if e != nil || u.Scheme != "http" || u.Port() == "" || (u.Path != "" && u.Path != "/") || u.User != nil || u.RawQuery != "" {
-		return "", "", errors.New("--cdp : http://127.0.0.1:PORT attendu")
+		return "", "", errors.New("--cdp: http://127.0.0.1:PORT expected")
 	}
 	ip := net.ParseIP(u.Hostname())
 	if ip == nil || !ip.IsLoopback() {
-		return "", "", errors.New("--cdp : 127.0.0.1 ou [::1] seulement (boucle locale, pas de nom d'hôte)")
+		return "", "", errors.New("--cdp: 127.0.0.1 or [::1] only (loopback, no hostname)")
 	}
 	return u.Hostname(), u.Port(), nil
 }
@@ -154,23 +154,23 @@ func listTargets(host, port string, timeout time.Duration) ([]target, error) {
 	cl := &http.Client{Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	resp, err := cl.Get("http://" + net.JoinHostPort(host, port) + "/json/list")
 	if err != nil {
-		return nil, fmt.Errorf("CDP injoignable : %v", err)
+		return nil, fmt.Errorf("CDP unreachable: %v", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("CDP : /json/list a répondu %d", resp.StatusCode)
+		return nil, fmt.Errorf("CDP: /json/list answered %d", resp.StatusCode)
 	}
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	var ts []target
 	if err := json.Unmarshal(b, &ts); err != nil {
-		return nil, errors.New("CDP : réponse /json/list illisible")
+		return nil, errors.New("CDP: /json/list response unreadable")
 	}
 	return ts, nil
 }
 
-// La garde et l'écriture tournent dans un MONDE ISOLÉ de la page (ses prototypes et fonctions natives ne sont pas ceux
-// que le script de la page a pu redéfinir). La valeur ne figure dans aucun texte de script : elle voyage comme
-// ARGUMENT de Runtime.callFunctionOn (un client DevTools tiers ne la lit pas via Debugger.getScriptSource).
+// The guard and the write run in an ISOLATED WORLD of the page (its prototypes and native functions are not those
+// the page script may have redefined). The value appears in no script text: it travels as an
+// ARGUMENT of Runtime.callFunctionOn (a third-party DevTools client does not read it through Debugger.getScriptSource).
 const checkJS = `function(allow,types,exactOrigin,accountSelector,account){
  try{
   if(window.top!==window) return {s:'iframe'};
@@ -217,16 +217,16 @@ type status struct {
 	Type   string `json:"type"`
 }
 
-// Fill écrit Value dans le champ désigné. Ne relit jamais le champ. La valeur n'est envoyée qu'après : (1) point CDP en
-// boucle locale authentifié (Verify) ; (2) page de l'hôte autorisé ; (3) contrôle d'origine, d'iframe et de type de
-// champ dans le monde isolé ; et contrôlée de nouveau dans l'appel même qui écrit.
+// Fill writes Value into the designated field. Never reads the field back. The value is only sent after: (1) authenticated
+// loopback CDP endpoint (Verify); (2) page of the allowed host; (3) origin, iframe and field type check
+// in the isolated world; and checked again in the very call that writes.
 func Fill(r Request) (Result, error) {
 	var res Result
 	if len(r.AllowHosts) == 0 {
-		return res, errors.New("le secret n'autorise aucun hôte de page (--fill-allow-host)")
+		return res, errors.New("the secret allows no page host (--fill-allow-host)")
 	}
 	if r.Selector == "" || len(r.Selector) > 512 {
-		return res, errors.New("--selector requis (512 caractères au plus)")
+		return res, errors.New("--selector required (512 characters at most)")
 	}
 	if r.Timeout <= 0 {
 		r.Timeout = 10 * time.Second
@@ -241,7 +241,7 @@ func Fill(r Request) (Result, error) {
 	}
 	if r.Verify != nil {
 		if err := r.Verify(host, port); err != nil {
-			return res, fmt.Errorf("point CDP non authentifié, valeur non envoyée : %v", err)
+			return res, fmt.Errorf("CDP endpoint not authenticated, value not sent: %v", err)
 		}
 	}
 	ts, err := listTargets(host, port, r.Timeout)
@@ -256,18 +256,18 @@ func Fill(r Request) (Result, error) {
 	}
 	switch {
 	case len(cands) == 0:
-		return res, errors.New("aucune page ne correspond (--page-url-prefix)")
+		return res, errors.New("no page matches (--page-url-prefix)")
 	case len(cands) > 1 && r.PageURLPrefix == "":
-		return res, errors.New("plusieurs pages ouvertes : précisez --page-url-prefix")
+		return res, errors.New("several pages open: specify --page-url-prefix")
 	case len(cands) > 1:
-		return res, errors.New("plusieurs pages correspondent à --page-url-prefix : précisez davantage")
+		return res, errors.New("several pages match --page-url-prefix: be more specific")
 	}
 	if wu, err := url.Parse(cands[0].WS); err != nil || wu.Host != net.JoinHostPort(host, port) {
-		return res, errors.New("le WebSocket de la page n'est pas sur le point CDP indiqué")
+		return res, errors.New("the page's WebSocket is not on the indicated CDP endpoint")
 	}
-	// Contrôle côté courtier avant d'envoyer la valeur : pas de valeur vers une page d'un hôte non autorisé.
+	// Broker-side check before sending the value: no value towards a page of a non-allowed host.
 	if o, ok := PageAllowed(r.AllowHosts, cands[0].URL); !ok {
-		return Result{Origin: o}, fmt.Errorf("hôte de la page non autorisé pour ce secret : %s", clip(o, 100))
+		return Result{Origin: o}, fmt.Errorf("page host not allowed for this secret: %s", clip(o, 100))
 	}
 	c, err := Dial(cands[0].WS, r.Timeout)
 	if err != nil {
@@ -287,7 +287,7 @@ type Document struct {
 func FillDocument(selector string, document Document, value []byte, call func(string, any) (json.RawMessage, error)) error {
 	if selector == "" || len(selector) > 512 || document.Loader == "" || !strings.HasPrefix(document.Origin, "https://") ||
 		document.AccountSelector == "" || len(document.AccountSelector) > 512 {
-		return errors.New("document cible incomplet")
+		return errors.New("incomplete target document")
 	}
 	_, err := fillPage(Request{Selector: selector, Value: value, AllowHosts: []string{}}, []string{"password"}, document, call)
 	return err
@@ -311,10 +311,10 @@ func currentFrame(document Document, call func(string, any) (json.RawMessage, er
 	}
 	frame := &tree.FrameTree.Frame
 	if json.Unmarshal(ft, &tree) != nil || frame.ID == "" {
-		return documentFrame{}, errors.New("CDP : arbre de cadres illisible")
+		return documentFrame{}, errors.New("CDP: frame tree unreadable")
 	}
 	if document.Loader != "" && (frame.LoaderID != document.Loader || frame.SecurityOrigin != document.Origin) {
-		return documentFrame{}, errors.New("document cible changé ou origine interdite")
+		return documentFrame{}, errors.New("target document changed or origin forbidden")
 	}
 	return *frame, nil
 }
@@ -333,7 +333,7 @@ func fillPage(r Request, types []string, document Document, call func(string, an
 		ID int `json:"executionContextId"`
 	}
 	if json.Unmarshal(iw, &world) != nil || world.ID == 0 {
-		return res, errors.New("CDP : monde isolé indisponible")
+		return res, errors.New("CDP: isolated world unavailable")
 	}
 	selJS, _ := json.Marshal(r.Selector)
 	ev, err := call("Runtime.evaluate", map[string]any{"expression": "document.querySelector(" + string(selJS) + ")", "contextId": world.ID, "silent": true})
@@ -348,10 +348,10 @@ func fillPage(r Request, types []string, document Document, call func(string, an
 		Exc json.RawMessage `json:"exceptionDetails"`
 	}
 	if json.Unmarshal(ev, &el) != nil || el.Exc != nil {
-		return res, errors.New("--selector invalide ou page illisible")
+		return res, errors.New("--selector invalid or page unreadable")
 	}
 	if el.Result.ObjectID == "" || el.Result.Subtype == "null" {
-		return res, errors.New("aucun champ ne correspond à --selector : valeur non envoyée")
+		return res, errors.New("no field matches --selector: value not sent")
 	}
 	args := func(withValue bool) []map[string]any {
 		a := []map[string]any{{"value": r.AllowHosts}, {"value": types}, {"value": document.Origin}, {"value": document.AccountSelector}, {"value": document.Account}}
@@ -373,16 +373,16 @@ func fillPage(r Request, types []string, document Document, call func(string, an
 			Exc json.RawMessage `json:"exceptionDetails"`
 		}
 		if json.Unmarshal(out, &rv) != nil || rv.Exc != nil {
-			return st, errors.New("la page a refusé l'évaluation")
+			return st, errors.New("the page refused the evaluation")
 		}
 		return rv.Result.Value, nil
 	}
-	// 1) contrôle SANS valeur ; 2) écriture, avec le même contrôle refait dans l'appel qui écrit.
+	// 1) check WITHOUT the value; 2) write, with the same check redone in the call that writes.
 	st, err := run(false)
 	if err == nil && st.S == "ok" {
 		if document.Loader != "" {
 			if latest, err := currentFrame(document, call); err != nil || latest.ID != frame.ID {
-				return res, errors.New("document cible changé avant remplissage")
+				return res, errors.New("target document changed before filling")
 			}
 		}
 		st, err = run(true)
@@ -395,11 +395,11 @@ func fillPage(r Request, types []string, document Document, call func(string, an
 	case "ok":
 		return res, nil
 	case "host", "scheme", "iframe":
-		return res, fmt.Errorf("page non autorisée (%s) : écriture refusée dans la page", st.S)
+		return res, fmt.Errorf("page not allowed (%s): write refused in the page", st.S)
 	case "bad-type", "not-input":
-		return res, fmt.Errorf("champ refusé (type %q, autorisés : %s) : écriture refusée dans la page", clip(st.Type, 20), strings.Join(types, ","))
+		return res, fmt.Errorf("field refused (type %q, allowed: %s): write refused in the page", clip(st.Type, 20), strings.Join(types, ","))
 	case "disabled", "detached":
-		return res, errors.New("champ désactivé, en lecture seule ou détaché : écriture refusée dans la page")
+		return res, errors.New("field disabled, read-only or detached: write refused in the page")
 	}
-	return res, errors.New("échec du remplissage")
+	return res, errors.New("fill failed")
 }

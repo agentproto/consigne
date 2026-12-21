@@ -42,7 +42,7 @@ func TestHMACMatchesStdlib(t *testing.T) {
 		m.Write(d)
 		o := hmacSHA256(k, d[:30], d[30:])
 		if hex.EncodeToString(o.Bytes()) != hex.EncodeToString(m.Sum(nil)) {
-			t.Fatalf("clé de %d o", kl)
+			t.Fatalf("key of %d B", kl)
 		}
 		o.Wipe()
 	}
@@ -53,7 +53,7 @@ const emptyHash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b
 
 func sec(s string) []byte { return secmem.FromBytes([]byte(s)).Bytes() }
 
-// Clé de signature et signature de l'exemple de la documentation AWS (« Create a signed request », IAM ListUsers).
+// Signing key and signature of the AWS documentation example ("Create a signed request", IAM ListUsers).
 func TestAWSDocExampleIAM(t *testing.T) {
 	h := http.Header{}
 	h.Set("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")
@@ -67,11 +67,11 @@ func TestAWSDocExampleIAM(t *testing.T) {
 		t.Fatal(err, sh)
 	}
 	if want := "5d672d79c15b13162d9279b0855cfba6789a8edb4c82c400e06b5924a6f2b5d7"; sig != want {
-		t.Fatalf("signature %s, attendu (doc AWS) %s", sig, want)
+		t.Fatalf("signature %s, expected (AWS doc) %s", sig, want)
 	}
 }
 
-// Vecteurs de la suite de tests officielle aws-sig-v4-test-suite (service « service », us-east-1, 20150830T123600Z).
+// Vectors of the official aws-sig-v4-test-suite (service "service", us-east-1, 20150830T123600Z).
 func TestAWSOfficialSuite(t *testing.T) {
 	cases := []struct {
 		name, method, path, query string
@@ -90,7 +90,7 @@ func TestAWSOfficialSuite(t *testing.T) {
 		a, _ := ParseAWSAuth("AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/service/aws4_request, SignedHeaders=" + c.signed + ", Signature=00")
 		sig, _, err := AWSSign(AWSIn{Method: c.method, Path: c.path, RawQuery: c.query, Host: "example.amazonaws.com", Header: h, AmzDate: "20150830T123600Z", Auth: a, PayloadHash: c.payload, Secret: sec(exampleSecret)})
 		if err != nil || sig != c.want {
-			t.Errorf("%s : %s (%v), attendu %s", c.name, sig, err, c.want)
+			t.Errorf("%s: %s (%v), expected %s", c.name, sig, err, c.want)
 		}
 	}
 }
@@ -99,7 +99,7 @@ func TestAWSCanonicalization(t *testing.T) {
 	if got := canonicalURI("/a/./b/../c//d/", "iam"); got != "/a/c/d/" {
 		t.Error(got)
 	}
-	if got := canonicalURI("/ex%20ample/", "iam"); got != "/ex%2520ample/" { // double encodage hors S3
+	if got := canonicalURI("/ex%20ample/", "iam"); got != "/ex%2520ample/" { // double encoding outside S3
 		t.Error(got)
 	}
 	if got := canonicalURI("/ex%20ample/", "s3"); got != "/ex%20ample/" {
@@ -125,11 +125,11 @@ func TestAWSSessionTokenIsSigned(t *testing.T) {
 	}
 	in.Token = sec("OTHERTOKEN")
 	if s2, _, _ := AWSSign(in); s1 == s2 {
-		t.Fatal("la signature doit dépendre du jeton réel")
+		t.Fatal("the signature must depend on the real token")
 	}
 }
 
-// OVH : formule documentée, recoupée avec SHA-1 de la bibliothèque standard.
+// OVH: documented formula, cross-checked with the standard library's SHA-1.
 func TestOVH(t *testing.T) {
 	as, ck := "TEST_CANARY_SECRET_ovh_as_0123456789ab", "TEST_CANARY_SECRET_ovh_ck_0123456789ab"
 	body := []byte(`{"a":1}`)
@@ -140,10 +140,10 @@ func TestOVH(t *testing.T) {
 	}
 }
 
-// Les vraies clés n'entrent jamais dans le tas Go : on signe (AWS + OVH, avec jeton de session), puis on vide le tas dans un
-// fichier et on cherche toute fenêtre de 12 octets de chaque secret. Témoin positif : le même secret copié dans le tas est trouvé.
+// Real keys never enter the Go heap: we sign (AWS + OVH, with session token), then dump the heap to a
+// file and look for any 12-byte window of each secret. Positive control: the same secret copied into the heap is found.
 func TestSecretsNeverReachGoHeap(t *testing.T) {
-	mk := func(n int) *secmem.Buf { // valeur tirée au hasard, écrite directement dans secmem (jamais dans une chaîne Go)
+	mk := func(n int) *secmem.Buf { // randomly drawn value, written directly into secmem (never in a Go string)
 		b := secmem.New(n)
 		raw := make([]byte, n)
 		crand.Read(raw)
@@ -179,12 +179,12 @@ func TestSecretsNeverReachGoHeap(t *testing.T) {
 		}
 		return false
 	}
-	for name, s := range map[string]*secmem.Buf{"clé secrète AWS": sk, "jeton de session": tok, "secret d'application OVH": as, "clé de consommateur OVH": ck} {
+	for name, s := range map[string]*secmem.Buf{"AWS secret key": sk, "session token": tok, "OVH application secret": as, "OVH consumer key": ck} {
 		if find(s.Bytes()) {
-			t.Errorf("%s : une partie de la valeur est dans le tas", name)
+			t.Errorf("%s: part of the value is in the heap", name)
 		}
 	}
-	// témoin positif : le détecteur voit une copie dans le tas
+	// positive control: the detector sees a copy in the heap
 	canary := append([]byte(nil), sk.Bytes()...)
 	runtime.GC()
 	f2, _ := os.Create(filepath.Join(t.TempDir(), "heap2.dump"))
@@ -192,10 +192,10 @@ func TestSecretsNeverReachGoHeap(t *testing.T) {
 	f2.Close()
 	dump, _ = os.ReadFile(f2.Name())
 	if !find(canary) {
-		t.Fatal("détecteur invalide : copie témoin introuvable")
+		t.Fatal("invalid detector: control copy not found")
 	}
 	runtime.KeepAlive(canary)
-	t.Logf("tas de %d octets examiné ; 4 secrets absents, témoin trouvé", len(dump))
+	t.Logf("heap of %d bytes examined; 4 secrets absent, control found", len(dump))
 }
 
 func TestSecSHA256MatchesStdlib(t *testing.T) {

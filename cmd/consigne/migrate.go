@@ -22,7 +22,7 @@ func listProfiles(dir string, asJSON bool) {
 		fmt.Println(string(b))
 		return
 	}
-	rows := [][]string{{"PROFIL", "SOURCE", "ORIGINES", "MÉTHODES", "EMPLACEMENT / SIGNATURE", "VARIABLE(S)"}}
+	rows := [][]string{{"PROFILE", "SOURCE", "ORIGINS", "METHODS", "LOCATION / SIGNATURE", "VARIABLE(S)"}}
 	for _, p := range all {
 		meth := strings.Join(p.Methods, "+")
 		where := ""
@@ -43,7 +43,7 @@ func listProfiles(dir string, asJSON bool) {
 		rows = append(rows, []string{p.Name, p.Source, strings.Join(p.Origins, ","), meth, strings.TrimSpace(where), strings.TrimSpace(vars)})
 	}
 	table(rows)
-	fmt.Println("\nconsigne add NOM --profile PROFIL      (--allow-write lève la limite des méthodes ; --read-only = GET/HEAD)")
+	fmt.Println("\nconsigne add NAME --profile PROFILE      (--allow-write lifts the method limit; --read-only = GET/HEAD)")
 	for _, p := range all {
 		fmt.Printf("  %-9s %s\n", p.Name, p.Note)
 	}
@@ -53,7 +53,7 @@ func listProfiles(dir string, asJSON bool) {
 
 type envEntry struct {
 	line    int
-	raw     string // ligne d'origine (jamais affichée dans le plan)
+	raw     string // original line (never displayed in the plan)
 	key     string
 	val     string
 	hasVar  bool
@@ -64,7 +64,7 @@ type envEntry struct {
 
 type planItem struct {
 	Variable string `json:"variable"`
-	Action   string `json:"action"` // coffre | garder
+	Action   string `json:"action"` // "coffre" (store in the vault) | "garder" (keep as is); machine-readable values, kept stable
 	Profile  string `json:"profile,omitempty"`
 	Name     string `json:"name,omitempty"`
 	Part     string `json:"part,omitempty"`
@@ -108,7 +108,7 @@ func parseEnv(data []byte) []envEntry {
 	return out
 }
 
-// classify : profil reconnu pour une variable simple (nom ou préfixe public de la valeur) ; "generic" ; "" = à garder.
+// classify: recognized profile for a simple variable (name or public prefix of the value); "generic"; "" = to keep.
 func classify(key, val string) string {
 	u := strings.ToUpper(key)
 	hasPfx := func(ps ...string) bool {
@@ -142,7 +142,7 @@ func classify(key, val string) string {
 
 func migrateEnv(p *parsed) {
 	if len(p.pos) != 1 {
-		die(errors.New("migrate-env FICHIER.env [--apply] [--out MODELE|-] [--json]"))
+		die(errors.New("migrate-env FILE.env [--apply] [--out TEMPLATE|-] [--json]"))
 	}
 	data, err := os.ReadFile(p.pos[0])
 	if err != nil {
@@ -157,7 +157,7 @@ func migrateEnv(p *parsed) {
 	}
 	type group struct {
 		prof, name string
-		keys       []string // variables dans l'ordre des parties
+		keys       []string // variables in the order of the parts
 		single     bool
 	}
 	var groups []group
@@ -205,9 +205,9 @@ func migrateEnv(p *parsed) {
 			used[e.key] = true
 		}
 	}
-	// plan (sans valeurs)
+	// plan (without values)
 	var plan []planItem
-	tmpl := map[string]string{} // variable -> valeur de remplacement du modèle
+	tmpl := map[string]string{} // variable -> replacement value of the template
 	for _, g := range groups {
 		pr, _ := profiles.Get(g.prof)
 		for i, k := range g.keys {
@@ -221,12 +221,12 @@ func migrateEnv(p *parsed) {
 			switch {
 			case g.prof == "generic":
 				it.Profile = ""
-				it.Note = "secret sans profil connu : à déclarer avec add --origin …"
+				it.Note = "secret without a known profile: declare it with add --origin …"
 				if credURL.MatchString(e.val) {
-					it.Note = "URL avec identifiants intégrés : à déclarer avec add --origin …"
+					it.Note = "URL with embedded credentials: declare it with add --origin …"
 				}
 			case g.prof == "qonto" && strings.Contains(e.val, ":"):
-				it.Note = "valeur « login:clé » : seule la clé est rangée, le login (public) reste à fournir à l'agent"
+				it.Note = "\"login:key\" value: only the key is stored, the (public) login remains to be provided to the agent"
 				ref = "<login>:" + ref
 			}
 			plan = append(plan, it)
@@ -235,7 +235,7 @@ func migrateEnv(p *parsed) {
 	}
 	for _, e := range ents {
 		if e.hasVar && !used[e.key] {
-			plan = append(plan, planItem{Variable: e.key, Action: "garder", Note: "configuration non secrète"})
+			plan = append(plan, planItem{Variable: e.key, Action: "garder", Note: "non-secret configuration"})
 		}
 	}
 	sort.SliceStable(plan, func(i, j int) bool { return plan[i].Action == "coffre" && plan[j].Action != "coffre" })
@@ -245,7 +245,7 @@ func migrateEnv(p *parsed) {
 		dir := p.dir()
 		for _, g := range groups {
 			if g.prof == "generic" {
-				applied[g.name] = "ignoré (aucun profil : utiliser add NOM --origin …)"
+				applied[g.name] = "ignored (no profile: use add NAME --origin …)"
 				continue
 			}
 			pr, _ := profiles.Get(g.prof)
@@ -273,13 +273,13 @@ func migrateEnv(p *parsed) {
 			if c != 200 {
 				var er struct{ Error string }
 				json.Unmarshal(b, &er)
-				applied[g.name] = "ÉCHEC : " + er.Error
+				applied[g.name] = "FAILED: " + er.Error
 			} else {
-				applied[g.name] = "rangé dans le coffre"
+				applied[g.name] = "stored in the vault"
 			}
 		}
 	}
-	// modèle
+	// template
 	if out := p.s["out"]; out != "" {
 		var buf bytes.Buffer
 		for _, e := range ents {
@@ -303,7 +303,7 @@ func migrateEnv(p *parsed) {
 		fmt.Println(string(b))
 		return
 	}
-	fmt.Printf("Plan de migration de %s (les valeurs ne sont jamais affichées)\n\n", p.pos[0])
+	fmt.Printf("Migration plan for %s (values are never displayed)\n\n", p.pos[0])
 	rows := [][]string{{"VARIABLE", "ACTION", "PROFIL", "NOM[.PARTIE]", "LONGUEUR", "NOTE"}}
 	for _, it := range plan {
 		nm, ln, note := it.Name, "", it.Note
@@ -311,7 +311,7 @@ func migrateEnv(p *parsed) {
 			nm += "." + it.Part
 		}
 		if it.Length > 0 {
-			ln = fmt.Sprintf("%d car.", it.Length)
+			ln = fmt.Sprintf("%d chars", it.Length)
 			if it.Prefix != "" {
 				ln += " " + it.Prefix + "…"
 			}
@@ -330,11 +330,11 @@ func migrateEnv(p *parsed) {
 	}
 	switch {
 	case p.b["apply"]:
-		fmt.Printf("\n%d variable(s) traitée(s). Supprimez maintenant les valeurs du .env (le modèle les remplace par $$SECRET[NOM]$$).\n", n)
+		fmt.Printf("\n%d variable(s) processed. Now delete the values from the .env (the template replaces them with $$SECRET[NAME]$$).\n", n)
 	case n > 0:
-		fmt.Printf("\nPour les ranger : consigne migrate-env %s --apply   (ou add NOM --profile P, valeur sur l'entrée standard)\n", p.pos[0])
+		fmt.Printf("\nTo store them: consigne migrate-env %s --apply   (or add NAME --profile P, value on standard input)\n", p.pos[0])
 	}
 	if p.s["out"] == "" && n > 0 {
-		fmt.Println("Modèle sans valeurs : ajoutez --out FICHIER (ou --out -).")
+		fmt.Println("Template without values: add --out FILE (or --out -).")
 	}
 }

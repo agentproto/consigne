@@ -17,24 +17,24 @@ func TestFormatPreserved(t *testing.T) {
 	for pfx, real := range cases {
 		f := New(key, "NOM", []byte(real))
 		if !strings.HasPrefix(f, pfx) {
-			t.Errorf("préfixe %q perdu : %s", pfx, f)
+			t.Errorf("prefix %q lost: %s", pfx, f)
 		}
 		if len(f) != len(real) {
-			t.Errorf("longueur %d != %d pour %q", len(f), len(real), pfx)
+			t.Errorf("length %d != %d for %q", len(f), len(real), pfx)
 		}
 		if f == real {
-			t.Errorf("faux jeton identique à la vraie valeur")
+			t.Errorf("fake token identical to the real value")
 		}
 		for _, c := range []byte(f) {
 			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-') {
-				t.Errorf("octet hors ASCII strict : %q dans %q", c, f)
+				t.Errorf("non-ASCII byte: %q in %q", c, f)
 			}
 		}
 		if New(key, "NOM", []byte(real)) != f {
 			t.Errorf("non stable")
 		}
 		if New(key, "AUTRE", []byte(real)) == f {
-			t.Errorf("deux noms, même faux jeton")
+			t.Errorf("two names, same fake token")
 		}
 	}
 }
