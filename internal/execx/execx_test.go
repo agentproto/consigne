@@ -89,15 +89,15 @@ func TestRedactReviewCases(t *testing.T) {
 	val := []byte("Tr0ub4dor&3-é/xyz")
 	v := string(val)
 	cases := map[string]string{
-		"basic user:val":    "Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte("alice:"+v)),
-		"basic u:val":       "Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte("u:"+v)),
-		"basic user": "Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte("user:"+v+"\n")),
-		"url-safe concat":   base64.RawURLEncoding.EncodeToString([]byte("zz:" + v)),
-		"hex majuscule":     strings.ToUpper(strings.ToLower(hexOf(val))),
-		"json ascii":        jsonASCII(v),
-		"ansi-c":            ansiC(v),
-		"html":              "<p>" + strings.ReplaceAll(v, "&", "&amp;") + "</p>",
-		"base32":            "k=" + b32(val),
+		"basic user:val":  "Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte("alice:"+v)),
+		"basic u:val":     "Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte("u:"+v)),
+		"basic user":      "Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte("user:"+v+"\n")),
+		"url-safe concat": base64.RawURLEncoding.EncodeToString([]byte("zz:" + v)),
+		"hex uppercase":   strings.ToUpper(strings.ToLower(hexOf(val))),
+		"json ascii":      jsonASCII(v),
+		"ansi-c":          ansiC(v),
+		"html":            "<p>" + strings.ReplaceAll(v, "&", "&amp;") + "</p>",
+		"base32":          "k=" + b32(val),
 	}
 	for name, in := range cases {
 		out := string(Redact([]byte("output: "+in+" end"), [][]byte{val}))
