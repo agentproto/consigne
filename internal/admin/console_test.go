@@ -107,7 +107,7 @@ func TestConsoleSocketReadOnlyAndUID(t *testing.T) {
 	if code != 403 {
 		t.Fatalf("expected 403, got %d: %s", code, string(body))
 	}
-	if !strings.Contains(logBuf.String(), "uid refus") {
+	if !strings.Contains(logBuf.String(), "uid refused") {
 		t.Fatalf("uid refusal not logged: %s", logBuf.String())
 	}
 }
@@ -122,7 +122,7 @@ func TestConsoleNeverLeaksSecretValue(t *testing.T) {
 	logBuf.Reset()
 	k := newCore(t)
 	canary := "QA-CANARI-CONSIGNE-" + randomHex(8)
-	if _, err := k.AddOpts("svc/console", []byte(canary), rule0, AddOpts{Env: "SVC_TOKEN", Note: "note sans secret"}); err != nil {
+	if _, err := k.AddOpts("svc/console", []byte(canary), rule0, AddOpts{Env: "SVC_TOKEN", Note: "note without secret"}); err != nil {
 		t.Fatal(err)
 	}
 	// generate some audit entries including a deny on the secret
@@ -174,7 +174,7 @@ func TestConsoleNeverLeaksSecretValue(t *testing.T) {
 	if !strings.Contains(string(all), "svc/console") {
 		t.Fatalf("expected secret name in output: %s", string(all))
 	}
-	if !strings.Contains(string(all), "note sans secret") {
+	if !strings.Contains(string(all), "note without secret") {
 		t.Fatalf("expected note in output: %s", string(all))
 	}
 	// no fake token either

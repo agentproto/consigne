@@ -1,6 +1,6 @@
-// Package sign : re-signature cryptographique (AWS SigV4, OVH « $1$ »). Les clés réelles ne vivent que dans des tampons secmem
-// (hors tas) : HMAC-SHA256 et SHA-1 sont écrits ici pour que ni la clé, ni ses blocs de bourrage, ni le message contenant le
-// secret ne soient copiés dans le tas Go par les bibliothèques standard (qui conservent le dernier bloc partiel dans le tas).
+// Package sign: cryptographic re-signing (AWS SigV4, OVH "$1$"). Real keys only live in secmem buffers
+// (off-heap): HMAC-SHA256 and SHA-1 are written here so that neither the key, nor its padding blocks, nor the message containing the
+// secret are copied into the Go heap by the standard libraries (which keep the last partial block in the heap).
 package sign
 
 import (
@@ -8,8 +8,8 @@ import (
 	"github.com/agentproto/consigne/internal/secmem"
 )
 
-// hmacSHA256 calcule HMAC-SHA256(key, data...) ; le résultat (32 o) est un tampon secmem à effacer par l'appelant.
-// SHA-256 est celui de sha256sec.go (état, bloc et échéancier dans secmem) : aucun état dérivé de la clé ne reste dans le tas.
+// hmacSHA256 computes HMAC-SHA256(key, data...); the result (32 B) is a secmem buffer to be wiped by the caller.
+// SHA-256 is that of sha256sec.go (state, block and schedule in secmem): no key-derived state stays in the heap.
 func hmacSHA256(key []byte, data ...[]byte) *secmem.Buf {
 	const bs = 64
 	pads := secmem.New(2 * bs)
@@ -19,7 +19,7 @@ func hmacSHA256(key []byte, data ...[]byte) *secmem.Buf {
 		ip[i], op[i] = 0x36, 0x5c
 	}
 	k := key
-	if len(key) > bs { // clé plus longue qu'un bloc : on la condense (cas hors AWS)
+	if len(key) > bs { // key longer than a block: condense it (non-AWS case)
 		sum := sha256.Sum256(key)
 		k = sum[:]
 		defer secmem.Zero(sum[:])

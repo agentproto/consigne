@@ -14,7 +14,7 @@ Please report vulnerabilities privately through GitHub's "Report a vulnerability
 
 ## Known limits (not vulnerabilities)
 
-Listed in [docs/LIMITES.md](docs/LIMITES.md). In particular: an agent running under the same operating-system user as the daemon can reach the admin socket; real separation needs a separate user or a sandbox.
+Listed in [docs/LIMITS.md](docs/LIMITS.md). In particular: an agent running under the same operating-system user as the daemon can reach the admin socket; real separation needs a separate user or a sandbox.
 
 ## Supported versions
 

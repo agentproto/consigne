@@ -156,7 +156,7 @@ func (k *Core) ConsoleHandler() http.Handler {
 		before, _ := strconv.Atoi(r.URL.Query().Get("before"))
 		resp, err := k.consoleLog(r.URL.Query().Get("secret"), before, n)
 		if err != nil {
-			writeJSON(w, 500, map[string]string{"error": "lecture du journal impossible"})
+			writeJSON(w, 500, map[string]string{"error": "cannot read the log"})
 			return
 		}
 		writeJSON(w, 200, resp)
@@ -171,7 +171,7 @@ func (k *Core) ConsoleHandler() http.Handler {
 // The socket is mode 0600 and every request is allowed only from the expected UID.
 func (k *Core) ServeConsoleSocket(path string, uid int) (net.Listener, error) {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path || uid < 0 {
-		return nil, errors.New("configuration du socket console invalide")
+		return nil, errors.New("invalid console socket configuration")
 	}
 	parent, err := openBrowserSocketDirectory(filepath.Dir(path))
 	if err != nil {
@@ -184,7 +184,7 @@ func (k *Core) ServeConsoleSocket(path string, uid int) (net.Listener, error) {
 	}
 	if st, err := os.Lstat(path); err == nil {
 		if st.Mode()&os.ModeSocket == 0 {
-			return nil, errors.New("le chemin du socket contient déjà un fichier")
+			return nil, errors.New("the socket path already contains a file")
 		}
 		if err := os.Remove(path); err != nil {
 			return nil, err
@@ -201,7 +201,7 @@ func (k *Core) ServeConsoleSocket(path string, uid int) (net.Listener, error) {
 	after, err := os.Lstat(filepath.Dir(path))
 	if err != nil || !os.SameFile(original, after) {
 		l.Close()
-		return nil, errors.New("dossier du socket console remplacé")
+		return nil, errors.New("console socket directory replaced")
 	}
 	if err := os.Chmod(path, 0o600); err != nil {
 		l.Close()
@@ -220,8 +220,8 @@ func (k *Core) ServeConsoleSocket(path string, uid int) (net.Listener, error) {
 				defer c.Close()
 				peerUID, peerPID, ok := peerCred(conn)
 				if !ok || peerUID != uid {
-					k.E.Audit.Record(audit.Event{Result: "console-denied", Reason: "uid refusé", Peer: peerString(peerUID, peerPID, ok)})
-					writeConsoleHTTPError(conn, http.StatusForbidden, "pair non autorisé")
+					k.E.Audit.Record(audit.Event{Result: "console-denied", Reason: "uid refused", Peer: peerString(peerUID, peerPID, ok)})
+					writeConsoleHTTPError(conn, http.StatusForbidden, "peer not authorized")
 					return
 				}
 				serveConsoleConn(k, conn, handler, peerUID, peerPID)
@@ -259,7 +259,7 @@ func serveConsoleConn(k *Core, conn net.Conn, handler http.Handler, uid, pid int
 		k.E.Audit.Record(audit.Event{Result: "console-denied", Reason: cleanText(req.Method+" "+req.URL.Path, 200), Peer: peer})
 		rec.Header().Set("Content-Type", "application/json")
 		rec.WriteHeader(http.StatusNotFound)
-		_ = json.NewEncoder(rec).Encode(map[string]string{"error": "route inconnue"})
+		_ = json.NewEncoder(rec).Encode(map[string]string{"error": "unknown route"})
 	} else {
 		k.E.Audit.Record(audit.Event{Result: "console", Reason: cleanText(req.Method+" "+req.URL.Path, 200), Peer: peer})
 		handler.ServeHTTP(rec, req)

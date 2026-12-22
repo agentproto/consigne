@@ -7,9 +7,9 @@ import (
 	"math/bits"
 )
 
-// sha1Hex calcule SHA-1 de la concaténation des morceaux. Le message (qui contient les secrets OVH), son bourrage et
-// l'échéancier W vivent dans des tampons secmem, effacés à la fin ; seul le condensé (public) sort. SHA-1 est imposé
-// par le protocole OVH (« $1$ ») ; ce n'est pas un choix de ce projet.
+// sha1Hex computes SHA-1 of the concatenation of the chunks. The message (which contains the OVH secrets), its padding and
+// the W schedule live in secmem buffers, wiped at the end; only the (public) digest leaves. SHA-1 is imposed
+// by the OVH protocol ("$1$"); it is not a choice of this project.
 func sha1Hex(parts ...[]byte) string {
 	n := 0
 	for _, p := range parts {

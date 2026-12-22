@@ -1,5 +1,5 @@
-// Package vault : coffre chiffré sur disque (AES-256-GCM, clé dérivée par PBKDF2-HMAC-SHA256 de la phrase de passe).
-// Le texte clair (métadonnées + valeurs) ne vit que dans des tampons secmem, effacés après usage.
+// Package vault: encrypted vault on disk (AES-256-GCM, key derived from the passphrase by PBKDF2-HMAC-SHA256).
+// The plaintext (metadata + values) only lives in secmem buffers, wiped after use.
 package vault
 
 import (
@@ -23,7 +23,7 @@ const (
 	magic      = "SBV1"
 )
 
-var ErrBadPassphrase = errors.New("coffre : phrase de passe incorrecte ou fichier altéré")
+var ErrBadPassphrase = errors.New("vault: wrong passphrase or altered file")
 
 type header struct {
 	V     int    `json:"v"`
@@ -34,19 +34,19 @@ type header struct {
 	CT    string `json:"ct"`
 }
 
-// Meta : partie non secrète du contenu.
+// Meta: non-secret part of the content.
 type Meta struct {
 	Secrets   []model.SecretMeta `json:"secrets"`
 	CACertPEM string             `json:"ca_cert_pem,omitempty"`
-	FakeKey   string             `json:"fake_key,omitempty"` // clé HMAC de dérivation des faux jetons (non secrète pour l'agent : elle ne révèle pas les vraies valeurs)
+	FakeKey   string             `json:"fake_key,omitempty"` // HMAC key for deriving fake tokens (not secret for the agent: it does not reveal the real values)
 }
 
-// Content : contenu déchiffré. Les valeurs sont dans des tampons secmem.
+// Content: decrypted content. Values are in secmem buffers.
 type Content struct {
 	Meta    Meta
-	Values  map[string]*secmem.Buf // nom -> valeur
-	CAKey   *secmem.Buf            // clé privée de l'AC (PKCS#8)
-	SealKey *secmem.Buf            // clé privée X25519 de scellement (PKCS#8) : reçoit les secrets scellés
+	Values  map[string]*secmem.Buf // name -> value
+	CAKey   *secmem.Buf            // CA private key (PKCS#8)
+	SealKey *secmem.Buf            // X25519 sealing private key (PKCS#8): receives sealed secrets
 }
 
 func (c *Content) Wipe() {
@@ -58,7 +58,7 @@ func (c *Content) Wipe() {
 	c.Values, c.CAKey, c.SealKey = nil, nil, nil
 }
 
-// Vault : fichier + clé maîtresse (en mémoire protégée tant que déverrouillé).
+// Vault: file + master key (in protected memory while unlocked).
 type Vault struct {
 	Path string
 	key  *secmem.Buf
@@ -68,11 +68,11 @@ type Vault struct {
 
 func (v *Vault) Unlocked() bool { return v.key != nil }
 
-// Lock efface la clé maîtresse.
+// Lock wipes the master key.
 func (v *Vault) Lock() { v.key.Wipe(); v.key = nil }
 
 func derive(pass []byte, salt []byte, iter int) (*secmem.Buf, error) {
-	k, err := pbkdf2.Key(sha256.New, string(pass), salt, iter, 32) // la phrase est copiée en chaîne par l'API standard
+	k, err := pbkdf2.Key(sha256.New, string(pass), salt, iter, 32) // the passphrase is copied into a string by the standard API
 	if err != nil {
 		return nil, err
 	}
@@ -81,10 +81,10 @@ func derive(pass []byte, salt []byte, iter int) (*secmem.Buf, error) {
 	return b, nil
 }
 
-// Create initialise un nouveau coffre vide.
+// Create initializes a new empty vault.
 func Create(path string, pass []byte, meta Meta) (*Vault, error) {
 	if _, err := os.Stat(path); err == nil {
-		return nil, errors.New("le coffre existe déjà : " + path)
+		return nil, errors.New("the vault already exists: " + path)
 	}
 	salt := make([]byte, 16)
 	rand.Read(salt)
@@ -101,7 +101,7 @@ func Create(path string, pass []byte, meta Meta) (*Vault, error) {
 	return v, nil
 }
 
-// Open déchiffre le coffre avec la phrase de passe.
+// Open decrypts the vault with the passphrase.
 func Open(path string, pass []byte) (*Vault, *Content, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -109,7 +109,7 @@ func Open(path string, pass []byte) (*Vault, *Content, error) {
 	}
 	var h header
 	if err := json.Unmarshal(raw, &h); err != nil || h.V != 1 {
-		return nil, nil, errors.New("coffre : format inconnu")
+		return nil, nil, errors.New("vault: unknown format")
 	}
 	salt, _ := base64.StdEncoding.DecodeString(h.Salt)
 	nonce, _ := base64.StdEncoding.DecodeString(h.Nonce)
@@ -149,7 +149,7 @@ func newGCM(k []byte) (cipher.AEAD, error) {
 }
 func aad(h header) []byte { return []byte(magic + "|" + h.KDF + "|" + h.Salt) }
 
-// Plaintext : [4 o longueur méta][méta JSON][4 o nb blobs]{[2 o long nom][nom][4 o long][octets]}
+// Plaintext: [4 B meta length][JSON meta][4 B blob count]{[2 B name length][name][4 B length][bytes]}
 func encodePlain(c *Content) (*secmem.Buf, error) {
 	meta, err := json.Marshal(c.Meta)
 	if err != nil {
@@ -189,7 +189,7 @@ func encodePlain(c *Content) (*secmem.Buf, error) {
 }
 
 func decodePlain(p []byte) (*Content, error) {
-	bad := errors.New("coffre : contenu corrompu")
+	bad := errors.New("vault: corrupted content")
 	if len(p) < 8 {
 		return nil, bad
 	}
@@ -233,10 +233,10 @@ func decodePlain(p []byte) (*Content, error) {
 	return c, nil
 }
 
-// Save rechiffre tout le contenu (nonce neuf à chaque écriture) et remplace le fichier de façon atomique (0600).
+// Save re-encrypts the whole content (fresh nonce on every write) and replaces the file atomically (0600).
 func (v *Vault) Save(c *Content) error {
 	if v.key == nil {
-		return errors.New("coffre verrouillé")
+		return errors.New("vault locked")
 	}
 	plain, err := encodePlain(c)
 	if err != nil {

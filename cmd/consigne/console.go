@@ -16,7 +16,7 @@ import (
 
 func consoleCmd(args []string) {
 	if len(args) == 0 {
-		die(errors.New("console : sous-commande requise (list|log|status)"))
+		die(errors.New("console: subcommand required (list|log|status)"))
 	}
 	sub := args[0]
 	rest := args[1:]
@@ -26,12 +26,12 @@ func consoleCmd(args []string) {
 		sock = os.Getenv("CONSIGNE_CONSOLE_SOCK")
 	}
 	if sock == "" {
-		die(errors.New("socket console requis (--console-sock ou CONSIGNE_CONSOLE_SOCK)"))
+		die(errors.New("console socket required (--console-sock or CONSIGNE_CONSOLE_SOCK)"))
 	}
 	switch sub {
 	case "list", "status", "log":
 	default:
-		die(fmt.Errorf("console : sous-commande inconnue %q (list|log|status)", sub))
+		die(fmt.Errorf("console: unknown subcommand %q (list|log|status)", sub))
 	}
 	path := ""
 	switch sub {
@@ -82,11 +82,11 @@ func consoleCmd(args []string) {
 			fmt.Println(string(b))
 			return
 		}
-		state := "DÉVERROUILLÉ"
+		state := "UNLOCKED"
 		if st.Locked {
-			state = "VERROUILLÉ"
+			state = "LOCKED"
 		}
-		fmt.Printf("coffre : %s\nversion : %s\npasskeys : %d\n", state, st.Version, len(st.Passkeys))
+		fmt.Printf("vault: %s\nversion: %s\npasskeys: %d\n", state, st.Version, len(st.Passkeys))
 	case "list":
 		var items []map[string]any
 		if json.Unmarshal(b, &items) != nil {
@@ -94,7 +94,7 @@ func consoleCmd(args []string) {
 			return
 		}
 		if len(items) == 0 {
-			fmt.Println("aucun secret")
+			fmt.Println("no secret")
 			return
 		}
 		for _, it := range items {
@@ -103,7 +103,7 @@ func consoleCmd(args []string) {
 				fmt.Printf("  note=%q", n)
 			}
 			if lu, _ := it["last_used"].(string); lu != "" {
-				fmt.Printf("  dernière utilisation=%s", lu)
+				fmt.Printf("  last use=%s", lu)
 			}
 			fmt.Println()
 		}
@@ -117,9 +117,9 @@ func consoleCmd(args []string) {
 			return
 		}
 		if ok, _ := resp.Chain["ok"].(bool); ok {
-			fmt.Println("chaîne : intacte")
+			fmt.Println("chain: intact")
 		} else {
-			fmt.Printf("chaîne : altérée (après %v lignes)\n", resp.Chain["altered_after"])
+			fmt.Printf("chain: altered (after %v lines)\n", resp.Chain["altered_after"])
 		}
 		for _, l := range resp.Lines {
 			fmt.Println(string(l))
@@ -135,7 +135,7 @@ func consoleCall(sock, path string) ([]byte, error) {
 	}}}
 	resp, err := client.Get("http://console" + path)
 	if err != nil {
-		return nil, fmt.Errorf("socket console injoignable (%s) : %w", sock, err)
+		return nil, fmt.Errorf("console socket unreachable (%s): %w", sock, err)
 	}
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))

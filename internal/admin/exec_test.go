@@ -30,40 +30,40 @@ func TestExec(t *testing.T) {
 		t.Fatal(err)
 	}
 	argv := []string{echo, "hello", "{acct/pwd}"}
-	// sans liste blanche : refus + journal
-	if _, err := k.Exec(ExecReq{Secrets: []string{"acct/pwd"}, Argv: argv}); err == nil || !strings.Contains(err.Error(), "liste blanche") {
-		t.Fatalf("exec sans liste blanche : %v", err)
+	// without allowlist: refusal + log
+	if _, err := k.Exec(ExecReq{Secrets: []string{"acct/pwd"}, Argv: argv}); err == nil || !strings.Contains(err.Error(), "allowlist") {
+		t.Fatalf("exec without allowlist: %v", err)
 	}
 	if !strings.Contains(logBuf.String(), "exec-denied") {
-		t.Fatal("refus non journalisé")
+		t.Fatal("refusal not logged")
 	}
-	// liste blanche avec préfixe d'arguments
+	// allowlist with argument prefix
 	r.ExecAllow = []string{echo + ":hello"}
 	if _, err := k.UpdateRule("acct/pwd", r, true); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := k.Exec(ExecReq{Secrets: []string{"acct/pwd"}, Argv: []string{echo, "bye", "{acct/pwd}"}}); err == nil {
-		t.Fatal("préfixe d'arguments non respecté")
+		t.Fatal("argument prefix not respected")
 	}
 	if _, err := k.Exec(ExecReq{Secrets: []string{"acct/pwd"}, Argv: []string{"/bin/ls", "hello", "{acct/pwd}"}}); err == nil {
-		t.Fatal("autre commande acceptée")
+		t.Fatal("other command accepted")
 	}
 	if _, err := k.Exec(ExecReq{Secrets: []string{"acct/pwd"}, Argv: []string{echo, "hello"}}); err == nil {
-		t.Fatal("secret déclaré mais absent des arguments")
+		t.Fatal("secret declared but absent from the arguments")
 	}
 	if _, err := k.Exec(ExecReq{Secrets: []string{"acct/pwd"}, Argv: []string{"./echo", "hello", "{acct/pwd}"}}); err == nil {
-		t.Fatal("chemin relatif accepté")
+		t.Fatal("relative path accepted")
 	}
 	resp, err := k.Exec(ExecReq{Secrets: []string{"acct/pwd"}, Argv: argv})
 	if err != nil || resp.ExitCode != 0 {
 		t.Fatalf("%+v %v", resp, err)
 	}
 	if strings.Contains(resp.Stdout, "Tr0ub4dor") || !strings.Contains(resp.Stdout, "hello ***") {
-		t.Fatalf("sortie non filtrée : %q", resp.Stdout)
+		t.Fatalf("output not filtered: %q", resp.Stdout)
 	}
 	log := logBuf.String()
-	if !strings.Contains(log, `"result":"exec"`) || !strings.Contains(log, "{acct/pwd}") || !strings.Contains(log, "(sortie 0)") || strings.Contains(log, "Tr0ub4dor") {
-		t.Fatalf("journal : %s", log)
+	if !strings.Contains(log, `"result":"exec"`) || !strings.Contains(log, "{acct/pwd}") || !strings.Contains(log, "(exit 0)") || strings.Contains(log, "Tr0ub4dor") {
+		t.Fatalf("log: %s", log)
 	}
 }
 
@@ -75,25 +75,25 @@ func TestExecStdinAndExit(t *testing.T) {
 	k := newCore(t)
 	r := rule0
 	r.ExecAllow = []string{cat}
-	if _, err := k.AddOpts("s", []byte("valeur-secrete-stdin"), r, AddOpts{}); err != nil {
+	if _, err := k.AddOpts("s", []byte("secret-value-stdin"), r, AddOpts{}); err != nil {
 		t.Fatal(err)
 	}
 	resp, err := k.Exec(ExecReq{StdinSecret: "s", Argv: []string{cat}})
-	if err != nil || resp.ExitCode != 0 || strings.Contains(resp.Stdout, "secrete") || resp.Stdout != "***" {
+	if err != nil || resp.ExitCode != 0 || strings.Contains(resp.Stdout, "secret-value") || resp.Stdout != "***" {
 		t.Fatalf("%+v %v", resp, err)
 	}
 	resp, err = k.Exec(ExecReq{StdinSecret: "s", Argv: []string{cat, "/nonexistent-file-xyz"}})
 	if err != nil || resp.ExitCode == 0 {
-		t.Fatalf("code de sortie non renvoyé : %+v %v", resp, err)
+		t.Fatalf("exit code not returned: %+v %v", resp, err)
 	}
 	if _, err := k.Exec(ExecReq{Secrets: []string{"nope"}, Argv: []string{cat, "{nope}"}}); err == nil {
-		t.Fatal("secret inconnu")
+		t.Fatal("unknown secret")
 	}
 	if _, err := k.AddOpts("agg", []byte("AKIA0123456789ABCDEF:secretsecretsecret1234"), model.Rule{AllowedOrigins: []string{"https://*.amazonaws.com"}, Methods: []string{"GET"}, MaxOccurrences: 1, ExecAllow: []string{cat}}, AddOpts{Profile: "aws"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := k.Exec(ExecReq{StdinSecret: "agg", Argv: []string{cat}}); err == nil {
-		t.Fatal("secret composé accepté")
+		t.Fatal("composite secret accepted")
 	}
 }
 
@@ -109,7 +109,7 @@ func TestRuleExtrasValidated(t *testing.T) {
 		rr := rule0
 		r(&rr)
 		if _, err := k.AddOpts("x", []byte("12345678"), rr, AddOpts{}); err == nil {
-			t.Errorf("règle acceptée : %+v", rr)
+			t.Errorf("rule accepted: %+v", rr)
 		}
 	}
 }
@@ -119,22 +119,22 @@ func TestExecArgvOptInShortAndPin(t *testing.T) {
 	k := newCore(t)
 	r := rule0
 	r.ExecAllow = []string{echo + ":hi"} // ExecArgv absent
-	if _, err := k.AddOpts("s1", []byte("valeur-assez-longue"), r, AddOpts{}); err != nil {
+	if _, err := k.AddOpts("s1", []byte("long-enough-value"), r, AddOpts{}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := k.Exec(ExecReq{Secrets: []string{"s1"}, Argv: []string{echo, "hi", "{s1}"}}); err == nil || !strings.Contains(err.Error(), "--exec-argv") {
-		t.Fatalf("substitution en argument sans option : %v", err)
+		t.Fatalf("substitution in argument without option: %v", err)
 	}
-	// valeur courte : exec refusé (filtrage par motifs non fiable)
+	// short value: exec refused (pattern filtering not reliable)
 	rs := r
 	rs.AllowShort, rs.ExecArgv = true, true
 	if _, err := k.AddOpts("pin", []byte("1234"), rs, AddOpts{}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := k.Exec(ExecReq{Secrets: []string{"pin"}, Argv: []string{echo, "hi", "{pin}"}}); err == nil || !strings.Contains(err.Error(), "moins de 8 octets") {
-		t.Fatalf("valeur courte : %v", err)
+	if _, err := k.Exec(ExecReq{Secrets: []string{"pin"}, Argv: []string{echo, "hi", "{pin}"}}); err == nil || !strings.Contains(err.Error(), "shorter than 8 bytes") {
+		t.Fatalf("short value: %v", err)
 	}
-	// empreinte épinglée : bonne, puis mauvaise
+	// pinned fingerprint: good, then bad
 	h, err := execx.FileSHA256(realPath(echo))
 	if err != nil {
 		t.Fatal(err)
@@ -142,18 +142,18 @@ func TestExecArgvOptInShortAndPin(t *testing.T) {
 	rp := rule0
 	rp.ExecArgv = true
 	rp.ExecAllow = []string{realPath(echo) + "@sha256=" + h + ":hi"}
-	if _, err := k.AddOpts("s2", []byte("valeur-assez-longue"), rp, AddOpts{}); err != nil {
+	if _, err := k.AddOpts("s2", []byte("long-enough-value"), rp, AddOpts{}); err != nil {
 		t.Fatal(err)
 	}
 	if resp, err := k.Exec(ExecReq{Secrets: []string{"s2"}, Argv: []string{echo, "hi", "{s2}"}}); err != nil || resp.ExitCode != 0 {
-		t.Fatalf("épinglé : %v %+v", err, resp)
+		t.Fatalf("pinned: %v %+v", err, resp)
 	}
 	rp.ExecAllow = []string{realPath(echo) + "@sha256=" + strings.Repeat("0", 64) + ":hi"}
 	if _, err := k.UpdateRule("s2", rp, true); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := k.Exec(ExecReq{Secrets: []string{"s2"}, Argv: []string{echo, "hi", "{s2}"}}); err == nil || !strings.Contains(err.Error(), "empreinte") {
-		t.Fatalf("mauvaise empreinte acceptée : %v", err)
+	if _, err := k.Exec(ExecReq{Secrets: []string{"s2"}, Argv: []string{echo, "hi", "{s2}"}}); err == nil || !strings.Contains(err.Error(), "fingerprint") {
+		t.Fatalf("wrong fingerprint accepted: %v", err)
 	}
 }
 
@@ -161,18 +161,18 @@ func TestExecRefusesWritableBinary(t *testing.T) {
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "tool")
 	os.WriteFile(bin, []byte("#!/bin/sh\necho hi\n"), 0o755)
-	os.Chmod(dir, 0o777) // dossier modifiable par tous
+	os.Chmod(dir, 0o777) // directory writable by everyone
 	k := newCore(t)
 	r := rule0
 	r.ExecArgv = true
 	r.ExecAllow = []string{bin + ":hi"}
-	if _, err := k.AddOpts("s3", []byte("valeur-assez-longue"), r, AddOpts{}); err != nil {
+	if _, err := k.AddOpts("s3", []byte("long-enough-value"), r, AddOpts{}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := k.Exec(ExecReq{Secrets: []string{"s3"}, Argv: []string{bin, "hi", "{s3}"}}); err == nil || !strings.Contains(err.Error(), "non sûr") {
-		t.Fatalf("binaire dans un dossier modifiable accepté : %v", err)
+	if _, err := k.Exec(ExecReq{Secrets: []string{"s3"}, Argv: []string{bin, "hi", "{s3}"}}); err == nil || !strings.Contains(err.Error(), "unsafe") {
+		t.Fatalf("binary in a writable directory accepted: %v", err)
 	}
-	os.Chmod(dir, 0o755) // propriétaire courant, non modifiable par d'autres : accepté
+	os.Chmod(dir, 0o755) // current owner, not writable by others: accepted
 	if resp, err := k.Exec(ExecReq{Secrets: []string{"s3"}, Argv: []string{bin, "hi", "{s3}"}}); err != nil || resp.ExitCode != 0 {
 		t.Fatalf("%v %+v", err, resp)
 	}
@@ -182,7 +182,7 @@ func TestUpdateRuleWidening(t *testing.T) {
 	k := newCore(t)
 	r := rule0
 	r.PathPrefixes = []string{"/v1/"}
-	if _, err := k.AddOpts("w", []byte("valeur-assez-longue"), r, AddOpts{}); err != nil {
+	if _, err := k.AddOpts("w", []byte("long-enough-value"), r, AddOpts{}); err != nil {
 		t.Fatal(err)
 	}
 	wide := []func(*model.Rule){
@@ -200,26 +200,26 @@ func TestUpdateRuleWidening(t *testing.T) {
 	for i, f := range wide {
 		nr := r
 		f(&nr)
-		if _, err := k.UpdateRule("w", nr, false); err == nil || !strings.Contains(err.Error(), "ÉLARGIT") {
-			t.Errorf("élargissement %d accepté sans --widen : %v", i, err)
+		if _, err := k.UpdateRule("w", nr, false); err == nil || !strings.Contains(err.Error(), "WIDENS") {
+			t.Errorf("widening %d accepted without --widen: %v", i, err)
 		}
 	}
-	// rétrécissement : libre
+	// narrowing: free
 	nr := r
 	nr.PathPrefixes = []string{"/v1/models/"}
 	if _, err := k.UpdateRule("w", nr, false); err != nil {
-		t.Fatalf("rétrécissement refusé : %v", err)
+		t.Fatalf("narrowing refused: %v", err)
 	}
 	if strings.Contains(logBuf.String(), "rule-widen") {
-		t.Fatal("rétrécissement journalisé comme élargissement")
+		t.Fatal("narrowing logged as widening")
 	}
-	// élargissement confirmé : journalisé avec le détail
-	nr.AllowedOrigins = []string{"https://api.example.com", "https://autre.example.com"}
+	// confirmed widening: logged with the detail
+	nr.AllowedOrigins = []string{"https://api.example.com", "https://other.example.com"}
 	if _, err := k.UpdateRule("w", nr, true); err != nil {
 		t.Fatal(err)
 	}
-	if lg := logBuf.String(); !strings.Contains(lg, `"result":"rule-widen"`) || !strings.Contains(lg, "origines +https://autre.example.com") {
-		t.Fatalf("journal : %s", lg)
+	if lg := logBuf.String(); !strings.Contains(lg, `"result":"rule-widen"`) || !strings.Contains(lg, "origins +https://other.example.com") {
+		t.Fatalf("log: %s", lg)
 	}
 }
 
@@ -228,24 +228,24 @@ func TestRemoveDeniesPendingAndRenameBlocksRace(t *testing.T) {
 	if _, err := k.AddOpts("a", []byte("0123456789abcdef"), rule0, AddOpts{}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := k.CreateRequest("a", []string{"POST"}, nil, "besoin", "t"); err != nil {
+	if _, err := k.CreateRequest("a", []string{"POST"}, nil, "need", "t"); err != nil {
 		t.Fatal(err)
 	}
 	if err := k.Remove("a"); err != nil {
 		t.Fatal(err)
 	}
 	if rs := k.ListRequests("pending"); len(rs) != 0 {
-		t.Fatalf("demande en attente conservée après suppression : %+v", rs)
+		t.Fatalf("pending request kept after deletion: %+v", rs)
 	}
-	// un nouveau secret du même nom ne reçoit pas l'ancienne demande
+	// a new secret of the same name does not receive the old request
 	if _, err := k.AddOpts("a", []byte("fedcba9876543210"), rule0, AddOpts{}); err != nil {
 		t.Fatal(err)
 	}
 	if rs := k.ListRequests("pending"); len(rs) != 0 {
-		t.Fatal("ancienne demande rattachée au nouveau secret")
+		t.Fatal("old request attached to the new secret")
 	}
-	// une demande sur un nom qui n'existe plus est refusée
+	// a request on a name that no longer exists is refused
 	if _, err := k.CreateRequest("gone", []string{"POST"}, nil, "x", "t"); err == nil {
-		t.Fatal("demande sur secret inexistant acceptée")
+		t.Fatal("request on a nonexistent secret accepted")
 	}
 }

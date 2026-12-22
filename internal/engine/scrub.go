@@ -5,13 +5,13 @@ import (
 	"io"
 )
 
-// scrubReader masque les valeurs connues dans un flux, sans le mettre en tampon complet :
-// il retient seulement la queue (taille du plus long motif - 1) pour attraper une valeur coupée entre deux lectures.
+// scrubReader masks the known values in a stream, without buffering it entirely:
+// it only retains the tail (size of the longest pattern - 1) to catch a value split between two reads.
 type scrubReader struct {
 	src     io.Reader
 	pats    [][]byte
 	keep    int
-	pending []byte // données traitées prêtes à sortir
+	pending []byte // processed data ready to go out
 	carry   []byte // queue retenue
 	eof     bool
 	repl    []byte
@@ -55,7 +55,7 @@ func (s *scrubReader) Read(p []byte) (int, error) {
 				if len(data) == 0 {
 					return 0, err
 				}
-				// on rend d'abord les octets traités, l'erreur au tour suivant
+				// we return the processed bytes first, the error on the next turn
 				s.eof = false
 				s.src = errReader{err}
 			}

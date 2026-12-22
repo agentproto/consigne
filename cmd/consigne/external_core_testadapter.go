@@ -11,8 +11,8 @@ import (
 	"path/filepath"
 )
 
-// startExternalCore : si BROKER_STATE_DIR est fixé, le moteur d'essai est aussi piloté par le vrai plan d'administration
-// (admin.sock + agent.sock, coffre déverrouillé par BROKER_PASS_FILE), comme en production. Sans la variable : inchangé.
+// startExternalCore: if BROKER_STATE_DIR is set, the test engine is also driven by the real administration plane
+// (admin.sock + agent.sock, vault unlocked by BROKER_PASS_FILE), as in production. Without the variable: unchanged.
 func startExternalCore(e *engine.Engine, port string) {
 	dir := os.Getenv("BROKER_STATE_DIR")
 	if dir == "" {
@@ -20,7 +20,7 @@ func startExternalCore(e *engine.Engine, port string) {
 	}
 	pf, err := os.ReadFile(os.Getenv("BROKER_PASS_FILE"))
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "BROKER_PASS_FILE illisible:", err)
+		fmt.Fprintln(os.Stderr, "BROKER_PASS_FILE unreadable:", err)
 		os.Exit(1)
 	}
 	pass := bytes.TrimRight(pf, "\r\n")

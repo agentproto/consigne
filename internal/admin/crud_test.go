@@ -17,12 +17,12 @@ import (
 func TestNameRe(t *testing.T) {
 	for _, n := range []string{"a", "stripe/acme/test", "google/alice@example.com", "my_key-1", "a.b/c+d"} {
 		if !nameRe(n) {
-			t.Errorf("%q refusé", n)
+			t.Errorf("%q refused", n)
 		}
 	}
 	for _, n := range []string{"", "/a", "a/", "a//b", "a/../b", "..", ".", "a b", "a?b", "a\\b", "a%2Fb", "a~b", "é", strings.Repeat("a", 129)} {
 		if nameRe(n) {
-			t.Errorf("%q accepté", n)
+			t.Errorf("%q accepted", n)
 		}
 	}
 	if RouteKey("Stripe/Acme/Test") != "stripe~acme~test" {
@@ -36,7 +36,7 @@ func newCore(t *testing.T) *Core {
 	logBuf.Reset()
 	t.Helper()
 	dir := t.TempDir()
-	pass := []byte("passphrase de test 123")
+	pass := []byte("test passphrase 123")
 	if err := Init(dir, pass); err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +64,7 @@ func TestUpdateRuleAndRotate(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got := k.ListPrefix("stripe/"); len(got) != 1 || len(k.ListPrefix("google/")) != 0 {
-		t.Fatalf("préfixe : %+v", got)
+		t.Fatalf("prefix: %+v", got)
 	}
 	nr := rule0
 	nr.Methods = nil
@@ -74,31 +74,31 @@ func TestUpdateRuleAndRotate(t *testing.T) {
 		t.Fatalf("%+v %v", um, err)
 	}
 	if _, ok := k.E.Route(RouteKey("stripe/acme/test")); !ok {
-		t.Fatal("route de relais absente")
+		t.Fatal("relay route missing")
 	}
 	bad := nr
 	bad.AllowedOrigins = []string{"https://*"}
 	if _, err := k.UpdateRule("stripe/acme/test", bad, true); err == nil {
-		t.Fatal("joker dangereux accepté")
+		t.Fatal("dangerous wildcard accepted")
 	}
 	if _, err := k.UpdateRule("nope", nr, true); err == nil {
-		t.Fatal("secret inconnu")
+		t.Fatal("unknown secret")
 	}
 	rm, err := k.Rotate("stripe/acme/test", []byte("sk_test_ffffffffffffffff"))
 	if err != nil || rm.Fake != m.Fake || rm.EnvVar != "STRIPE_API_KEY" || rm.Rule.AllowedOrigins[0] != "https://api2.example.com" || len(rm.Rule.Methods) != 0 {
 		t.Fatalf("%+v %v", rm, err)
 	}
 	if string(k.c.Values["stripe/acme/test"].Bytes()) != "sk_test_ffffffffffffffff" {
-		t.Fatal("valeur non remplacée")
+		t.Fatal("value not replaced")
 	}
-	if _, err := k.Rotate("stripe/acme/test", []byte("court")); err == nil {
-		t.Fatal("valeur courte acceptée")
+	if _, err := k.Rotate("stripe/acme/test", []byte("short")); err == nil {
+		t.Fatal("short value accepted")
 	}
 	if _, err := k.Rotate("nope", []byte("sk_test_ffffffffffffffff")); err == nil {
-		t.Fatal("secret inconnu")
+		t.Fatal("unknown secret")
 	}
 	if len(k.List()) != 1 {
-		t.Fatal("rotation ne doit pas dupliquer")
+		t.Fatal("rotation must not duplicate")
 	}
 }
 
@@ -127,7 +127,7 @@ func TestRotateSigned(t *testing.T) {
 		t.Fatalf("%+v %v", rm, err)
 	}
 	if _, err := k.Rotate("aws/acme/prod", []byte("onlyonepartvalue1")); err == nil {
-		t.Fatal("nombre de parties incorrect accepté")
+		t.Fatal("incorrect number of parts accepted")
 	}
 }
 
@@ -140,78 +140,78 @@ func TestRename(t *testing.T) {
 	if _, err := k.AddOpts("other", []byte("0123456789abcdef"), rule0, AddOpts{}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := k.CreateRequest("google/alice@example.com/password", []string{"POST"}, nil, "besoin", "test"); err != nil {
+	if _, err := k.CreateRequest("google/alice@example.com/password", []string{"POST"}, nil, "need", "test"); err != nil {
 		t.Fatal(err)
 	}
-	if err := k.Rename("google/alice@example.com/password", "other"); err == nil || !strings.Contains(err.Error(), "existe") {
-		t.Fatalf("écrasement : %v", err)
+	if err := k.Rename("google/alice@example.com/password", "other"); err == nil || !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("overwrite: %v", err)
 	}
 	for _, bad := range []string{"", "/x", "a/../b", "a\x00b", "a\nb"} {
 		if err := k.Rename("other", bad); err == nil {
-			t.Errorf("%q accepté", bad)
+			t.Errorf("%q accepted", bad)
 		}
 	}
 	if err := k.Rename("nope", "x1"); err == nil {
-		t.Fatal("source inconnue")
+		t.Fatal("unknown source")
 	}
 	if err := k.Rename("google/alice@example.com/password", "google/alice@example.com/main"); err != nil {
 		t.Fatal(err)
 	}
 	if len(k.ListPrefix("google/alice@example.com/password")) != 0 {
-		t.Fatal("ancien nom présent")
+		t.Fatal("old name present")
 	}
 	got := k.ListPrefix("google/")
 	if len(got) != 1 || got[0].Name != "google/alice@example.com/main" || got[0].Fake != m.Fake || got[0].EnvVar != "GOOGLE_PASSWORD" || got[0].Rule.AllowedOrigins[0] != rule0.AllowedOrigins[0] {
 		t.Fatalf("%+v", got)
 	}
 	if string(k.c.Values["google/alice@example.com/main"].Bytes()) != "correct horse battery" || k.c.Values["google/alice@example.com/password"] != nil {
-		t.Fatal("valeur non déplacée")
+		t.Fatal("value not moved")
 	}
 	if _, ok := k.E.Route(RouteKey("google/alice@example.com/main")); !ok {
 		t.Fatal("route")
 	}
 	if rs := k.ListRequests("pending"); len(rs) != 1 || rs[0].Secret != "google/alice@example.com/main" {
-		t.Fatalf("demande : %+v", rs)
+		t.Fatalf("request: %+v", rs)
 	}
-	if lg := logBuf.String(); !strings.Contains(lg, "renommé") {
-		t.Fatalf("journal : %s", lg)
+	if lg := logBuf.String(); !strings.Contains(lg, "renamed") {
+		t.Fatalf("log: %s", lg)
 	}
 	if _, err := k.AddOpts("tiny", []byte("1234567"), rule0, AddOpts{}); err == nil {
-		t.Fatal("valeur de 7 octets acceptée (minimum 8)")
+		t.Fatal("7-byte value accepted (minimum 8)")
 	}
 }
 
 func TestAllowShort(t *testing.T) {
 	k := newCore(t)
 	if _, err := k.AddOpts("pin", []byte("1234"), rule0, AddOpts{}); err == nil || !strings.Contains(err.Error(), "--allow-short") {
-		t.Fatalf("valeur courte acceptée sans option : %v", err)
+		t.Fatalf("short value accepted without option: %v", err)
 	}
 	if _, err := k.AddOpts("pin", []byte("1234567"), rule0, AddOpts{}); err == nil {
-		t.Fatal("7 octets acceptés sans option")
+		t.Fatal("7 bytes accepted without option")
 	}
 	if _, err := k.AddOpts("pin", []byte("12345678"), rule0, AddOpts{}); err != nil {
-		t.Fatalf("8 octets refusés : %v", err)
+		t.Fatalf("8 bytes refused: %v", err)
 	}
 	r := rule0
 	r.AllowShort = true
 	if _, err := k.AddOpts("pin2", nil, r, AddOpts{}); err == nil {
-		t.Fatal("valeur vide acceptée")
+		t.Fatal("empty value accepted")
 	}
 	m, err := k.AddOpts("pin2", []byte("1234"), r, AddOpts{})
 	if err != nil || !m.Rule.AllowShort {
 		t.Fatalf("%+v %v", m, err)
 	}
 	if got := k.ListPrefix("pin2"); len(got) != 1 || !got[0].Rule.AllowShort {
-		t.Fatal("règle non visible dans list")
+		t.Fatal("rule not visible in list")
 	}
 	if !strings.Contains(logBuf.String(), "--allow-short") {
-		t.Fatalf("pas de trace au journal : %s", logBuf.String())
+		t.Fatalf("no trace in the log: %s", logBuf.String())
 	}
 	if _, err := k.Rotate("pin2", []byte("98765")); err != nil {
-		t.Fatalf("rotation courte refusée : %v", err)
+		t.Fatalf("short rotation refused: %v", err)
 	}
 	if _, err := k.Rotate("pin", []byte("123")); err == nil {
-		t.Fatal("rotation courte acceptée sans option")
+		t.Fatal("short rotation accepted without option")
 	}
 	// retirer l'option
 	nr := r
@@ -220,6 +220,6 @@ func TestAllowShort(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := k.Rotate("pin2", []byte("12")); err == nil {
-		t.Fatal("option retirée mais valeur courte acceptée")
+		t.Fatal("option removed but short value accepted")
 	}
 }

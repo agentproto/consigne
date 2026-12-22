@@ -10,13 +10,13 @@ import (
 	"strings"
 )
 
-// AWSAuth : champs de l'en-tête Authorization « AWS4-HMAC-SHA256 Credential=AKID/date/region/service/aws4_request, SignedHeaders=…, Signature=… ».
+// AWSAuth: fields of the Authorization header "AWS4-HMAC-SHA256 Credential=AKID/date/region/service/aws4_request, SignedHeaders=…, Signature=…".
 type AWSAuth struct {
 	AccessKeyID, Date, Region, Service string
 	SignedHeaders                      []string // minuscules
 }
 
-// ParseAWSAuth lit l'en-tête Authorization d'une requête signée en SigV4.
+// ParseAWSAuth reads the Authorization header of a SigV4-signed request.
 func ParseAWSAuth(v string) (AWSAuth, bool) {
 	var a AWSAuth
 	rest, ok := strings.CutPrefix(v, "AWS4-HMAC-SHA256 ")
@@ -47,23 +47,23 @@ func ParseAWSAuth(v string) (AWSAuth, bool) {
 	return a, true
 }
 
-// AWSIn : la requête telle qu'elle partira sur le fil.
+// AWSIn: the request as it will go out on the wire.
 type AWSIn struct {
-	Method, Path, RawQuery string      // chemin déjà encodé tel que sur le fil ; requête brute (sans « ? »)
-	Host                   string      // valeur exacte de l'en-tête Host envoyé
-	Header                 http.Header // en-têtes envoyés (sans Host)
-	ContentLength          int         // longueur du corps (pour un éventuel content-length signé)
+	Method, Path, RawQuery string      // path already encoded as on the wire; raw query (without "?")
+	Host                   string      // exact value of the Host header sent
+	Header                 http.Header // headers sent (without Host)
+	ContentLength          int         // body length (for a possible signed content-length)
 	AmzDate                string      // 20150830T123600Z
-	Auth                   AWSAuth     // portée et en-têtes signés choisis par le client
-	PayloadHash            string      // hex SHA-256 du corps, ou UNSIGNED-PAYLOAD
-	Secret                 []byte      // clé secrète d'accès réelle (tampon secmem)
-	Token                  []byte      // jeton de session réel (secmem) ou nil : valeur de x-amz-security-token
+	Auth                   AWSAuth     // scope and signed headers chosen by the client
+	PayloadHash            string      // SHA-256 hex of the body, or UNSIGNED-PAYLOAD
+	Secret                 []byte      // real secret access key (secmem buffer)
+	Token                  []byte      // real session token (secmem) or nil: value of x-amz-security-token
 }
 
-// AWSSign calcule la signature SigV4 (hex) et la liste des en-têtes signés (x-amz-security-token ajouté si Token est fourni).
+// AWSSign computes the SigV4 signature (hex) and the list of signed headers (x-amz-security-token added if Token is supplied).
 func AWSSign(in AWSIn) (signature, signedHeaders string, err error) {
 	if len(in.AmzDate) != 16 || in.AmzDate[8] != 'T' || in.AmzDate[:8] != in.Auth.Date {
-		return "", "", errors.New("X-Amz-Date incohérent avec la portée")
+		return "", "", errors.New("X-Amz-Date inconsistent with the scope")
 	}
 	names := append([]string(nil), in.Auth.SignedHeaders...)
 	if in.Token != nil && !hasStr(names, "x-amz-security-token") {
@@ -71,7 +71,7 @@ func AWSSign(in AWSIn) (signature, signedHeaders string, err error) {
 	}
 	sort.Strings(names)
 	if !hasStr(names, "host") {
-		return "", "", errors.New("host doit être signé")
+		return "", "", errors.New("host must be signed")
 	}
 	size := 1024 + len(in.Path)*3 + len(in.RawQuery)*3 + len(in.Token)
 	for _, n := range names {
@@ -116,8 +116,8 @@ func AWSSign(in AWSIn) (signature, signedHeaders string, err error) {
 	b = append(b, signedHeaders...)
 	b = append(b, '\n')
 	b = append(b, in.PayloadHash...)
-	if len(b) == 0 || &b[0] != &cr.Bytes()[0] { // dépassement : append a copié hors secmem
-		return "", "", errors.New("requête canonique trop grande")
+	if len(b) == 0 || &b[0] != &cr.Bytes()[0] { // overflow: append copied outside secmem
+		return "", "", errors.New("canonical request too large")
 	}
 	crHash := sha256.Sum256(b)
 	scope := in.Auth.Date + "/" + in.Auth.Region + "/" + in.Auth.Service + "/aws4_request"
@@ -159,7 +159,7 @@ func itoa(n int) string {
 	return string(d)
 }
 
-// trimSpaces : supprime les espaces de bord et réduit les suites d'espaces à un seul.
+// trimSpaces: removes leading/trailing spaces and collapses runs of spaces into one.
 func trimSpaces(s string) string { return strings.Join(strings.Fields(s), " ") }
 
 func joinValues(v []string) string {
@@ -200,7 +200,7 @@ func pctDecode(s string) string {
 	return string(b)
 }
 
-// canonicalURI : S3 signe le chemin tel qu'envoyé ; les autres services le normalisent puis l'encodent une seconde fois.
+// canonicalURI: S3 signs the path as sent; other services normalize it then encode it a second time.
 func canonicalURI(path, service string) string {
 	if path == "" {
 		path = "/"

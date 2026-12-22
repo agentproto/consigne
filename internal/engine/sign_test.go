@@ -39,7 +39,7 @@ func rq(sess, scheme, auth, method, target string, h http.Header, body string) *
 	return &Req{Session: sess, Scheme: scheme, Authority: auth, Method: method, Target: target, Header: h, Body: []byte(body)}
 }
 
-// Chaque profil à jeton simple : origine, en-tête, méthodes et chemins exacts.
+// Each simple-token profile: exact origin, header, methods and paths.
 func TestSimpleProfilesExact(t *testing.T) {
 	const real, fk = "TEST_CANARY_SECRET_profile_0123456789", "TEST_FAKE_TOKEN_profile_012345678901"
 	type tc struct {
@@ -63,18 +63,18 @@ func TestSimpleProfilesExact(t *testing.T) {
 			t.Errorf("%s : cas nominal %+v", c.prof, d)
 		}
 		if d := e.Evaluate(rq(s, "https", c.host, c.badMeth, c.okPath, h.Clone(), "")); d.Allow {
-			t.Errorf("%s : méthode %s doit être refusée", c.prof, c.badMeth)
+			t.Errorf("%s: method %s must be refused", c.prof, c.badMeth)
 		}
 		if c.badPath != "" {
 			if d := e.Evaluate(rq(s, "https", c.host, c.okMethod, c.badPath, h.Clone(), "")); d.Allow {
-				t.Errorf("%s : chemin %s doit être refusé", c.prof, c.badPath)
+				t.Errorf("%s: path %s must be refused", c.prof, c.badPath)
 			}
 		}
 		if d := e.Evaluate(rq(s, "https", "evil.example:443", c.okMethod, c.okPath, h.Clone(), "")); d.Allow {
-			t.Errorf("%s : autre hôte doit être refusé", c.prof)
+			t.Errorf("%s: other host must be refused", c.prof)
 		}
 		if d := e.Evaluate(rq(s, "https", strings.Replace(c.host, ":443", ".evil.test:443", 1), c.okMethod, c.okPath, h.Clone(), "")); d.Allow {
-			t.Errorf("%s : suffixe d'hôte doit être refusé", c.prof)
+			t.Errorf("%s: host suffix must be refused", c.prof)
 		}
 	}
 }
@@ -82,7 +82,7 @@ func TestSimpleProfilesExact(t *testing.T) {
 func TestOriginWildcard(t *testing.T) {
 	for host, want := range map[string]bool{"s3.eu-west-3.amazonaws.com:443": true, "b.s3.amazonaws.com:443": true, "amazonaws.com:443": false, "x.amazonaws.com.evil.test:443": false, "evilamazonaws.com:443": false, "s3.amazonaws.com:8443": false} {
 		if got := OriginMatches("https://*.amazonaws.com", host); got != want {
-			t.Errorf("%s : %v, attendu %v", host, got, want)
+			t.Errorf("%s: %v, expected %v", host, got, want)
 		}
 	}
 }
@@ -95,8 +95,8 @@ func awsReq(sess, host, fakeAK, extra string) *Req {
 	return rq(sess, "https", host, "GET", "/?Action=ListUsers&Version=2010-05-08"+extra, h, "")
 }
 
-// Le courtier recalcule la signature : même résultat que la signature de l'exemple officiel AWS, sans que la vraie
-// clé ni son identifiant n'apparaissent dans l'en-tête (marqueur à la place de l'identifiant).
+// The broker recomputes the signature: same result as the official AWS example signature, without the real
+// key or its identifier appearing in the header (marker in place of the identifier).
 func TestAWSResign(t *testing.T) {
 	const ak, sk, fak, fsk = "AKIDEXAMPLE", "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY", "AKIATESTFAKEFAKE0000", "TEST_FAKE_SECRET_KEY_0123456789abcdefghijkl"
 	e, s, _ := profEngine(t, "aws", ak+":"+sk, []string{fak, fsk}, nil)
@@ -106,32 +106,32 @@ func TestAWSResign(t *testing.T) {
 	}
 	auth := d.Header.Get("Authorization")
 	if strings.Contains(auth, ak) || strings.Contains(auth, sk) || strings.Contains(auth, fak) || !strings.Contains(auth, d.Injections[0].Placeholder+"/20150830/us-east-1/iam/aws4_request") {
-		t.Fatalf("en-tête : %s", auth)
+		t.Fatalf("header: %s", auth)
 	}
 	if want := "Signature=5d672d79c15b13162d9279b0855cfba6789a8edb4c82c400e06b5924a6f2b5d7"; !strings.HasSuffix(auth, want) {
-		t.Fatalf("signature ≠ exemple AWS : %s", auth)
+		t.Fatalf("signature ≠ AWS example: %s", auth)
 	}
-	// refus : méthode d'écriture, hôte hors *.amazonaws.com, fausse clé secrète ailleurs, corps en flux, date absente
+	// refusals: write method, host outside *.amazonaws.com, fake secret key elsewhere, streaming body, date missing
 	post := awsReq(s, "iam.amazonaws.com:443", fak, "")
 	post.Method = "POST"
-	bad := map[string]*Req{"POST": post, "hôte": awsReq(s, "iam.amazonaws.com.evil.test:443", fak, "")}
+	bad := map[string]*Req{"POST": post, "host": awsReq(s, "iam.amazonaws.com.evil.test:443", fak, "")}
 	leak := awsReq(s, "iam.amazonaws.com:443", fak, "&k="+fsk)
-	bad["fausse clé secrète en requête"] = leak
+	bad["fake secret key in query"] = leak
 	stream := awsReq(s, "iam.amazonaws.com:443", fak, "")
 	stream.Header.Set("X-Amz-Content-Sha256", "STREAMING-AWS4-HMAC-SHA256-PAYLOAD")
 	bad["aws-chunked"] = stream
 	nodate := awsReq(s, "iam.amazonaws.com:443", fak, "")
 	nodate.Header.Del("X-Amz-Date")
-	bad["sans X-Amz-Date"] = nodate
+	bad["without X-Amz-Date"] = nodate
 	for n, r := range bad {
 		if d := e.Evaluate(r); d.Allow {
-			t.Errorf("%s : doit être refusé", n)
+			t.Errorf("%s: must be refused", n)
 		}
 	}
-	// autre identifiant que le faux : pas de ce secret -> pas de signature (hôte avec règle, session fermée : laissé passer sans injection)
+	// identifier other than the fake: not this secret -> no signature (host with a rule, closed session: let through without injection)
 	other := awsReq(s, "iam.amazonaws.com:443", "AKIAOTHERKEY00000000", "")
 	if d := e.Evaluate(other); d.Allow && len(d.Injections) != 0 {
-		t.Error("un autre identifiant ne doit rien déclencher")
+		t.Error("another identifier must trigger nothing")
 	}
 }
 
@@ -160,18 +160,18 @@ func TestOVHResign(t *testing.T) {
 	}
 	sum := sha1.Sum([]byte(as + "+" + ck + "+GET+https://eu.api.ovh.com/1.0/me?x=1++1700000000"))
 	if got, want := d.Header.Get("X-Ovh-Signature"), "$1$"+hex.EncodeToString(sum[:]); got != want {
-		t.Fatalf("signature %s, attendu %s", got, want)
+		t.Fatalf("signature %s, expected %s", got, want)
 	}
 	if v := d.Header.Get("X-Ovh-Application") + d.Header.Get("X-Ovh-Consumer"); strings.Contains(v, ak) || strings.Contains(v, ck) {
-		t.Fatal("identifiants réels dans l'en-tête")
+		t.Fatal("real identifiers in the header")
 	}
 	h2 := h.Clone()
 	h2.Del("X-Ovh-Consumer")
 	if d := e.Evaluate(rq(s, "https", "eu.api.ovh.com:443", "GET", "/1.0/me", h2, "")); d.Allow {
-		t.Error("consumer manquant : refus attendu")
+		t.Error("consumer missing: refusal expected")
 	}
 	if d := e.Evaluate(rq(s, "https", "eu.api.ovh.com:443", "POST", "/1.0/me", h.Clone(), "{}")); d.Allow {
-		t.Error("POST : refus attendu (GET seulement)")
+		t.Error("POST: refusal expected (GET only)")
 	}
 	_ = sign.OVH
 }

@@ -1,4 +1,4 @@
-// Package engine : état du cœur (secrets déverrouillés, routes, sessions) et décision de politique.
+// Package engine: core state (unlocked secrets, routes, sessions) and policy decision.
 package engine
 
 import (
@@ -18,7 +18,7 @@ import (
 	"time"
 )
 
-// Route (mode relais) : /relay/<nom>/… -> origine.
+// Route (relay mode): /relay/<name>/… -> origin.
 type Route struct{ Scheme, Authority string }
 
 type Session struct {
@@ -26,14 +26,14 @@ type Session struct {
 	Label   string
 	Expires time.Time
 	Revoked bool
-	// Closed : hôtes sans règle refusés pour cette session (sinon : traitement global Engine.Unknown).
+	// Closed: hosts without a rule are refused for this session (otherwise: global Engine.Unknown handling).
 	Closed bool
-	// Allow : exceptions en session fermée (hôte, hôte:port ou *.suffixe) ; relayées sans déchiffrement.
+	// Allow: exceptions in a closed session (host, host:port or *.suffix); relayed without decryption.
 	Allow []string
-	// Secrets : identifiants (SecretMeta.ID) des secrets que la session peut utiliser (nil = tous). Les autres faux jetons
-	// ne sont pas reconnus. Un identifiant survit au renommage mais pas à une suppression suivie d'une recréation.
+	// Secrets: identifiers (SecretMeta.ID) of the secrets the session may use (nil = all). The other fake tokens
+	// are not recognized. An identifier survives a rename but not a deletion followed by a recreation.
 	Secrets map[string]bool
-	// Strict : les tunnels aveugles de la session refusent les adresses privées et de lien local.
+	// Strict: the session's blind tunnels refuse private and link-local addresses.
 	Strict bool
 }
 
@@ -43,13 +43,13 @@ type Engine struct {
 	fault     string
 	secrets   map[string]*model.Secret
 	routes    map[string]Route
-	overrides map[string]string // nom -> IP (résolution imposée : essais et hôtes internes)
+	overrides map[string]string // name -> IP (forced resolution: tests and internal hosts)
 	sessions  map[string]*Session
 	CA        *ca.CA
 	Audit     *audit.Log
-	// Unknown : traitement d'un hôte sans règle — "open" (relayé, CONNECT en tunnel aveugle) ou "closed" (refusé).
+	// Unknown: handling of a host without a rule — "open" (relayed, CONNECT as a blind tunnel) or "closed" (refused).
 	Unknown string
-	// PlainUpstream : (essais seulement) l'amont d'une session interceptée est joint en HTTP clair.
+	// PlainUpstream: (tests only) the upstream of an intercepted session is reached over plain HTTP.
 	PlainUpstream bool
 }
 
@@ -61,12 +61,12 @@ func New(a *audit.Log) *Engine {
 	return e
 }
 
-// ---------- états ----------
+// ---------- states ----------
 
 func (e *Engine) Locked() bool      { e.mu.RLock(); defer e.mu.RUnlock(); return e.locked }
 func (e *Engine) SetFault(k string) { e.mu.Lock(); e.fault = k; e.mu.Unlock() }
 
-// Install remplace les secrets (déverrouillage ou configuration d'essai). Les anciens sont effacés.
+// Install replaces the secrets (unlock or test configuration). The old ones are wiped.
 func (e *Engine) Install(secrets []*model.Secret) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -80,7 +80,7 @@ func (e *Engine) Install(secrets []*model.Secret) {
 	e.locked = false
 }
 
-// Lock efface toutes les valeurs, les motifs de masquage et l'AC en mémoire.
+// Lock wipes all values, masking patterns and the CA from memory.
 func (e *Engine) Lock() {
 	e.mu.Lock()
 	for _, s := range e.secrets {
@@ -88,7 +88,7 @@ func (e *Engine) Lock() {
 	}
 	e.secrets = map[string]*model.Secret{}
 	e.locked = true
-	for id, s := range e.sessions { // verrouiller révoque les sessions à portée (voie agent) : pas de résurrection au déverrouillage
+	for id, s := range e.sessions { // locking revokes scoped sessions (agent path): no resurrection at unlock
 		if s.Secrets != nil {
 			delete(e.sessions, id)
 		}
@@ -109,7 +109,7 @@ func (e *Engine) SetRoutes(r map[string]Route, ov map[string]string) {
 	e.mu.Unlock()
 }
 
-// SetRoutesOnly remplace les routes du relais sans toucher aux sessions (production : routes dérivées des règles).
+// SetRoutesOnly replaces the relay routes without touching sessions (production: routes derived from the rules).
 func (e *Engine) SetRoutesOnly(r map[string]Route) {
 	e.mu.Lock()
 	e.routes = r
@@ -123,7 +123,7 @@ func (e *Engine) Route(name string) (Route, bool) {
 	return r, ok
 }
 
-// Override renvoie l'adresse imposée pour un nom d'hôte.
+// Override returns the forced address for a hostname.
 func (e *Engine) Override(host string) (string, bool) {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
@@ -147,8 +147,8 @@ func (e *Engine) NewSessionOpts(label string, ttl time.Duration, closed bool, al
 	return e.NewSessionScoped(label, ttl, closed, allow, nil)
 }
 
-// NewSessionScoped : comme NewSessionOpts, limitée à ces identifiants de secrets (nil = tous). Purge les sessions
-// expirées ou révoquées.
+// NewSessionScoped: like NewSessionOpts, limited to these secret identifiers (nil = all). Purges expired
+// or revoked sessions.
 func (e *Engine) NewSessionScoped(label string, ttl time.Duration, closed bool, allow []string, secrets []string) *Session {
 	b := make([]byte, 16)
 	rand.Read(b)
@@ -171,7 +171,7 @@ func (e *Engine) NewSessionScoped(label string, ttl time.Duration, closed bool, 
 	return s
 }
 
-// SessionScope : la portée (identifiants de secrets) d'une session, ou nil si elle est sans portée ou inconnue.
+// SessionScope: the scope (secret identifiers) of a session, or nil if it has no scope or is unknown.
 func (e *Engine) SessionScope(id string) map[string]bool {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
@@ -181,7 +181,7 @@ func (e *Engine) SessionScope(id string) map[string]bool {
 	return nil
 }
 
-// SetStrict marque une session : ses tunnels aveugles refusent les adresses privées et locales.
+// SetStrict marks a session: its blind tunnels refuse private and local addresses.
 func (e *Engine) SetStrict(id string) {
 	e.mu.Lock()
 	if s := e.sessions[id]; s != nil {
@@ -190,7 +190,7 @@ func (e *Engine) SetStrict(id string) {
 	e.mu.Unlock()
 }
 
-// SessionStrict : la session impose-t-elle le refus des adresses privées ?
+// SessionStrict: does the session impose the refusal of private addresses?
 func (e *Engine) SessionStrict(id string) bool {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
@@ -198,7 +198,7 @@ func (e *Engine) SessionStrict(id string) bool {
 	return s != nil && s.Strict
 }
 
-// RevokeScoped révoque les sessions limitées qui portent ce secret (suppression du secret).
+// RevokeScoped revokes the scoped sessions that carry this secret (secret deletion).
 func (e *Engine) RevokeScoped(secretID string) []string {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -212,7 +212,7 @@ func (e *Engine) RevokeScoped(secretID string) []string {
 	return ids
 }
 
-// RevokeAll révoque toutes les sessions listées.
+// RevokeAll revokes all the listed sessions.
 func (e *Engine) RevokeIDs(ids []string) {
 	e.mu.Lock()
 	for _, id := range ids {
@@ -231,7 +231,7 @@ func (e *Engine) Revoke(id string) {
 	e.mu.Unlock()
 }
 
-// SessionOK : la session existe, n'est pas révoquée ni expirée.
+// SessionOK: the session exists and is neither revoked nor expired.
 func (e *Engine) SessionOK(id string) bool {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
@@ -242,7 +242,7 @@ func (e *Engine) SessionOK(id string) bool {
 func (e *Engine) SessionCount() int { e.mu.RLock(); defer e.mu.RUnlock(); return len(e.sessions) }
 func (e *Engine) SecretCount() int  { e.mu.RLock(); defer e.mu.RUnlock(); return len(e.secrets) }
 
-// SessionID extrait la session : en-tête X-Broker-Session, sinon Proxy-Authorization Basic (nom « session »).
+// SessionID extracts the session: X-Broker-Session header, otherwise Proxy-Authorization Basic (name "session").
 func SessionID(h http.Header) string {
 	if v := h.Get("X-Broker-Session"); v != "" {
 		return v
@@ -257,9 +257,9 @@ func SessionID(h http.Header) string {
 	return ""
 }
 
-// ---------- hôtes ----------
+// ---------- hosts ----------
 
-// NormAuthority : « hôte:port » en minuscules, port par défaut selon le schéma.
+// NormAuthority: lowercase "host:port", default port according to the scheme.
 func NormAuthority(scheme, a string) string {
 	a = strings.ToLower(strings.TrimSpace(a))
 	if i := strings.Index(a, "://"); i >= 0 {
@@ -281,7 +281,7 @@ func NormAuthority(scheme, a string) string {
 	return net.JoinHostPort(h, p)
 }
 
-// HostHasRule : une règle de secret vise cet hôte:port (donc l'hôte est interceptable).
+// HostHasRule: a secret rule targets this host:port (so the host is interceptable).
 func (e *Engine) HostHasRule(authority string) bool {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
@@ -299,8 +299,8 @@ func (e *Engine) hostHasRuleLocked(authority string) bool {
 	return false
 }
 
-// OriginMatches : l'autorité (hôte:port normalisé) est couverte par l'origine de la règle. Une origine peut commencer par
-// « *. » (https://*.amazonaws.com) : tout sous-domaine propre, même port ; le domaine nu n'est pas couvert.
+// OriginMatches: the authority (normalized host:port) is covered by the rule's origin. An origin may start with
+// "*." (https://*.amazonaws.com): any proper subdomain, same port; the bare domain is not covered.
 func OriginMatches(origin, authority string) bool {
 	for _, sch := range []string{"https", "http"} {
 		n := NormAuthority(sch, origin)
@@ -334,7 +334,7 @@ func (e *Engine) knownHostLocked(authority string) bool {
 	return false
 }
 
-// AllowPrivate : la destination peut être une adresse privée/locale (résolution imposée ou règle explicite).
+// AllowPrivate: the destination may be a private/local address (forced resolution or explicit rule).
 func (e *Engine) AllowPrivate(authority string) bool {
 	h, _, _ := net.SplitHostPort(authority)
 	if _, ok := e.Override(h); ok {
@@ -354,9 +354,9 @@ func (e *Engine) AllowPrivate(authority string) bool {
 	return false
 }
 
-// ---------- masquage des réponses ----------
+// ---------- response masking ----------
 
-// Patterns : formes de toutes les vraies valeurs, pour le nettoyage des réponses et du journal (pas de copie).
+// Patterns: forms of all the real values, for scrubbing responses and the log (no copy).
 func (e *Engine) Patterns() [][]byte {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
@@ -378,7 +378,7 @@ func (e *Engine) containsSecret(line []byte) bool {
 	return false
 }
 
-// ScrubString masque les valeurs connues dans une chaîne (en-têtes de réponse).
+// ScrubString masks the known values in a string (response headers).
 func (e *Engine) ScrubString(s string) string {
 	b := []byte(s)
 	for _, p := range e.Patterns() {
@@ -389,7 +389,7 @@ func (e *Engine) ScrubString(s string) string {
 	return string(b)
 }
 
-// MakePatterns calcule les formes à masquer d'une valeur : brute, base64 (3 alignements), base64url, hex.
+// MakePatterns computes the forms to mask for a value: raw, base64 (3 alignments), base64url, hex.
 func MakePatterns(v []byte) []*secmem.Buf {
 	var out []*secmem.Buf
 	out = append(out, secmem.FromBytes(v))
@@ -416,7 +416,7 @@ func MakePatterns(v []byte) []*secmem.Buf {
 	return out
 }
 
-// matchAllow : « hôte », « hôte:port » ou « *.suffixe » contre une autorité normalisée.
+// matchAllow: "host", "host:port" or "*.suffix" against a normalized authority.
 func matchAllow(list []string, authority string) bool {
 	h, p, _ := net.SplitHostPort(authority)
 	for _, a := range list {
@@ -435,7 +435,7 @@ func matchAllow(list []string, authority string) bool {
 	return false
 }
 
-// BlindAllowed : un tunnel non déchiffré vers un hôte sans règle est-il permis pour cette session ?
+// BlindAllowed: is an undecrypted tunnel to a host without a rule allowed for this session?
 func (e *Engine) BlindAllowed(session, authority string) bool {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
@@ -446,5 +446,5 @@ func (e *Engine) BlindAllowed(session, authority string) bool {
 	return e.Unknown != "closed" && (s == nil || !s.Closed)
 }
 
-// LeaksSecret : le texte contient une vraie valeur (ou une de ses formes encodées) connue du coffre.
+// LeaksSecret: the text contains a real value (or one of its encoded forms) known to the vault.
 func (e *Engine) LeaksSecret(b []byte) bool { return e.containsSecret(b) }

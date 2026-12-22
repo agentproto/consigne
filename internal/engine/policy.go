@@ -12,27 +12,27 @@ import (
 	"strings"
 )
 
-// Req : requête de l'agent, vue par la politique (sans les en-têtes de saut ni l'identité de session).
+// Req: agent request, as seen by the policy (without hop headers or session identity).
 type Req struct {
 	Session   string
-	Scheme    string // schéma de l'origine : http | https
-	Authority string // hôte:port normalisé de l'origine visée
+	Scheme    string // origin scheme: http | https
+	Authority string // normalized host:port of the targeted origin
 	Method    string
-	Target    string // chemin + requête, encodés tels que reçus
+	Target    string // path + query, encoded as received
 	Header    http.Header
 	Body      []byte
 }
 
-// Injection : remplacement à faire sur le fil, au dernier moment (voir proxy.injectConn).
+// Injection: replacement to perform on the wire, at the last moment (see proxy.injectConn).
 type Injection struct {
 	Placeholder string
 	Secret      *model.Secret
-	Scheme      string // bearer | raw | basic | part (partie d'un secret composé)
+	Scheme      string // bearer | raw | basic | part (part of a composite secret)
 	User        string
-	Part        int // pour Scheme "part" : indice de la partie
+	Part        int // for Scheme "part": index of the part
 }
 
-// Decision : résultat. Si Allow, Header contient les marqueurs à la place des faux jetons.
+// Decision: result. If Allow, Header contains the markers in place of the fake tokens.
 type Decision struct {
 	Allow      bool
 	Status     int
@@ -42,7 +42,7 @@ type Decision struct {
 	Secrets    []string
 }
 
-// fakeForms : le faux jeton est public ; on cherche toutes ses formes (brute, base64, base64url, hex).
+// fakeForms: the fake token is public; we look for all its forms (raw, base64, base64url, hex).
 func fakeForms(f string) [][]byte {
 	v := []byte(f)
 	out := [][]byte{v, []byte(hex.EncodeToString(v))}
@@ -75,14 +75,14 @@ func decodeB64(s string) ([]byte, bool) {
 	return nil, false
 }
 
-// declaredMatch : la valeur d'en-tête est exactement l'emplacement déclaré pour ce faux jeton.
+// declaredMatch: the header value is exactly the declared location for this fake token.
 func declaredMatch(loc model.Location, val, fake string) (user string, ok bool) {
 	switch loc.Scheme {
 	case "bearer":
 		return "", val == "Bearer "+fake
 	case "raw":
 		return "", val == fake
-	case "userraw": // « identifiant:faux jeton » (Qonto) : l'identifiant est public, seul le faux jeton est remplacé
+	case "userraw": // "identifier:fake token" (Qonto): the identifier is public, only the fake token is replaced
 		u, f, ok := strings.Cut(val, ":")
 		return u, ok && f == fake && u != "" && (loc.User == "" || u == loc.User)
 	case "basic":
@@ -110,7 +110,7 @@ func newPlaceholder() string {
 
 func deny(status int, reason string) *Decision { return &Decision{Status: status, Reason: reason} }
 
-// Evaluate décide d'une requête. Elle ne touche jamais la vraie valeur, sauf pour la valider (CR/LF/NUL).
+// Evaluate decides on a request. It never touches the real value, except to validate it (CR/LF/NUL).
 func (e *Engine) Evaluate(r *Req) *Decision {
 	d := e.evaluate(r)
 	ev := audit.Event{Session: r.Session, Host: r.Authority, Method: r.Method, Reason: d.Reason, Result: "deny"}
@@ -126,18 +126,18 @@ func (e *Engine) evaluate(r *Req) *Decision {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	if e.fault != "" {
-		return deny(503, "règles indisponibles (fail-closed)")
+		return deny(503, "rules unavailable (fail-closed)")
 	}
 	if e.locked {
-		return deny(503, "coffre verrouillé")
+		return deny(503, "vault locked")
 	}
 	if !e.sessionOKLocked(r.Session) {
-		return deny(401, "session absente, inconnue, expirée ou révoquée")
+		return deny(401, "session missing, unknown, expired or revoked")
 	}
 	decoded, _ := url.PathUnescape(r.Target)
 	type use struct {
 		s        *model.Secret
-		declared []string // en-têtes déclarés où le faux jeton est exactement présent
+		declared []string // declared headers where the fake token is present exactly
 		user     string
 		scheme   string
 		undecl   int
@@ -146,10 +146,10 @@ func (e *Engine) evaluate(r *Req) *Decision {
 	cur := e.sessions[r.Session]
 	for _, s := range e.secrets {
 		if cur != nil && cur.Secrets != nil && !cur.Secrets[s.ID] {
-			continue // secret hors de la portée de cette session
+			continue // secret outside this session's scope
 		}
 		forms := fakeForms(s.Fake)
-		if s.Sign != "" { // secret composé : toutes les parties factices sont interdites hors des emplacements déclarés
+		if s.Sign != "" { // composite secret: all fake parts are forbidden outside the declared locations
 			forms = nil
 			for _, pt := range s.Parts {
 				forms = append(forms, fakeForms(pt.Fake)...)
@@ -193,26 +193,26 @@ func (e *Engine) evaluate(r *Req) *Decision {
 	for _, u := range used {
 		s := u.s
 		if u.undecl > 0 {
-			return deny(403, "faux jeton hors de l'emplacement déclaré ("+s.Name+")")
+			return deny(403, "fake token outside the declared location ("+s.Name+")")
 		}
 		max := s.Rule.MaxOccurrences
 		if max <= 0 {
 			max = 1
 		}
 		if s.Sign == "" && len(u.declared) > max {
-			return deny(403, "faux jeton répété ("+s.Name+")")
+			return deny(403, "fake token repeated ("+s.Name+")")
 		}
 		if !originAllowed(s, r.Authority) {
-			return deny(403, "secret non autorisé pour cet hôte ("+s.Name+")")
+			return deny(403, "secret not allowed for this host ("+s.Name+")")
 		}
 		if len(s.Rule.Methods) > 0 && !contains(s.Rule.Methods, r.Method) {
-			return deny(403, "méthode non autorisée pour ce secret ("+s.Name+")")
+			return deny(403, "method not allowed for this secret ("+s.Name+")")
 		}
 		if len(s.Rule.PathPrefixes) > 0 && !hasPrefixAny(strings.SplitN(decoded, "?", 2)[0], s.Rule.PathPrefixes) {
-			return deny(403, "chemin non autorisé pour ce secret ("+s.Name+")")
+			return deny(403, "path not allowed for this secret ("+s.Name+")")
 		}
 		if v := s.Value.Bytes(); bytes.ContainsAny(v, "\r\n\x00") {
-			return deny(500, "valeur de secret invalide ("+s.Name+")")
+			return deny(500, "invalid secret value ("+s.Name+")")
 		}
 		if s.Sign != "" {
 			injs, d := e.resign(s, r, h)
@@ -250,7 +250,7 @@ func (e *Engine) evaluate(r *Req) *Decision {
 		sess := e.sessions[r.Session]
 		closed := e.Unknown == "closed" || (sess != nil && sess.Closed)
 		if closed && !e.knownHostLocked(r.Authority) && !(sess != nil && matchAllow(sess.Allow, r.Authority)) {
-			return deny(403, "hôte sans règle (session fermée)")
+			return deny(403, "host without a rule (closed session)")
 		}
 	}
 	return &Decision{Allow: true, Status: 200, Header: h, Injections: inj, Secrets: names}

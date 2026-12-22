@@ -24,11 +24,11 @@ func TestSaveLoadMerge(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		st, _ := os.Stat(filepath.Join(Dir(dir), "acme-api.json"))
 		if st.Mode().Perm() != 0o600 {
-			t.Fatalf("droits fichier %v", st.Mode().Perm())
+			t.Fatalf("file permissions %v", st.Mode().Perm())
 		}
 		sd, _ := os.Stat(Dir(dir))
 		if sd.Mode().Perm() != 0o700 {
-			t.Fatalf("droits dossier %v", sd.Mode().Perm())
+			t.Fatalf("directory permissions %v", sd.Mode().Perm())
 		}
 	}
 	p, ok := GetIn(dir, "acme-api")
@@ -36,16 +36,16 @@ func TestSaveLoadMerge(t *testing.T) {
 		t.Fatalf("%+v %v", p, ok)
 	}
 	if b, ok := GetIn(dir, "stripe"); !ok || b.Source != SourceBuiltin {
-		t.Fatal("intégré absent")
+		t.Fatal("built-in missing")
 	}
 	if _, ok := Get("acme-api"); ok {
-		t.Fatal("Get ne doit voir que l'intégré")
+		t.Fatal("Get must only see the built-in")
 	}
 	n := len(AllIn(dir))
 	if n != len(Builtin())+1 {
 		t.Fatalf("fusion : %d", n)
 	}
-	// surcharge d'un intégré : même nombre, source user, position conservée
+	// overriding a built-in: same count, source user, position kept
 	o := sample()
 	o.Name = "stripe"
 	if err := SaveUser(dir, o); err != nil {
@@ -63,7 +63,7 @@ func TestSaveLoadMerge(t *testing.T) {
 		t.Fatal(err)
 	}
 	if s, _ := GetIn(dir, "stripe"); s.Source != SourceBuiltin {
-		t.Fatal("l'intégré doit revenir")
+		t.Fatal("the built-in must come back")
 	}
 	if err := RemoveUser(dir, "stripe"); err != ErrNotFound {
 		t.Fatalf("%v", err)
@@ -72,30 +72,30 @@ func TestSaveLoadMerge(t *testing.T) {
 
 func TestValidate(t *testing.T) {
 	bad := map[string]func(*Profile){
-		"nom":           func(p *Profile) { p.Name = "../etc" },
-		"nom majuscule": func(p *Profile) { p.Name = "Acme" },
-		"http":          func(p *Profile) { p.Origins = []string{"http://api.example.com"} },
-		"joker seul":    func(p *Profile) { p.Origins = []string{"https://*"} },
-		"joker tld":     func(p *Profile) { p.Origins = []string{"https://*.com"} },
-		"joker milieu":  func(p *Profile) { p.Origins = []string{"https://api.*.example.com"} },
-		"chemin":        func(p *Profile) { p.Origins = []string{"https://api.example.com/x"} },
-		"userinfo":      func(p *Profile) { p.Origins = []string{"https://a@evil.example.com"} },
-		"sans origine":  func(p *Profile) { p.Origins = nil },
-		"méthode":       func(p *Profile) { p.Methods = []string{"FETCH"} },
-		"préfixe":       func(p *Profile) { p.PathPrefixes = []string{"v1"} },
-		"emplacement":   func(p *Profile) { p.Locations = []model.Location{{Type: "header", Name: "a b", Scheme: "raw"}} },
-		"schéma":        func(p *Profile) { p.Locations[0].Scheme = "token" },
-		"sans empl.":    func(p *Profile) { p.Locations = nil },
-		"env":           func(p *Profile) { p.Env = "acme key" },
-		"env minuscule": func(p *Profile) { p.Env = "acme_key" },
-		"faux préfixe":  func(p *Profile) { p.FakePrefixes = []string{"a b"} },
-		"note":          func(p *Profile) { p.Note = "a\x1b[2J" },
+		"name":            func(p *Profile) { p.Name = "../etc" },
+		"upper name":      func(p *Profile) { p.Name = "Acme" },
+		"http":            func(p *Profile) { p.Origins = []string{"http://api.example.com"} },
+		"lone wildcard":   func(p *Profile) { p.Origins = []string{"https://*"} },
+		"tld wildcard":    func(p *Profile) { p.Origins = []string{"https://*.com"} },
+		"middle wildcard": func(p *Profile) { p.Origins = []string{"https://api.*.example.com"} },
+		"path":            func(p *Profile) { p.Origins = []string{"https://api.example.com/x"} },
+		"userinfo":        func(p *Profile) { p.Origins = []string{"https://a@evil.example.com"} },
+		"no origin":       func(p *Profile) { p.Origins = nil },
+		"method":          func(p *Profile) { p.Methods = []string{"FETCH"} },
+		"prefix":          func(p *Profile) { p.PathPrefixes = []string{"v1"} },
+		"location":        func(p *Profile) { p.Locations = []model.Location{{Type: "header", Name: "a b", Scheme: "raw"}} },
+		"scheme":          func(p *Profile) { p.Locations[0].Scheme = "token" },
+		"no location":     func(p *Profile) { p.Locations = nil },
+		"env":             func(p *Profile) { p.Env = "acme key" },
+		"lowercase env":   func(p *Profile) { p.Env = "acme_key" },
+		"fake prefix":     func(p *Profile) { p.FakePrefixes = []string{"a b"} },
+		"note":            func(p *Profile) { p.Note = "a\x1b[2J" },
 	}
 	for n, f := range bad {
 		p := sample()
 		f(&p)
 		if err := p.Validate(); err == nil {
-			t.Errorf("%s : accepté", n)
+			t.Errorf("%s: accepted", n)
 		}
 	}
 	for _, o := range []string{"https://api.example.com", "https://api.example.com:8443", "https://*.example.com"} {
@@ -105,7 +105,7 @@ func TestValidate(t *testing.T) {
 			t.Errorf("%s : %v", o, err)
 		}
 	}
-	if err := SaveUser(t.TempDir(), Profile{Name: "x"}); err == nil || !strings.Contains(err.Error(), "origine") {
+	if err := SaveUser(t.TempDir(), Profile{Name: "x"}); err == nil || !strings.Contains(err.Error(), "origin") {
 		t.Fatalf("%v", err)
 	}
 }

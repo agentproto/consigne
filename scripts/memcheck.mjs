@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// Après verrouillage, la valeur témoin n'est plus dans les objets vivants du tas du cœur (vidage du tas Go, build d'essai).
-// Limite assumée : ce n'est pas un vidage mémoire du processus (le mode développeur macOS est désactivé ici : lldb/gcore ne peuvent pas s'attacher sans droit administrateur).
+// After locking, the canary value is no longer in the core's live heap objects (Go heap dump, test build).
+// Accepted limit: this is not a process memory dump (macOS developer mode is disabled here: lldb/gcore cannot attach without administrator rights).
 import http from 'node:http'; import crypto from 'node:crypto'; import { spawn } from 'node:child_process';
 const BIN = process.argv[2]; const port = 20000 + Math.floor(Math.random() * 30000);
 const REAL = 'TEST_CANARY_SECRET_mem_' + crypto.randomBytes(8).toString('hex'), FAKE = 'TEST_FAKE_TOKEN_mem_' + crypto.randomBytes(6).toString('hex');
@@ -23,11 +23,11 @@ await call('/_test/lock', {});
 const after = JSON.parse(await call('/_test/memscan', { needles }));
 const aud = await call('/_test/audit', null, 'GET');
 const sum = (h) => needles.slice(0, 3).reduce((a, n) => a + h.hits[n[0]], 0);
-console.log(`requêtes : ${codes.filter((c) => c === 200).length} autorisées, ${codes.filter((c) => c >= 400).length} refusées`);
-console.log(`vidage du tas AVANT verrouillage : ${before.dump_bytes} octets ; occurrences valeur témoin (3 formes) = ${sum(before)} ; témoin du détecteur = ${before.hits[needles[3][0]]}`);
-console.log(`vidage du tas APRÈS verrouillage : ${after.dump_bytes} octets ; occurrences valeur témoin (3 formes) = ${sum(after)} ; témoin du détecteur = ${after.hits[needles[3][0]]}`);
-console.log(`journal d'audit (mémoire) contient la valeur ou le faux jeton : ${aud.includes(REAL) || aud.includes(FAKE)}`);
+console.log(`requests: ${codes.filter((c) => c === 200).length} allowed, ${codes.filter((c) => c >= 400).length} refused`);
+console.log(`heap dump BEFORE locking: ${before.dump_bytes} bytes; canary value occurrences (3 forms) = ${sum(before)}; detector control = ${before.hits[needles[3][0]]}`);
+console.log(`heap dump AFTER locking: ${after.dump_bytes} bytes; canary value occurrences (3 forms) = ${sum(after)}; detector control = ${after.hits[needles[3][0]]}`);
+console.log(`audit log (memory) contains the value or the fake token: ${aud.includes(REAL) || aud.includes(FAKE)}`);
 const okDet = before.hits[needles[3][0]] >= 1; const okBefore = sum(before) === 0, okAfter = sum(after) === 0;
 proc.kill('SIGTERM'); up.close();
-console.log(okDet && okBefore && okAfter && !aud.includes(REAL) ? 'PASS : détecteur valide (témoin planté trouvé), valeur absente du tas avant et après verrouillage' : 'FAIL');
+console.log(okDet && okBefore && okAfter && !aud.includes(REAL) ? 'PASS: valid detector (planted control found), value absent from the heap before and after locking' : 'FAIL');
 process.exit(okDet && okBefore && okAfter ? 0 : 1);

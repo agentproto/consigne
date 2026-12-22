@@ -17,11 +17,11 @@ func (f *fake) Do(method, path string, body []byte) (int, []byte, error) {
 	case path == "/v1/status":
 		return 200, []byte(`{"locked":false,"secrets":1,"sessions":0}`), nil
 	case strings.HasPrefix(path, "/v1/log"):
-		return 200, []byte(`[{"t":"x","result":"allow","reason":"ok","secret":"ANTHROPIC","note":"Bearer sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAA"}]`), nil // une fuite simulée du démon
+		return 200, []byte(`[{"t":"x","result":"allow","reason":"ok","secret":"ANTHROPIC","note":"Bearer sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAA"}]`), nil // a simulated daemon leak
 	case path == "/v1/requests":
 		return 200, []byte(`{"id":"req_0123456789","status":"pending"}`), nil
 	}
-	return 404, []byte(`{"error":"inconnu"}`), nil
+	return 404, []byte(`{"error":"unknown"}`), nil
 }
 
 func rpc(t *testing.T, s *Server, msgs ...string) []map[string]any {
@@ -36,7 +36,7 @@ func rpc(t *testing.T, s *Server, msgs ...string) []map[string]any {
 		}
 		var m map[string]any
 		if err := json.Unmarshal([]byte(l), &m); err != nil {
-			t.Fatalf("sortie non JSON : %q", l)
+			t.Fatalf("non-JSON output: %q", l)
 		}
 		res = append(res, m)
 	}
@@ -53,11 +53,11 @@ func TestProtocol(t *testing.T) {
 		`{"jsonrpc":"2.0","id":4,"method":"secrets/write"}`,
 		`not json`,
 		`[{"jsonrpc":"2.0","id":5,"method":"ping"}]`)
-	if len(r) != 6 { // la notification ne reçoit pas de réponse
-		t.Fatalf("%d réponses : %v", len(r), r)
+	if len(r) != 6 { // the notification gets no response
+		t.Fatalf("%d responses: %v", len(r), r)
 	}
 	if r[0]["result"].(map[string]any)["protocolVersion"] != "2024-11-05" {
-		t.Error("négociation de version")
+		t.Error("version negotiation")
 	}
 	tools := r[1]["result"].(map[string]any)["tools"].([]any)
 	names := map[string]bool{}
@@ -71,11 +71,11 @@ func TestProtocol(t *testing.T) {
 	}
 	for n := range names {
 		if strings.Contains(n, "add") || strings.Contains(n, "unlock") || strings.Contains(n, "approve") || strings.Contains(n, "get_value") || strings.Contains(n, "reveal") {
-			t.Errorf("outil interdit exposé : %s", n)
+			t.Errorf("forbidden tool exposed: %s", n)
 		}
 	}
 	if r[3]["error"].(map[string]any)["code"].(float64) != -32601 || r[4]["error"].(map[string]any)["code"].(float64) != -32700 || r[5]["error"].(map[string]any)["code"].(float64) != -32600 {
-		t.Errorf("codes d'erreur : %v %v %v", r[3], r[4], r[5])
+		t.Errorf("error codes: %v %v %v", r[3], r[4], r[5])
 	}
 }
 
@@ -88,37 +88,37 @@ func TestToolsAndRefusals(t *testing.T) {
 	s := &Server{Backend: f, Version: "t"}
 	for _, bad := range []string{
 		call("secrets_add", `{"name":"X","value":"v"}`), call("secrets_unlock", `{"passphrase":"p"}`), call("secrets_approve", `{"id":"req_0123456789"}`),
-		call("secrets_request_access", `{"secret":"ANTHROPIC","reason":"r","methods":["POST"],"value":"sk-x"}`), // champ inconnu refusé
+		call("secrets_request_access", `{"secret":"ANTHROPIC","reason":"r","methods":["POST"],"value":"sk-x"}`), // unknown field refused
 		call("secrets_list", `{"reveal":true}`), call("secrets_request_status", `{"id":"../admin"}`), call("secrets_audit_tail", `{"n":1000}`),
 	} {
 		r := rpc(t, s, bad)
 		if r[0]["error"] == nil {
-			t.Errorf("doit être refusé : %s → %v", bad, r[0])
+			t.Errorf("must be refused: %s → %v", bad, r[0])
 		}
 	}
 	if len(f.calls) != 0 {
-		t.Fatalf("aucun appel au démon pour les requêtes refusées : %v", f.calls)
+		t.Fatalf("no call to the daemon for refused requests: %v", f.calls)
 	}
-	r := rpc(t, s, call("secrets_request_access", `{"secret":"ANTHROPIC","reason":"besoin d'écrire","methods":["POST"],"path_prefixes":["/v1/"]}`))
+	r := rpc(t, s, call("secrets_request_access", `{"secret":"ANTHROPIC","reason":"need to write","methods":["POST"],"path_prefixes":["/v1/"]}`))
 	if r[0]["error"] != nil || r[0]["result"].(map[string]any)["isError"] != false {
 		t.Fatal(r[0])
 	}
 	if len(f.calls) != 1 || !strings.HasPrefix(f.calls[0], "POST /v1/requests ") || strings.Contains(f.calls[0], "value") {
 		t.Fatalf("%v", f.calls)
 	}
-	// garde : un secret dans la raison n'atteint jamais le démon
+	// guard: a secret in the reason never reaches the daemon
 	f.calls = nil
-	r = rpc(t, s, call("secrets_request_access", `{"secret":"A","reason":"ma clé est sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAA"}`))
+	r = rpc(t, s, call("secrets_request_access", `{"secret":"A","reason":"my key is sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAA"}`))
 	if r[0]["result"].(map[string]any)["isError"] != true || len(f.calls) != 0 {
-		t.Fatal("la demande contenant une clé doit être refusée côté serveur MCP")
+		t.Fatal("a request containing a key must be refused on the MCP server side")
 	}
-	// garde : une fuite simulée du démon est masquée dans la réponse MCP
+	// guard: a simulated daemon leak is masked in the MCP response
 	r = rpc(t, s, call("secrets_audit_tail", `{"n":5}`))
 	txt := r[0]["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
 	if strings.Contains(txt, "sk-ant-api03-AAAA") || !strings.Contains(txt, "[REDACTED]") {
-		t.Fatalf("garde de sortie : %s", txt)
+		t.Fatalf("output guard: %s", txt)
 	}
-	// profils : 8 fournisseurs, aucune valeur
+	// profiles: 8 providers, no value
 	r = rpc(t, s, call("secrets_profiles", `{}`))
 	txt = r[0]["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
 	if strings.Count(txt, `"name"`) != 8 {
@@ -129,12 +129,12 @@ func TestToolsAndRefusals(t *testing.T) {
 func TestGuardNoFalsePositive(t *testing.T) {
 	for _, ok := range []string{"task-manager-service-name-long", "ANTHROPIC", "https://api.anthropic.com/v1/messages", "GET,HEAD", "pending"} {
 		if Guard(ok) != ok {
-			t.Errorf("faux positif : %s", ok)
+			t.Errorf("false positive: %s", ok)
 		}
 	}
 	for _, bad := range []string{"sk_live_" + strings.Repeat("a", 20), "Authorization: Bearer abcdefghijklmnopqrstuvwx", "-----BEGIN PRIVATE KEY-----", "AKIA" + strings.Repeat("A", 16)} {
 		if Guard(bad) == bad {
-			t.Errorf("non masqué : %s", bad)
+			t.Errorf("not masked: %s", bad)
 		}
 	}
 }

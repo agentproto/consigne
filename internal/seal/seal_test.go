@@ -27,7 +27,7 @@ func loadGolden(t *testing.T) golden {
 	return g
 }
 
-// Vecteur réel de @agentproto/secrets : Go doit ouvrir l'enveloppe produite par TypeScript...
+// Real vector of @agentproto/secrets: Go must open the envelope produced by TypeScript...
 func TestGoldenUnsealTS(t *testing.T) {
 	g := loadGolden(t)
 	der, _ := base64.StdEncoding.DecodeString(g.Recipient.Priv)
@@ -41,11 +41,11 @@ func TestGoldenUnsealTS(t *testing.T) {
 	}
 	defer pt.Wipe()
 	if string(pt.Bytes()) != g.Plaintext {
-		t.Fatalf("clair différent : %q", pt.Bytes())
+		t.Fatalf("different plaintext: %q", pt.Bytes())
 	}
 }
 
-// ... et reproduire OCTET POUR OCTET la même enveloppe avec les mêmes entrées (éphémère et IV imposés).
+// ... and reproduce the same envelope BYTE FOR BYTE with the same inputs (ephemeral key and IV imposed).
 func TestGoldenSealByteForByte(t *testing.T) {
 	g := loadGolden(t)
 	ed, _ := base64.StdEncoding.DecodeString(g.Ephemeral.Priv)
@@ -59,7 +59,7 @@ func TestGoldenSealByteForByte(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got != g.Sealed {
-		t.Fatalf("enveloppe Go ≠ enveloppe TypeScript\n go: %s\n ts: %s", got, g.Sealed)
+		t.Fatalf("Go envelope ≠ TypeScript envelope\n go: %s\n ts: %s", got, g.Sealed)
 	}
 }
 
@@ -74,7 +74,7 @@ func TestRoundTripAndTamper(t *testing.T) {
 		}
 		s2, _ := Seal([]byte(p), kp.Public)
 		if s == s2 {
-			t.Fatal("deux scellements identiques (éphémère/IV non aléatoires)")
+			t.Fatal("two identical seals (ephemeral key/IV not random)")
 		}
 		out, err := Unseal(s, priv)
 		if err != nil || string(out.Bytes()) != p {
@@ -90,22 +90,22 @@ func TestRoundTripAndTamper(t *testing.T) {
 		"tag": func(e *envelope) { e.Tag = "AAAA" + e.Tag[4:] },
 		"iv":  func(e *envelope) { e.IV = "AAAA" + e.IV[4:] },
 		"v":   func(e *envelope) { e.V = 2 },
-		"alg": func(e *envelope) { e.Alg = "autre" },
+		"alg": func(e *envelope) { e.Alg = "other" },
 	} {
 		e := env
 		mut(&e)
 		j, _ := json.Marshal(e)
 		if _, err := Unseal(base64.StdEncoding.EncodeToString(j), priv); err == nil {
-			t.Errorf("enveloppe altérée (%s) acceptée", name)
+			t.Errorf("altered envelope (%s) accepted", name)
 		}
 	}
 	other, _ := GenerateKeyPair()
 	od, _ := base64.StdEncoding.DecodeString(other.Private)
 	op, _ := PrivateFromDER(od)
 	if _, err := Unseal(s, op); err == nil {
-		t.Error("mauvaise clé acceptée")
+		t.Error("wrong key accepted")
 	}
-	if _, err := Seal([]byte("x"), "pas-une-clé"); err == nil {
-		t.Error("clé publique invalide acceptée")
+	if _, err := Seal([]byte("x"), "not-a-key"); err == nil {
+		t.Error("invalid public key accepted")
 	}
 }

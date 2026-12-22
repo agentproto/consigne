@@ -1,5 +1,5 @@
-// Package secmem alloue des tampons hors du tas Go (mmap anonyme + mlock au mieux)
-// pour les valeurs de secrets : le ramasse-miettes ne les copie pas et Wipe() les efface.
+// Package secmem allocates buffers outside the Go heap (anonymous mmap + best-effort mlock)
+// for secret values: the garbage collector does not copy them and Wipe() erases them.
 package secmem
 
 import (
@@ -9,23 +9,23 @@ import (
 
 var mlockFailures atomic.Int64
 
-// MlockFailures indique combien d'allocations n'ont pas pu être verrouillées en RAM (limite RLIMIT_MEMLOCK).
+// MlockFailures indicates how many allocations could not be locked in RAM (RLIMIT_MEMLOCK limit).
 func MlockFailures() int64 { return mlockFailures.Load() }
 
-// Buf est un tampon de secret. Bytes() reste valide jusqu'à Wipe().
+// Buf is a secret buffer. Bytes() stays valid until Wipe().
 type Buf struct {
 	m []byte // mapping complet
 	b []byte // vue utile
 }
 
-// New alloue n octets zéro.
+// New allocates n zero bytes.
 func New(n int) *Buf {
 	size := n
 	if size < 1 {
 		size = 1
 	}
 	m, err := syscall.Mmap(-1, 0, size, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_ANON|syscall.MAP_PRIVATE)
-	if err != nil { // repli : tas Go (effaçable mais copiable par le GC)
+	if err != nil { // fallback: Go heap (wipeable but copyable by the GC)
 		m = make([]byte, size)
 	} else if syscall.Mlock(m) != nil {
 		mlockFailures.Add(1)
@@ -33,7 +33,7 @@ func New(n int) *Buf {
 	return &Buf{m: m, b: m[:n]}
 }
 
-// FromBytes copie src ; l'appelant doit effacer src lui-même (Zero).
+// FromBytes copies src; the caller must wipe src itself (Zero).
 func FromBytes(src []byte) *Buf {
 	b := New(len(src))
 	copy(b.b, src)
@@ -48,20 +48,20 @@ func (b *Buf) Bytes() []byte {
 }
 func (b *Buf) Len() int { return len(b.Bytes()) }
 
-// Zero efface un tampon quelconque.
+// Zero wipes an arbitrary buffer.
 func Zero(p []byte) {
 	for i := range p {
 		p[i] = 0
 	}
 }
 
-// Wipe efface puis libère. Idempotent.
+// Wipe erases then frees. Idempotent.
 func (b *Buf) Wipe() {
 	if b == nil || b.m == nil {
 		return
 	}
 	Zero(b.m)
 	_ = syscall.Munlock(b.m)
-	_ = syscall.Munmap(b.m) // sans effet si le tampon vient du tas
+	_ = syscall.Munmap(b.m) // no effect if the buffer comes from the heap
 	b.m, b.b = nil, nil
 }

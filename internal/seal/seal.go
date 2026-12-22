@@ -1,8 +1,8 @@
-// Package seal : boîte scellée compatible avec @agentproto/secrets (seal/core.ts, format v1).
-// X25519 (éphémère -> destinataire) + HKDF-SHA256 + AES-256-GCM, bibliothèque standard seule.
+// Package seal: sealed box compatible with @agentproto/secrets (seal/core.ts, format v1).
+// X25519 (ephemeral -> recipient) + HKDF-SHA256 + AES-256-GCM, standard library only.
 //
-//	clé  = HKDF-SHA256(secret = X25519(eph, rpk), salt = epkDER || rpkDER, info = "agentproto/secrets/seal v1", 32 octets)
-//	pli  = base64( JSON{v:1, alg:"x25519-hkdf-sha256-aes256gcm", epk, iv, ct, tag} )  (clés DER SPKI/PKCS#8 en base64)
+//	key  = HKDF-SHA256(secret = X25519(eph, rpk), salt = epkDER || rpkDER, info = "agentproto/secrets/seal v1", 32 bytes)
+//	envelope = base64( JSON{v:1, alg:"x25519-hkdf-sha256-aes256gcm", epk, iv, ct, tag} )  (DER SPKI/PKCS#8 keys in base64)
 package seal
 
 import (
@@ -28,7 +28,7 @@ const (
 	tagLen  = 16
 )
 
-var ErrSeal = errors.New("seal : enveloppe invalide, mauvaise clé ou contenu altéré")
+var ErrSeal = errors.New("seal: invalid envelope, wrong key or altered content")
 
 type KeyPair struct {
 	Public  string `json:"publicKey"`  // base64 DER SPKI
@@ -57,7 +57,7 @@ func GenerateKeyPair() (KeyPair, error) {
 	return KeyPair{Public: base64.StdEncoding.EncodeToString(pub), Private: base64.StdEncoding.EncodeToString(priv)}, nil
 }
 
-// PrivateFromDER lit une clé privée X25519 PKCS#8 (DER brut).
+// PrivateFromDER reads an X25519 PKCS#8 private key (raw DER).
 func PrivateFromDER(der []byte) (*ecdh.PrivateKey, error) {
 	k, err := x509.ParsePKCS8PrivateKey(der)
 	if err != nil {
@@ -82,13 +82,13 @@ func publicFromDER(der []byte) (*ecdh.PublicKey, error) {
 	return x, nil
 }
 
-// PublicDER : SPKI DER de la clé publique d'une clé privée.
+// PublicDER: SPKI DER of a private key's public key.
 func PublicDER(priv *ecdh.PrivateKey) []byte {
 	d, _ := x509.MarshalPKIXPublicKey(priv.PublicKey())
 	return d
 }
 
-// KeyID : 16 premiers hex de sha256(DER de la clé publique).
+// KeyID: first 16 hex of sha256(DER of the public key).
 func KeyID(pubDER []byte) string { s := sha256.Sum256(pubDER); return hex.EncodeToString(s[:])[:16] }
 
 func derive(shared, epkDER, rpkDER []byte) (*secmem.Buf, error) {
@@ -102,7 +102,7 @@ func derive(shared, epkDER, rpkDER []byte) (*secmem.Buf, error) {
 	return b, nil
 }
 
-// Seal scelle plaintext pour la clé publique (base64 SPKI) du destinataire.
+// Seal seals plaintext for the recipient's public key (base64 SPKI).
 func Seal(plaintext []byte, recipientPub string) (string, error) {
 	eph, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
@@ -120,7 +120,7 @@ func sealWith(plaintext []byte, recipientPub string, eph *ecdh.PrivateKey, iv []
 	}
 	rpk, err := publicFromDER(rpkDER)
 	if err != nil {
-		return "", errors.New("seal : clé publique du destinataire invalide")
+		return "", errors.New("seal: invalid recipient public key")
 	}
 	shared, err := eph.ECDH(rpk)
 	if err != nil {
@@ -153,7 +153,7 @@ func gcm(k []byte) (cipher.AEAD, error) {
 	return cipher.NewGCM(b)
 }
 
-// Unseal ouvre une enveloppe avec la clé privée ; le texte clair est rendu dans un tampon secmem (à effacer).
+// Unseal opens an envelope with the private key; the plaintext is returned in a secmem buffer (to be wiped).
 func Unseal(sealed string, priv *ecdh.PrivateKey) (*secmem.Buf, error) {
 	raw, err := base64.StdEncoding.DecodeString(sealed)
 	if err != nil {
@@ -178,7 +178,7 @@ func Unseal(sealed string, priv *ecdh.PrivateKey) (*secmem.Buf, error) {
 	if err != nil {
 		return nil, ErrSeal
 	}
-	key, err := derive(shared, epkDER, PublicDER(priv)) // salt : epk de l'enveloppe telle que reçue
+	key, err := derive(shared, epkDER, PublicDER(priv)) // salt: the envelope's epk as received
 	secmem.Zero(shared)
 	if err != nil {
 		return nil, err

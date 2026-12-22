@@ -1,4 +1,4 @@
-// Package audit : journal d'audit chaîné par empreinte, sans valeur de secret ni corps ni chemin.
+// Package audit: fingerprint-chained audit log, without secret value, body or path.
 package audit
 
 import (
@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-// Event : une ligne par décision.
+// Event: one line per decision.
 type Event struct {
 	Time    string `json:"t"`
 	Session string `json:"session,omitempty"`
@@ -20,20 +20,20 @@ type Event struct {
 	Method  string `json:"method,omitempty"`
 	Result  string `json:"result"` // allow | deny | lock | unlock | admin ...
 	Reason  string `json:"reason,omitempty"`
-	Via     string `json:"via,omitempty"`  // voie d'appel : « agent » (agent.sock) ; vide = administration
-	Peer    string `json:"peer,omitempty"` // pair du socket (uid=N pid=N) quand il est connu
+	Via     string `json:"via,omitempty"`  // call path: "agent" (agent.sock); empty = administration
+	Peer    string `json:"peer,omitempty"` // socket peer (uid=N pid=N) when known
 }
 
 type Log struct {
 	mu    sync.Mutex
 	w     io.Writer
 	prev  string
-	Guard func(line []byte) bool // renvoie true si la ligne contient une valeur interdite
+	Guard func(line []byte) bool // returns true if the line contains a forbidden value
 }
 
 func New(w io.Writer) *Log { return &Log{w: w, prev: hex.EncodeToString(make([]byte, 32))} }
 
-// SetPrev reprend la chaîne d'un journal existant.
+// SetPrev resumes the chain of an existing log.
 func (l *Log) SetPrev(h string) { l.mu.Lock(); l.prev = h; l.mu.Unlock() }
 
 type line struct {
@@ -48,7 +48,7 @@ func (l *Log) Record(e Event) {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if e.Session != "" { // l'identifiant de session est un authentifiant du proxy : jamais en clair au journal
+	if e.Session != "" { // the session identifier is a proxy credential: never in clear in the log
 		h := sha256.Sum256([]byte(e.Session))
 		e.Session = "h:" + hex.EncodeToString(h[:])[:12]
 	}
@@ -58,7 +58,7 @@ func (l *Log) Record(e Event) {
 	ln := line{Event: e, Prev: l.prev}
 	raw, _ := json.Marshal(ln)
 	if l.Guard != nil && l.Guard(raw) {
-		ln = line{Event: Event{Time: e.Time, Result: "audit-guard", Reason: "valeur interdite détectée, ligne remplacée"}, Prev: l.prev}
+		ln = line{Event: Event{Time: e.Time, Result: "audit-guard", Reason: "forbidden value detected, line replaced"}, Prev: l.prev}
 	}
 	ln.Hash = ""
 	body, _ := json.Marshal(ln)
@@ -69,7 +69,7 @@ func (l *Log) Record(e Event) {
 	l.w.Write(append(out, '\n'))
 }
 
-// Verify vérifie la chaîne d'un journal et renvoie le nombre de lignes valides.
+// Verify checks a log's chain and returns the number of valid lines.
 func Verify(data []byte) (int, error) {
 	prev := hex.EncodeToString(make([]byte, 32))
 	n := 0

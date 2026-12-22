@@ -1,5 +1,5 @@
-// Package ca : autorité de certification locale pour l'interception TLS.
-// Extensions exigées par Python >= 3.13 (X.509 strict) : SKI/AKI, basicConstraints critique, keyUsage keyCertSign, SAN.
+// Package ca: local certificate authority for TLS interception.
+// Extensions required by Python >= 3.13 (strict X.509): SKI/AKI, critical basicConstraints, keyUsage keyCertSign, SAN.
 package ca
 
 import (
@@ -37,7 +37,7 @@ func ski(pub *ecdsa.PublicKey) []byte {
 	return s[:]
 }
 
-// New crée une AC (clé EC P-256, 1 an).
+// New creates a CA (EC P-256 key, 1 year).
 func New() (*CA, error) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -45,7 +45,7 @@ func New() (*CA, error) {
 	}
 	now := time.Now()
 	tpl := &x509.Certificate{
-		SerialNumber: serial(), Subject: pkix.Name{CommonName: "Secret Broker Local CA", Organization: []string{"consigne (local, ne pas approuver ailleurs)"}},
+		SerialNumber: serial(), Subject: pkix.Name{CommonName: "Secret Broker Local CA", Organization: []string{"consigne (local, do not trust elsewhere)"}},
 		NotBefore: now.Add(-5 * time.Minute), NotAfter: now.AddDate(1, 0, 0),
 		IsCA: true, BasicConstraintsValid: true, MaxPathLen: 0, MaxPathLenZero: true,
 		KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageCRLSign, SubjectKeyId: ski(&key.PublicKey),
@@ -65,14 +65,14 @@ func fromDER(der []byte, key *ecdsa.PrivateKey) (*CA, error) {
 	return &CA{cert: c, key: key, CertPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), cache: map[string]*tls.Certificate{}}, nil
 }
 
-// Marshal exporte la clé privée (PKCS#8 DER) pour le coffre.
+// Marshal exports the private key (PKCS#8 DER) for the vault.
 func (c *CA) MarshalKey() ([]byte, error) { return x509.MarshalPKCS8PrivateKey(c.key) }
 
-// Load reconstruit l'AC depuis le PEM du certificat et la clé PKCS#8.
+// Load rebuilds the CA from the certificate PEM and the PKCS#8 key.
 func Load(certPEM, keyDER []byte) (*CA, error) {
 	blk, _ := pem.Decode(certPEM)
 	if blk == nil {
-		return nil, errors.New("certificat AC illisible")
+		return nil, errors.New("CA certificate unreadable")
 	}
 	k, err := x509.ParsePKCS8PrivateKey(keyDER)
 	if err != nil {
@@ -80,12 +80,12 @@ func Load(certPEM, keyDER []byte) (*CA, error) {
 	}
 	ek, ok := k.(*ecdsa.PrivateKey)
 	if !ok {
-		return nil, errors.New("clé AC non EC")
+		return nil, errors.New("CA key is not EC")
 	}
 	return fromDER(blk.Bytes, ek)
 }
 
-// Leaf émet (et met en cache) un certificat serveur pour host (nom DNS ou IP).
+// Leaf issues (and caches) a server certificate for host (DNS name or IP).
 func (c *CA) Leaf(host string) (*tls.Certificate, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -118,7 +118,7 @@ func (c *CA) Leaf(host string) (*tls.Certificate, error) {
 	return out, nil
 }
 
-// Wipe efface au mieux la clé privée.
+// Wipe erases the private key on a best-effort basis.
 func (c *CA) Wipe() {
 	if c == nil || c.key == nil {
 		return

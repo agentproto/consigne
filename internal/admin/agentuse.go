@@ -15,32 +15,32 @@ import (
 	"github.com/agentproto/consigne/internal/cdp"
 )
 
-// Voie « agent » : sur agent.sock, en plus de la lecture et des demandes d'accès, un agent peut UNIQUEMENT
-//   - ouvrir une session de faux jetons (POST /v1/run/session) et la fermer (DELETE /v1/run/session/{id}) ;
-//   - exécuter une commande avec un secret substitué (POST /v1/exec) ;
-//   - remplir un champ de page avec un secret (POST /v1/fill),
+// "Agent" path: on agent.sock, in addition to reading and access requests, an agent can ONLY
+//   - open a fake-token session (POST /v1/run/session) and close it (DELETE /v1/run/session/{id});
+//   - run a command with a substituted secret (POST /v1/exec);
+//   - fill a page field with a secret (POST /v1/fill),
 //
-// et seulement dans les limites que la règle de chaque secret autorise déjà (origines, liste blanche exec-allow,
-// fill-allow-host). Ni ajout, ni modification, ni suppression, ni décision, ni lecture de valeur, ni verrouillage.
-// Tout appel est journalisé avec la voie « agent », sans valeur.
+// and only within the limits that each secret's rule already allows (origins, exec-allow allowlist,
+// fill-allow-host). No add, no modification, no deletion, no decision, no value read, no locking.
+// Every call is logged with the "agent" path, without value.
 
 const viaAgent = "agent"
 
-// RunReq : demande de session de faux jetons.
+// RunReq: fake-token session request.
 type RunReq struct {
 	Label      string   `json:"label,omitempty"`
 	TTL        string   `json:"ttl,omitempty"`
-	Secrets    []string `json:"secrets,omitempty"`     // vide = tous les secrets existants
-	AllowHosts []string `json:"allow_hosts,omitempty"` // exceptions de la session fermée (tunnel aveugle, sans secret)
+	Secrets    []string `json:"secrets,omitempty"`     // empty = all existing secrets
+	AllowHosts []string `json:"allow_hosts,omitempty"` // exceptions of the closed session (blind tunnel, no secret)
 }
 
-// RunEnv : une variable d'environnement de faux jeton.
+// RunEnv: a fake-token environment variable.
 type RunEnv struct {
 	Name  string `json:"name"`
 	Value string `json:"value"`
 }
 
-// RunResp : tout ce qu'il faut pour lancer un processus derrière le proxy. Les valeurs sont de FAUX jetons.
+// RunResp: everything needed to launch a process behind the proxy. The values are FAKE tokens.
 type RunResp struct {
 	SessionID string   `json:"session_id"`
 	Expires   string   `json:"expires"`
@@ -69,19 +69,19 @@ type agentState struct {
 	mu       sync.Mutex
 	sessions map[string]agentSess
 	busy     int
-	reqOwner map[string]int // demande d'accès -> UID du demandeur (voie publique)
-	denied   rateWin        // refus : 30/min
-	calls    rateWin        // appels acceptés : 120/min
+	reqOwner map[string]int // access request -> requester's UID (public path)
+	denied   rateWin        // refusals: 30/min
+	calls    rateWin        // accepted calls: 120/min
 }
 
-// rateWin : fenêtre d'une minute au-delà d'un plafond, les lignes sont résumées plutôt qu'écrites une à une.
+// rateWin: one-minute window; beyond a ceiling, lines are summarized rather than written one by one.
 type rateWin struct {
 	start   time.Time
 	count   int
 	dropped int
 }
 
-// dropAgentSessions oublie des sessions agent révoquées (suppression d'un secret) : la place est libérée.
+// dropAgentSessions forgets revoked agent sessions (secret deletion): the slot is freed.
 func (k *Core) dropAgentSessions(ids []string) {
 	k.as.mu.Lock()
 	for _, id := range ids {
@@ -102,16 +102,16 @@ func (k *Core) acquireAgentSlot() bool {
 
 func (k *Core) releaseAgentSlot() { k.as.mu.Lock(); k.as.busy--; k.as.mu.Unlock() }
 
-// AgentSession ouvre une session fermée, limitée aux secrets demandés (tous par défaut).
+// AgentSession opens a closed session, limited to the requested secrets (all by default).
 func (k *Core) AgentSession(req RunReq) (RunResp, error) { return k.agentSession(req, Peer{}) }
 
 func (k *Core) agentSession(req RunReq, peer Peer) (RunResp, error) {
 	var out RunResp
 	if !k.Unlocked() {
-		return out, errors.New("coffre verrouillé : l'utilisateur doit le déverrouiller")
+		return out, errors.New("vault locked: the user must unlock it")
 	}
-	// Les paramètres viennent de l'humain (serve --agent-max-ttl, --agent-allow-host), pas de l'appelant : l'appelant
-	// peut seulement demander moins.
+	// The parameters come from the human (serve --agent-max-ttl, --agent-allow-host), not from the caller: the caller
+	// can only ask for less.
 	maxTTL := k.AgentMaxTTL
 	if maxTTL <= 0 {
 		maxTTL = defaultAgentTTL
@@ -123,19 +123,19 @@ func (k *Core) agentSession(req RunReq, peer Peer) (RunResp, error) {
 	if req.TTL != "" {
 		d, err := time.ParseDuration(req.TTL)
 		if err != nil || d <= 0 || d > maxTTL {
-			return out, fmt.Errorf("ttl entre 1s et %s (plafond fixé par l'humain)", maxTTL)
+			return out, fmt.Errorf("ttl between 1s and %s (ceiling set by the human)", maxTTL)
 		}
 		ttl = d
 	}
 	if len(req.AllowHosts) > 16 {
-		return out, errors.New("allow_hosts : 16 au plus")
+		return out, errors.New("allow_hosts: 16 at most")
 	}
 	if err := cdp.ValidHosts(req.AllowHosts); err != nil {
-		return out, errors.New("allow_hosts : hôte, hôte:port ou *.domaine attendu")
+		return out, errors.New("allow_hosts: host, host:port or *.domain expected")
 	}
 	for _, h := range req.AllowHosts {
 		if !contains(k.AgentAllowHosts, h) {
-			return out, errors.New("allow_hosts : « " + cleanText(h, 80) + " » n'est pas dans la liste fixée par l'humain (serve --agent-allow-host)")
+			return out, errors.New("allow_hosts: \"" + cleanText(h, 80) + "\" is not in the list fixed by the human (serve --agent-allow-host)")
 		}
 	}
 	k.as.mu.Lock()
@@ -154,10 +154,10 @@ func (k *Core) agentSession(req RunReq, peer Peer) (RunResp, error) {
 	}
 	k.as.mu.Unlock()
 	if peer.OK && mine >= maxAgentPerUID {
-		return out, fmt.Errorf("trop de sessions ouvertes par cet utilisateur (%d au plus)", maxAgentPerUID)
+		return out, fmt.Errorf("too many sessions open for this user (%d at most)", maxAgentPerUID)
 	}
 	if full {
-		return out, fmt.Errorf("trop de sessions agent ouvertes (%d au plus) : fermez-en une", maxAgentSessions)
+		return out, fmt.Errorf("too many agent sessions open (%d at most): close one", maxAgentSessions)
 	}
 	label := cleanText(req.Label, 64)
 	metas := k.List()
@@ -176,7 +176,7 @@ func (k *Core) agentSession(req RunReq, peer Peer) (RunResp, error) {
 	for _, n := range names {
 		i, ok := byName[n]
 		if !ok {
-			return out, errors.New("secret inconnu : " + cleanText(n, 80))
+			return out, errors.New("unknown secret: " + cleanText(n, 80))
 		}
 		_ = i
 		if !seen[n] {
@@ -186,14 +186,14 @@ func (k *Core) agentSession(req RunReq, peer Peer) (RunResp, error) {
 	}
 	sort.Strings(uniq)
 	if uniq == nil {
-		uniq = []string{} // portée explicite vide : aucun secret
+		uniq = []string{} // explicit empty scope: no secret
 	}
 	ids := []string{}
 	for _, n := range uniq {
-		ids = append(ids, metas[byName[n]].ID) // portée par identifiant stable : un secret supprimé puis recréé n'en hérite pas
+		ids = append(ids, metas[byName[n]].ID) // scope by stable identifier: a secret deleted then recreated does not inherit it
 	}
 	s := k.E.NewSessionScoped(label, ttl, true, req.AllowHosts, ids)
-	k.E.SetStrict(s.ID) // tunnels aveugles : pas d'adresses privées ni de lien local
+	k.E.SetStrict(s.ID) // blind tunnels: no private or link-local addresses
 	k.as.mu.Lock()
 	if k.as.sessions == nil {
 		k.as.sessions = map[string]agentSess{}
@@ -212,18 +212,18 @@ func (k *Core) agentSession(req RunReq, peer Peer) (RunResp, error) {
 			}
 		}
 	}
-	k.E.Audit.Record(audit.Event{Via: viaAgent, Peer: peer.String(), Session: s.ID, Result: "session", Reason: fmt.Sprintf("session fermée (%s), %d secret(s) : %s", label, len(uniq), cleanText(strings.Join(uniq, ","), 300))})
+	k.E.Audit.Record(audit.Event{Via: viaAgent, Peer: peer.String(), Session: s.ID, Result: "session", Reason: fmt.Sprintf("closed session (%s), %d secret(s): %s", label, len(uniq), cleanText(strings.Join(uniq, ","), 300))})
 	return out, nil
 }
 
-// AgentEndSession révoque une session ouverte par la voie agent (jamais une autre).
+// AgentEndSession revokes a session opened through the agent path (never another one).
 func (k *Core) AgentEndSession(id string) bool { return k.agentEnd(id, Peer{}) }
 
 func (k *Core) agentEnd(id string, peer Peer) bool {
 	k.as.mu.Lock()
 	as, ok := k.as.sessions[id]
 	if ok && as.peer.OK && (!peer.OK || as.peer.UID != peer.UID) {
-		ok = false // une session ne se ferme que par l'utilisateur qui l'a ouverte
+		ok = false // a session is closed only by the user who opened it
 	}
 	if ok {
 		delete(k.as.sessions, id)
@@ -231,24 +231,24 @@ func (k *Core) agentEnd(id string, peer Peer) bool {
 	k.as.mu.Unlock()
 	if ok {
 		k.E.Revoke(id)
-		k.E.Audit.Record(audit.Event{Via: viaAgent, Session: id, Result: "session", Reason: "session révoquée"})
+		k.E.Audit.Record(audit.Event{Via: viaAgent, Session: id, Result: "session", Reason: "session revoked"})
 	}
 	return ok
 }
 
-// logAgent journalise un appel de la voie agent (accepté ou refusé), sans corps ni valeur. Les refus sont plafonnés
-// à 30 lignes par minute et les appels à 120, puis résumés, pour qu'un client ne gonfle pas le journal.
+// logAgent logs an agent path call (accepted or refused), without body or value. Refusals are capped
+// at 30 lines per minute and calls at 120, then summarized, so that a client cannot inflate the log.
 func (k *Core) logAgent(denied bool, e audit.Event) {
 	e.Via = viaAgent
-	max, w, what := 120, &k.as.calls, "appels"
+	max, w, what := 120, &k.as.calls, "calls"
 	if denied {
-		max, w, what = 30, &k.as.denied, "refus"
+		max, w, what = 30, &k.as.denied, "refusals"
 	}
 	k.as.mu.Lock()
 	now := time.Now()
 	if now.Sub(w.start) > time.Minute {
 		if w.dropped > 0 {
-			k.E.Audit.Record(audit.Event{Via: viaAgent, Result: "agent-denied", Reason: fmt.Sprintf("%d %s supplémentaires non détaillés (plafond %d/min)", w.dropped, what, max)})
+			k.E.Audit.Record(audit.Event{Via: viaAgent, Result: "agent-denied", Reason: fmt.Sprintf("%d additional %s not detailed (ceiling %d/min)", w.dropped, what, max)})
 		}
 		*w = rateWin{start: now}
 	}
@@ -271,7 +271,7 @@ func adminLike(path string) bool {
 	return strings.HasPrefix(path, "/v1/requests/") && (strings.HasSuffix(path, "/approve") || strings.HasSuffix(path, "/deny"))
 }
 
-// registerAgentUse ajoute à la voie agent : session de faux jetons, exec, fill, et le refus journalisé du reste.
+// registerAgentUse adds to the agent path: fake-token session, exec, fill, and the logged refusal of everything else.
 func (k *Core) registerAgentUse(mux *http.ServeMux, public bool) {
 	call := func(what string, r *http.Request, secrets string, code int, err error) {
 		reason := what + " -> " + fmt.Sprint(code)
@@ -289,7 +289,7 @@ func (k *Core) registerAgentUse(mux *http.ServeMux, public bool) {
 		dec := json.NewDecoder(io.LimitReader(r.Body, 64<<10))
 		dec.DisallowUnknownFields()
 		if dec.Decode(&req) != nil {
-			fail(w, r, "POST /v1/run/session", "", errors.New("requête illisible (champs : label, ttl, secrets, allow_hosts)"))
+			fail(w, r, "POST /v1/run/session", "", errors.New("request unreadable (fields: label, ttl, secrets, allow_hosts)"))
 			return
 		}
 		resp, err := k.agentSession(req, peerOf(r))
@@ -302,8 +302,8 @@ func (k *Core) registerAgentUse(mux *http.ServeMux, public bool) {
 	})
 	mux.HandleFunc("DELETE /v1/run/session/{id}", func(w http.ResponseWriter, r *http.Request) {
 		if !k.agentEnd(r.PathValue("id"), peerOf(r)) {
-			k.logAgent(true, audit.Event{Peer: peerOf(r).String(), Result: "agent-denied", Reason: "DELETE /v1/run/session : session inconnue ou non ouverte par la voie agent"})
-			k.guarded(w, 404, map[string]string{"error": "session inconnue"})
+			k.logAgent(true, audit.Event{Peer: peerOf(r).String(), Result: "agent-denied", Reason: "DELETE /v1/run/session: session unknown or not opened through the agent path"})
+			k.guarded(w, 404, map[string]string{"error": "unknown session"})
 			return
 		}
 		k.guarded(w, 200, map[string]bool{"ok": true})
@@ -313,7 +313,7 @@ func (k *Core) registerAgentUse(mux *http.ServeMux, public bool) {
 		dec := json.NewDecoder(io.LimitReader(r.Body, 256<<10))
 		dec.DisallowUnknownFields()
 		if dec.Decode(&req) != nil {
-			fail(w, r, "POST /v1/exec", "", errors.New("requête illisible"))
+			fail(w, r, "POST /v1/exec", "", errors.New("request unreadable"))
 			return
 		}
 		req.via = viaAgent
@@ -324,14 +324,14 @@ func (k *Core) registerAgentUse(mux *http.ServeMux, public bool) {
 			return
 		}
 		call("POST /v1/exec", r, names, 200, nil)
-		k.guarded(w, 200, resp) // dernier filet : une réponse qui contiendrait encore une valeur est bloquée
+		k.guarded(w, 200, resp) // last safety net: a response that still contained a value is blocked
 	})
 	mux.HandleFunc("POST /v1/fill", func(w http.ResponseWriter, r *http.Request) {
 		var req FillReq
 		dec := json.NewDecoder(io.LimitReader(r.Body, 64<<10))
 		dec.DisallowUnknownFields()
 		if dec.Decode(&req) != nil {
-			fail(w, r, "POST /v1/fill", "", errors.New("requête illisible"))
+			fail(w, r, "POST /v1/fill", "", errors.New("request unreadable"))
 			return
 		}
 		req.via = viaAgent
@@ -351,7 +351,7 @@ func (k *Core) registerAgentUse(mux *http.ServeMux, public bool) {
 		if adminLike(r.URL.Path) {
 			code = 403
 		}
-		k.logAgent(true, audit.Event{Peer: peerOf(r).String(), Result: "agent-denied", Method: r.Method, Reason: fmt.Sprintf("%s %s -> %d (hors de la voie agent)", r.Method, cleanText(r.URL.Path, 120), code)})
-		k.guarded(w, code, map[string]string{"error": "non disponible par agent.sock"})
+		k.logAgent(true, audit.Event{Peer: peerOf(r).String(), Result: "agent-denied", Method: r.Method, Reason: fmt.Sprintf("%s %s -> %d (outside the agent path)", r.Method, cleanText(r.URL.Path, 120), code)})
+		k.guarded(w, code, map[string]string{"error": "not available through agent.sock"})
 	})
 }

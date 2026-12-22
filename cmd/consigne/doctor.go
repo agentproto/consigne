@@ -44,34 +44,34 @@ func (d *doctorRep) file(path, name string, want os.FileMode, required bool) os.
 		return nil
 	}
 	if fi.Mode()&os.ModeSymlink != 0 {
-		d.fail(name, "lien symbolique refusé : "+path)
+		d.fail(name, "symbolic link refused: "+path)
 		return fi
 	}
 	if st, ok := fi.Sys().(*syscall.Stat_t); ok && int(st.Uid) != os.Getuid() {
-		d.fail(name, fmt.Sprintf("appartient à l'uid %d, pas à vous", st.Uid))
+		d.fail(name, fmt.Sprintf("belongs to uid %d, not to you", st.Uid))
 	}
 	if perm(fi)&^want != 0 {
-		d.fail(name, fmt.Sprintf("droits %04o, attendu %04o au plus (chmod %o %s)", perm(fi), want, want, path))
+		d.fail(name, fmt.Sprintf("permissions %04o, expected %04o at most (chmod %o %s)", perm(fi), want, want, path))
 	} else {
 		d.ok(name, fmt.Sprintf("droits %04o", perm(fi)))
 	}
 	return fi
 }
 
-// runDoctor : diagnostic local ; ne lit aucune valeur de secret et n'en affiche aucune. Retourne 1 s'il y a un échec.
+// runDoctor: local diagnosis; reads no secret value and displays none. Returns 1 if there is a failure.
 func runDoctor(dir string, asJSON bool) int {
 	d := &doctorRep{}
-	// 1. dossier d'état et fichiers
+	// 1. state directory and files
 	if fi, err := os.Stat(dir); err != nil {
-		d.fail("dossier d'état", "absent : "+dir+" (consigne init --state "+dir+")")
+		d.fail("state directory", "missing: "+dir+" (consigne init --state "+dir+")")
 		return finish(d, asJSON)
 	} else if !fi.IsDir() {
-		d.fail("dossier d'état", "n'est pas un dossier")
+		d.fail("state directory", "is not a directory")
 	}
-	d.file(dir, "dossier d'état", 0o700, true) // toujours 0700 : le socket public vit dans un dossier voisin
-	vfi := d.file(filepath.Join(dir, "vault.sbv"), "coffre (vault.sbv)", 0o600, true)
-	d.file(filepath.Join(dir, "audit.log"), "journal (audit.log)", 0o600, false)
-	// 2. en-tête du coffre (sans phrase de passe)
+	d.file(dir, "state directory", 0o700, true) // always 0700: the public socket lives in a neighboring directory
+	vfi := d.file(filepath.Join(dir, "vault.sbv"), "vault (vault.sbv)", 0o600, true)
+	d.file(filepath.Join(dir, "audit.log"), "log (audit.log)", 0o600, false)
+	// 2. vault header (without passphrase)
 	if vfi != nil {
 		var h struct {
 			V    int    `json:"v"`
@@ -80,24 +80,24 @@ func runDoctor(dir string, asJSON bool) int {
 		}
 		b, _ := os.ReadFile(filepath.Join(dir, "vault.sbv"))
 		if json.Unmarshal(b, &h) != nil || h.V != 1 {
-			d.fail("coffre : format", "en-tête illisible ou version inconnue")
+			d.fail("vault: format", "header unreadable or unknown version")
 		} else if h.Iter < 600_000 {
-			d.warn("coffre : dérivation de clé", fmt.Sprintf("%s, %d tours (< 600 000 recommandés)", h.KDF, h.Iter))
+			d.warn("vault: key derivation", fmt.Sprintf("%s, %d rounds (< 600,000 recommended)", h.KDF, h.Iter))
 		} else {
-			d.ok("coffre : dérivation de clé", fmt.Sprintf("%s, %d tours ; %d octets chiffrés", h.KDF, h.Iter, len(b)))
+			d.ok("vault: key derivation", fmt.Sprintf("%s, %d rounds; %d encrypted bytes", h.KDF, h.Iter, len(b)))
 		}
 	}
-	// 3. autorité locale
+	// 3. local authority
 	if pb, err := os.ReadFile(filepath.Join(dir, "ca.pem")); err != nil {
 		d.fail("AC locale", "ca.pem absent")
 	} else if blk, _ := pem.Decode(pb); blk == nil {
-		d.fail("AC locale", "ca.pem illisible")
+		d.fail("local CA", "ca.pem unreadable")
 	} else if c, err := x509.ParseCertificate(blk.Bytes); err != nil {
 		d.fail("AC locale", err.Error())
 	} else {
 		var bad []string
 		if !c.IsCA || !c.BasicConstraintsValid {
-			bad = append(bad, "pas une AC")
+			bad = append(bad, "not a CA")
 		}
 		crit := false
 		for _, e := range c.Extensions {
@@ -109,64 +109,64 @@ func runDoctor(dir string, asJSON bool) int {
 			bad = append(bad, "basicConstraints non critique")
 		}
 		if c.KeyUsage&x509.KeyUsageCertSign == 0 {
-			bad = append(bad, "keyUsage sans keyCertSign")
+			bad = append(bad, "keyUsage without keyCertSign")
 		}
 		if len(c.SubjectKeyId) == 0 {
-			bad = append(bad, "SKI absent (Python ≥ 3.13 la refuserait)")
+			bad = append(bad, "SKI missing (Python ≥ 3.13 would refuse it)")
 		}
 		if pk, ok := c.PublicKey.(*ecdsa.PublicKey); !ok || pk.Curve != elliptic.P256() {
-			bad = append(bad, "clé non EC P-256")
+			bad = append(bad, "key is not EC P-256")
 		}
 		left := time.Until(c.NotAfter)
 		switch {
 		case len(bad) > 0:
 			d.fail("AC locale", strings.Join(bad, ", "))
 		case left < 0:
-			d.fail("AC locale", "expirée depuis "+c.NotAfter.Format("2006-01-02"))
+			d.fail("local CA", "expired since "+c.NotAfter.Format("2006-01-02"))
 		case left < 30*24*time.Hour:
-			d.warn("AC locale", fmt.Sprintf("expire dans %d jours", int(left.Hours()/24)))
+			d.warn("local CA", fmt.Sprintf("expires in %d days", int(left.Hours()/24)))
 		default:
-			d.ok("AC locale", fmt.Sprintf("SKI, basicConstraints critique, keyCertSign ; expire dans %d jours", int(left.Hours()/24)))
+			d.ok("local CA", fmt.Sprintf("SKI, critical basicConstraints, keyCertSign; expires in %d days", int(left.Hours()/24)))
 		}
 	}
-	// 4. journal
+	// 4. log
 	if b, err := os.ReadFile(filepath.Join(dir, "audit.log")); err == nil {
 		if n, err := audit.Verify(b); err != nil {
-			d.fail("journal : chaîne d'empreintes", fmt.Sprintf("rompue après %d lignes valides", n))
+			d.fail("log: fingerprint chain", fmt.Sprintf("broken after %d valid lines", n))
 		} else {
-			d.ok("journal : chaîne d'empreintes", fmt.Sprintf("intacte, %d lignes", n))
+			d.ok("log: fingerprint chain", fmt.Sprintf("intact, %d lines", n))
 		}
 	}
-	// 5. démon
+	// 5. daemon
 	sock := filepath.Join(dir, "admin.sock")
 	if _, err := os.Lstat(sock); err != nil {
-		d.warn("démon", "arrêté (pas de socket) : consigne serve --state "+dir)
+		d.warn("daemon", "stopped (no socket): consigne serve --state "+dir)
 	} else {
 		d.file(sock, "socket d'administration", 0o600, false)
 		if _, err := os.Lstat(filepath.Join(dir, "agent.sock")); err == nil {
-			d.file(filepath.Join(dir, "agent.sock"), "socket des agents (MCP, API minimale)", 0o600, false)
+			d.file(filepath.Join(dir, "agent.sock"), "agent socket (MCP, minimal API)", 0o600, false)
 		}
 		pub := filepath.Clean(dir) + ".pub"
 		if _, err := os.Lstat(filepath.Join(pub, "agent.sock")); err == nil {
-			d.file(pub, "dossier public du socket agent (voisin de l'état)", 0o711, true)
-			d.file(filepath.Join(pub, "agent.sock"), "socket des agents PUBLIC (run, exec, fill ; 0666 voulu)", 0o666, false)
+			d.file(pub, "agent socket public directory (neighbor of the state)", 0o711, true)
+			d.file(filepath.Join(pub, "agent.sock"), "PUBLIC agent socket (run, exec, fill; 0666 intended)", 0o666, false)
 			if ents, _ := os.ReadDir(pub); len(ents) != 1 {
-				d.fail("dossier public du socket agent", "doit contenir uniquement agent.sock")
+				d.fail("agent socket public directory", "must contain only agent.sock")
 			}
 		}
 		if _, err := os.Lstat(filepath.Join(dir, "pub")); err == nil {
-			d.fail("ancien dossier public <état>/pub", "reliquat : supprimer (le socket public est désormais "+pub+")")
+			d.fail("old public directory <state>/pub", "leftover: remove it (the public socket is now "+pub+")")
 		}
 		if st, _ := callQuiet(dir, "GET", "/v1/requests?status=pending"); st == 200 {
 			var rs []struct{ ID string }
 			_, b := callQuiet(dir, "GET", "/v1/requests?status=pending")
 			json.Unmarshal(b, &rs)
 			if len(rs) > 0 {
-				d.warn("demandes d'accès", fmt.Sprintf("%d en attente : consigne requests", len(rs)))
+				d.warn("access requests", fmt.Sprintf("%d pending: consigne requests", len(rs)))
 			}
 		}
 		if c, err := net.DialTimeout("unix", sock, 2*time.Second); err != nil {
-			d.warn("démon", "socket orphelin (démon arrêté ?) : "+err.Error())
+			d.warn("daemon", "orphan socket (daemon stopped?): "+err.Error())
 		} else {
 			c.Close()
 			var st struct {
@@ -179,29 +179,29 @@ func runDoctor(dir string, asJSON bool) int {
 			}
 			if code, b := callQuiet(dir, "GET", "/v1/status"); code == 200 && json.Unmarshal(b, &st) == nil {
 				if st.Locked {
-					d.warn("coffre", "verrouillé (consigne unlock)")
+					d.warn("vault", "locked (consigne unlock)")
 				} else {
-					d.ok("coffre", fmt.Sprintf("déverrouillé, %d secret(s), %d session(s)", st.Secrets, st.Sessions))
+					d.ok("vault", fmt.Sprintf("unlocked, %d secret(s), %d session(s)", st.Secrets, st.Sessions))
 				}
 				if h, _, err := net.SplitHostPort(st.Listen); err != nil || (h != "127.0.0.1" && h != "::1" && h != "localhost") {
-					d.fail("proxy : adresse d'écoute", st.Listen+" n'est pas la boucle locale")
+					d.fail("proxy: listen address", st.Listen+" is not loopback")
 				} else if c, err := net.DialTimeout("tcp", st.Listen, 2*time.Second); err != nil {
-					d.fail("proxy", "injoignable sur "+st.Listen)
+					d.fail("proxy", "unreachable on "+st.Listen)
 				} else {
 					c.Close()
-					d.ok("proxy", fmt.Sprintf("écoute sur %s (hôtes sans règle : %s)", st.Listen, st.Unknown))
+					d.ok("proxy", fmt.Sprintf("listening on %s (hosts without a rule: %s)", st.Listen, st.Unknown))
 				}
 				if st.Mlock > 0 {
-					d.warn("mémoire", fmt.Sprintf("%d allocation(s) non verrouillée(s) en RAM (limite RLIMIT_MEMLOCK) : les valeurs pourraient être écrites en swap", st.Mlock))
+					d.warn("memory", fmt.Sprintf("%d allocation(s) not locked in RAM (RLIMIT_MEMLOCK limit): values could be written to swap", st.Mlock))
 				} else {
-					d.ok("mémoire", "tampons de secrets verrouillés en RAM (mlock)")
+					d.ok("memory", "secret buffers locked in RAM (mlock)")
 				}
 			} else {
-				d.fail("démon", "API locale injoignable ou réponse invalide")
+				d.fail("daemon", "local API unreachable or invalid response")
 			}
 		}
 	}
-	// 6. environnement du shell courant (noms seulement, jamais de valeur)
+	// 6. current shell environment (names only, never a value)
 	var leaked []string
 	for _, kv := range os.Environ() {
 		k, v, _ := strings.Cut(kv, "=")
@@ -210,20 +210,20 @@ func runDoctor(dir string, asJSON bool) int {
 		}
 	}
 	if len(leaked) > 0 {
-		d.warn("environnement du shell", "variable(s) qui ressemblent à de vraies clés : "+strings.Join(leaked, ", ")+" — à passer par `add` puis `run --` (valeurs non affichées)")
+		d.warn("shell environment", "variable(s) that look like real keys: "+strings.Join(leaked, ", ")+" — pass them through `add` then `run --` (values not displayed)")
 	} else {
-		d.ok("environnement du shell", "aucune variable ressemblant à une clé réelle")
+		d.ok("shell environment", "no variable looking like a real key")
 	}
 	for _, k := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"} {
 		if v := os.Getenv(k); v != "" && !strings.Contains(v, "session:") {
-			d.warn("environnement du shell", k+" est déjà défini (un autre proxy ?) ; `run --` le remplace pour la commande lancée")
+			d.warn("shell environment", k+" is already set (another proxy?); `run --` replaces it for the launched command")
 			break
 		}
 	}
 	if h := os.Getenv("CONSIGNE_HOME"); h != "" && h != dir {
-		d.warn("environnement du shell", "CONSIGNE_HOME="+h+" diffère du dossier diagnostiqué")
+		d.warn("shell environment", "CONSIGNE_HOME="+h+" differs from the diagnosed directory")
 	}
-	d.ok("binaire", fmt.Sprintf("consigne %s, %s %s/%s", version, runtime.Version(), runtime.GOOS, runtime.GOARCH))
+	d.ok("binary", fmt.Sprintf("consigne %s, %s %s/%s", version, runtime.Version(), runtime.GOOS, runtime.GOARCH))
 	return finish(d, asJSON)
 }
 
@@ -249,7 +249,7 @@ func finish(d *doctorRep, asJSON bool) int {
 			}
 			fmt.Println()
 		}
-		fmt.Printf("\n%d échec(s), %d avertissement(s)\n", fails, warns)
+		fmt.Printf("\n%d failure(s), %d warning(s)\n", fails, warns)
 	}
 	if fails > 0 {
 		return 1

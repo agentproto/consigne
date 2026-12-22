@@ -12,18 +12,18 @@ import (
 	"github.com/agentproto/consigne/internal/model"
 )
 
-// Les profils utilisateur vivent dans <état>/profiles.d/<nom>.json (0600, dossier 0700). Rien de secret : origines,
-// méthodes, emplacement du jeton, variable d'environnement, préfixes de faux jeton.
+// User profiles live in <state>/profiles.d/<name>.json (0600, 0700 directory). Nothing secret: origins,
+// methods, token location, environment variable, fake-token prefixes.
 
 const subdir = "profiles.d"
 
-// ErrNotFound : aucun profil utilisateur de ce nom.
-var ErrNotFound = errors.New("profil utilisateur introuvable")
+// ErrNotFound: no user profile of this name.
+var ErrNotFound = errors.New("user profile not found")
 
-// Dir : dossier des profils utilisateur pour un dossier d'état.
+// Dir: user profiles directory for a state directory.
 func Dir(stateDir string) string { return filepath.Join(stateDir, subdir) }
 
-// ValidName : nom sûr (nom de fichier, argument de commande) : [a-z0-9][a-z0-9_-]*, 40 caractères au plus.
+// ValidName: safe name (file name, command argument): [a-z0-9][a-z0-9_-]*, 40 characters at most.
 func ValidName(s string) bool {
 	if s == "" || len(s) > 40 {
 		return false
@@ -37,19 +37,19 @@ func ValidName(s string) bool {
 	return true
 }
 
-// ValidOrigin : https://hôte[:port], sans chemin ; joker permis seulement en tête d'un domaine (https://*.exemple.com).
+// ValidOrigin: https://host[:port], without path; wildcard allowed only at the head of a domain (https://*.example.com).
 func ValidOrigin(o string) error {
 	if !strings.HasPrefix(o, "https://") {
-		return errors.New("origine : https://hôte[:port] attendu")
+		return errors.New("origin: https://host[:port] expected")
 	}
 	host := strings.TrimPrefix(o, "https://")
 	if host == "" || strings.ContainsAny(host, "/?# @\\\x00") || strings.ContainsFunc(host, func(r rune) bool { return r < 0x21 || r > 0x7e }) {
-		return errors.New("origine : schéma + hôte seulement (pas de chemin, d'espace ni d'identifiant)")
+		return errors.New("origin: scheme + host only (no path, space or identifier)")
 	}
 	if strings.Contains(host, "*") {
 		h, _, _ := strings.Cut(host, ":")
 		if !strings.HasPrefix(h, "*.") || strings.Count(h, "*") != 1 || strings.Count(h, ".") < 2 {
-			return errors.New("origine : le joker est permis seulement en tête d'un domaine (https://*.exemple.com)")
+			return errors.New("origin: the wildcard is only allowed at the head of a domain (https://*.example.com)")
 		}
 	}
 	return nil
@@ -78,32 +78,32 @@ func plainText(s string, max int) bool {
 	})
 }
 
-// ValidLocation vérifie un emplacement d'injection.
+// ValidLocation checks an injection location.
 func ValidLocation(l model.Location) error {
 	if l.Type != "header" {
-		return errors.New("emplacement : seul le type header existe")
+		return errors.New("location: only the header type exists")
 	}
 	if !isToken(l.Name, "-_") {
-		return errors.New("emplacement : nom d'en-tête invalide")
+		return errors.New("location: invalid header name")
 	}
 	switch l.Scheme {
 	case "bearer", "basic", "raw", "userraw":
 	default:
-		return errors.New("emplacement : schéma bearer|basic|raw|userraw")
+		return errors.New("location: scheme bearer|basic|raw|userraw")
 	}
 	if strings.ContainsAny(l.User, ":\r\n\x00") || len(l.User) > 128 {
-		return errors.New("emplacement : utilisateur invalide")
+		return errors.New("location: invalid user")
 	}
 	return nil
 }
 
-// Validate vérifie un profil utilisateur (simple, sans signature). Les profils intégrés ne passent pas par ici.
+// Validate checks a user profile (simple, without signing). Built-in profiles do not go through here.
 func (p Profile) Validate() error {
 	if !ValidName(p.Name) {
-		return errors.New("nom de profil invalide ([a-z0-9][a-z0-9_-]*, 40 caractères au plus)")
+		return errors.New("invalid profile name ([a-z0-9][a-z0-9_-]*, 40 characters at most)")
 	}
 	if len(p.Origins) == 0 {
-		return errors.New("au moins une origine (--origin https://hôte)")
+		return errors.New("at least one origin (--origin https://host)")
 	}
 	for _, o := range p.Origins {
 		if err := ValidOrigin(o); err != nil {
@@ -112,12 +112,12 @@ func (p Profile) Validate() error {
 	}
 	for _, m := range p.Methods {
 		if !has(validMethods, m) {
-			return fmt.Errorf("méthode invalide %q (%s)", m, strings.Join(validMethods, " "))
+			return fmt.Errorf("invalid method %q (%s)", m, strings.Join(validMethods, " "))
 		}
 	}
 	for _, pre := range p.PathPrefixes {
 		if !strings.HasPrefix(pre, "/") || strings.ContainsAny(pre, " ?#\r\n\x00") || len(pre) > 256 {
-			return fmt.Errorf("préfixe de chemin invalide %q (doit commencer par /)", pre)
+			return fmt.Errorf("invalid path prefix %q (must start with /)", pre)
 		}
 	}
 	for _, l := range p.Locations {
@@ -126,21 +126,21 @@ func (p Profile) Validate() error {
 		}
 	}
 	if p.Sign == "" && len(p.Locations) == 0 {
-		return errors.New("au moins un emplacement (--location header:NOM:SCHÉMA)")
+		return errors.New("at least one location (--location header:NAME:SCHEME)")
 	}
 	if p.Env != "" {
 		c := p.Env[0]
 		if !(c == '_' || c >= 'A' && c <= 'Z') || !isToken(p.Env, "_") || p.Env != strings.ToUpper(p.Env) || len(p.Env) > 64 {
-			return errors.New("variable d'environnement : MAJUSCULES, chiffres et _ (ex. NOM_API_KEY)")
+			return errors.New("environment variable: UPPERCASE letters, digits and _ (e.g. NAME_API_KEY)")
 		}
 	}
 	for _, f := range p.FakePrefixes {
 		if f == "" || len(f) > 32 || !isToken(f, "_-.") {
-			return fmt.Errorf("préfixe de faux jeton invalide %q", f)
+			return fmt.Errorf("invalid fake-token prefix %q", f)
 		}
 	}
 	if !plainText(p.Title, 120) || !plainText(p.Note, 500) {
-		return errors.New("titre (120) et note (500) : texte simple, sans caractères de contrôle")
+		return errors.New("title (120) and note (500): plain text, no control characters")
 	}
 	return nil
 }
@@ -156,10 +156,10 @@ func has(l []string, x string) bool {
 
 func path(dir, name string) string { return filepath.Join(Dir(dir), name+".json") }
 
-// LoadUser lit un profil utilisateur.
+// LoadUser reads a user profile.
 func LoadUser(dir, name string) (Profile, error) {
 	if !ValidName(name) {
-		return Profile{}, errors.New("nom de profil invalide")
+		return Profile{}, errors.New("invalid profile name")
 	}
 	b, err := os.ReadFile(path(dir, name))
 	if errors.Is(err, os.ErrNotExist) {
@@ -170,16 +170,16 @@ func LoadUser(dir, name string) (Profile, error) {
 	}
 	var p Profile
 	if err := json.Unmarshal(b, &p); err != nil {
-		return Profile{}, fmt.Errorf("profil %s illisible : %w", name, err)
+		return Profile{}, fmt.Errorf("profile %s unreadable: %w", name, err)
 	}
 	if p.Name != name {
-		return Profile{}, fmt.Errorf("profil %s : le nom du fichier et le contenu diffèrent", name)
+		return Profile{}, fmt.Errorf("profile %s: the file name and the content differ", name)
 	}
 	p.Source = SourceUser
 	return p, nil
 }
 
-// ListUser : profils utilisateur valides, triés par nom (les fichiers invalides sont ignorés).
+// ListUser: valid user profiles, sorted by name (invalid files are ignored).
 func ListUser(dir string) ([]Profile, error) {
 	ents, err := os.ReadDir(Dir(dir))
 	if errors.Is(err, os.ErrNotExist) {
@@ -204,14 +204,14 @@ func ListUser(dir string) ([]Profile, error) {
 	return out, nil
 }
 
-// SaveUser écrit (atomiquement, 0600) un profil utilisateur. Le profil doit être valide, sauf une surcharge d'un profil
-// intégré à signature (champs Sign/Parts conservés tels quels).
+// SaveUser writes (atomically, 0600) a user profile. The profile must be valid, except an override of a signing
+// built-in profile (Sign/Parts fields kept as is).
 func SaveUser(dir string, p Profile) error {
 	if err := p.Validate(); err != nil {
 		return err
 	}
 	if p.Sign != "" && p.Sign != model.SignAWS && p.Sign != model.SignOVH {
-		return errors.New("signature inconnue")
+		return errors.New("unknown signature")
 	}
 	p.Source = ""
 	d := Dir(dir)
@@ -242,10 +242,10 @@ func SaveUser(dir string, p Profile) error {
 	return os.Rename(tmp.Name(), path(dir, p.Name))
 }
 
-// RemoveUser supprime un profil utilisateur (un profil intégré surchargé redevient visible).
+// RemoveUser deletes a user profile (an overridden built-in profile becomes visible again).
 func RemoveUser(dir, name string) error {
 	if !ValidName(name) {
-		return errors.New("nom de profil invalide")
+		return errors.New("invalid profile name")
 	}
 	err := os.Remove(path(dir, name))
 	if errors.Is(err, os.ErrNotExist) {
