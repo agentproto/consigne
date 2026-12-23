@@ -378,7 +378,7 @@ func (k *Core) AgentHandler() http.Handler { return k.agentMux(false) }
 func (k *Core) PublicAgentHandler() http.Handler {
 	mux := http.NewServeMux()
 	k.registerAgentUse(mux, true)
-	return limitBody(k.onlyUIDs(mux))
+	return limitBody(k.withLaneSession(k.onlyUIDs(mux)))
 }
 
 func (k *Core) agentMux(public bool) http.Handler {
@@ -475,7 +475,7 @@ func (k *Core) agentMux(public bool) http.Handler {
 		k.guarded(w, 200, req)
 	})
 	k.registerAgentUse(mux, false)
-	return limitBody(mux)
+	return limitBody(k.withLaneSession(mux))
 }
 
 // AgentSpace: what the agent lane learns about a space. Never a value or a fake token, nothing about other users.
@@ -591,7 +591,7 @@ func (k *Core) publicRequests(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/requests", func(w http.ResponseWriter, r *http.Request) {
 		p := peerOf(r)
 		if !p.OK {
-			k.logAgent(true, audit.Event{Result: "agent-denied", Method: r.Method, Reason: "POST /v1/requests: peer not identified"})
+			k.logAgent(true, audit.Event{Session: sessOf(r), Result: "agent-denied", Method: r.Method, Reason: "POST /v1/requests: peer not identified"})
 			k.guarded(w, 403, map[string]string{"error": "peer not identified"})
 			return
 		}
@@ -631,7 +631,7 @@ func (k *Core) publicRequests(mux *http.ServeMux) {
 			}
 		}
 		if pending >= maxAgentReqUID {
-			k.logAgent(true, audit.Event{Peer: p.String(), Result: "agent-denied", Reason: "POST /v1/requests: too many pending requests for this user"})
+			k.logAgent(true, audit.Event{Peer: p.String(), Session: sessOf(r), Result: "agent-denied", Reason: "POST /v1/requests: too many pending requests for this user"})
 			k.guarded(w, 429, map[string]string{"error": fmt.Sprintf("at most %d pending requests per user", maxAgentReqUID)})
 			return
 		}
@@ -657,7 +657,7 @@ func (k *Core) publicRequests(mux *http.ServeMux) {
 		}
 		k.as.reqOwner[req.ID] = p.UID
 		k.as.mu.Unlock()
-		k.logAgent(false, audit.Event{Peer: p.String(), Result: "agent-call", Secret: cleanText(in.Secret, 200), Space: cleanText(in.Space, 80), Reason: "POST /v1/requests -> 200"})
+		k.logAgent(false, audit.Event{Peer: p.String(), Session: sessOf(r), Result: "agent-call", Secret: cleanText(in.Secret, 200), Space: cleanText(in.Space, 80), Reason: "POST /v1/requests -> 200"})
 		k.guarded(w, 200, req)
 	})
 	mux.HandleFunc("GET /v1/requests/{id}", func(w http.ResponseWriter, r *http.Request) {
@@ -721,7 +721,7 @@ func (k *Core) onlyUIDs(h http.Handler) http.Handler {
 			}
 		}
 		if !ok {
-			k.logAgent(true, audit.Event{Peer: p.String(), Result: "agent-denied", Method: r.Method, Reason: "user outside the --agent-uid list"})
+			k.logAgent(true, audit.Event{Peer: p.String(), Session: sessOf(r), Result: "agent-denied", Method: r.Method, Reason: "user outside the --agent-uid list"})
 			k.guarded(w, 403, map[string]string{"error": "user not authorized"})
 			return
 		}

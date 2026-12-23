@@ -26,6 +26,8 @@ type ExecReq struct {
 	Argv        []string `json:"argv"`
 	Timeout     string   `json:"timeout,omitempty"`
 	via         string   // "agent" if the call comes from agent.sock
+	peer        string   // socket peer of an agent-lane call
+	session     string   // validated session of an agent-lane call ("" = session-less)
 }
 
 // ExecResp: FILTERED output (values and usual forms replaced by ***).
@@ -72,8 +74,8 @@ func cmdLine(argv []string) string {
 	return cleanText(s, 320)
 }
 
-func (k *Core) denyExec(via string, names []string, argv []string, why string) error {
-	k.E.Audit.Record(audit.Event{Via: via, Result: "exec-denied", Secret: strings.Join(names, ","), Reason: why + " : " + cmdLine(argv)})
+func (k *Core) denyExec(req ExecReq, names []string, argv []string, why string) error {
+	k.E.Audit.Record(audit.Event{Via: req.via, Peer: req.peer, Session: req.session, Result: "exec-denied", Secret: strings.Join(names, ","), Reason: why + " : " + cmdLine(argv)})
 	return errors.New("exec refused: " + why)
 }
 
@@ -122,10 +124,10 @@ func (k *Core) Exec(req ExecReq) (ExecResp, error) {
 		names = append(names, req.StdinSecret)
 	}
 	if req.via == viaAgent && k.AgentExecOff {
-		return resp, k.refuseAgentLane("exec", names)
+		return resp, k.refuseAgentLane("exec", names, req.peer, req.session)
 	}
 	if req.via == viaAgent {
-		if err := k.agentSpaceBlocked("exec", names); err != nil {
+		if err := k.agentSpaceBlocked("exec", names, req.peer, req.session); err != nil {
 			return resp, err
 		}
 	}
@@ -143,7 +145,7 @@ func (k *Core) Exec(req ExecReq) (ExecResp, error) {
 		dedup[n] = true
 	}
 	if strings.Contains(req.Argv[0], "{") {
-		return resp, k.denyExec(req.via, names, req.Argv, "no {NAME} in the command name")
+		return resp, k.denyExec(req, names, req.Argv, "no {NAME} in the command name")
 	}
 	timeout := 60 * time.Second
 	if req.Timeout != "" {
@@ -158,7 +160,7 @@ func (k *Core) Exec(req ExecReq) (ExecResp, error) {
 			timeout = agentMaxExec
 		}
 		if !k.acquireAgentSlot() {
-			return resp, k.denyExec(req.via, names, req.Argv, "too many simultaneous exec/fill on the agent path")
+			return resp, k.denyExec(req, names, req.Argv, "too many simultaneous exec/fill on the agent path")
 		}
 		defer k.releaseAgentSlot()
 	}
@@ -166,11 +168,11 @@ func (k *Core) Exec(req ExecReq) (ExecResp, error) {
 	path := req.Argv[0]
 	if !filepath.IsAbs(path) {
 		if strings.Contains(path, "/") {
-			return resp, k.denyExec(req.via, names, req.Argv, "relative path refused")
+			return resp, k.denyExec(req, names, req.Argv, "relative path refused")
 		}
 		p, err := exec.LookPath(path)
 		if err != nil {
-			return resp, k.denyExec(req.via, names, req.Argv, "command not found")
+			return resp, k.denyExec(req, names, req.Argv, "command not found")
 		}
 		path = p
 	}
@@ -219,11 +221,11 @@ func (k *Core) Exec(req ExecReq) (ExecResp, error) {
 	}
 	defer wipe()
 	if denyWhy != "" {
-		return resp, k.denyExec(req.via, names, req.Argv, denyWhy)
+		return resp, k.denyExec(req, names, req.Argv, denyWhy)
 	}
 	for _, n := range req.Secrets {
 		if execx.Placeholders(req.Argv, n) == 0 {
-			return resp, k.denyExec(req.via, names, req.Argv, "{"+n+"} missing from the arguments")
+			return resp, k.denyExec(req, names, req.Argv, "{"+n+"} missing from the arguments")
 		}
 	}
 	argSecrets := map[string][]byte{}
@@ -294,7 +296,7 @@ func (k *Core) Exec(req ExecReq) (ExecResp, error) {
 	if runErr != nil && code < 0 {
 		resp.Stderr += "\n" + string(execx.Redact([]byte(runErr.Error()), all))
 	}
-	k.E.Audit.Record(audit.Event{Via: req.via, Result: "exec", Secret: strings.Join(names, ","), Reason: fmt.Sprintf("%s -> %s (exit %d)", cmdLine(req.Argv), path, code)})
+	k.E.Audit.Record(audit.Event{Via: req.via, Peer: req.peer, Session: req.session, Result: "exec", Secret: strings.Join(names, ","), Reason: fmt.Sprintf("%s -> %s (exit %d)", cmdLine(req.Argv), path, code)})
 	return resp, nil
 }
 
@@ -305,6 +307,8 @@ type FillReq struct {
 	Selector      string `json:"selector"`
 	PageURLPrefix string `json:"page_url_prefix,omitempty"`
 	via           string
+	peer          string
+	session       string
 }
 
 // FillResp: never the value.
@@ -317,10 +321,10 @@ type FillResp struct {
 func (k *Core) Fill(req FillReq) (FillResp, error) {
 	var out FillResp
 	if req.via == viaAgent && k.AgentExecOff {
-		return out, k.refuseAgentLane("fill", []string{req.Secret})
+		return out, k.refuseAgentLane("fill", []string{req.Secret}, req.peer, req.session)
 	}
 	if req.via == viaAgent {
-		if err := k.agentSpaceBlocked("fill", []string{req.Secret}); err != nil {
+		if err := k.agentSpaceBlocked("fill", []string{req.Secret}, req.peer, req.session); err != nil {
 			return out, err
 		}
 	}
@@ -347,7 +351,7 @@ func (k *Core) Fill(req FillReq) (FillResp, error) {
 		}
 	}()
 	deny := func(why string) (FillResp, error) {
-		k.E.Audit.Record(audit.Event{Via: req.via, Result: "fill-denied", Secret: req.Secret, Reason: cleanText(why, 200)})
+		k.E.Audit.Record(audit.Event{Via: req.via, Peer: req.peer, Session: req.session, Result: "fill-denied", Secret: req.Secret, Reason: cleanText(why, 200)})
 		return out, errors.New("fill refused: " + why)
 	}
 	switch {
@@ -383,9 +387,9 @@ func (k *Core) Fill(req FillReq) (FillResp, error) {
 	res, err := cdp.Fill(cdp.Request{CDP: endpoint, Selector: req.Selector, PageURLPrefix: req.PageURLPrefix, AllowHosts: meta.Rule.FillAllowHosts, FieldTypes: meta.Rule.FillFieldTypes, Value: val, Verify: verify})
 	if err != nil {
 		msg := string(execx.Redact([]byte(err.Error()), [][]byte{val}))
-		k.E.Audit.Record(audit.Event{Via: req.via, Result: "fill-denied", Secret: req.Secret, Host: res.Origin, Reason: cleanText(msg, 200)})
+		k.E.Audit.Record(audit.Event{Via: req.via, Peer: req.peer, Session: req.session, Result: "fill-denied", Secret: req.Secret, Host: res.Origin, Reason: cleanText(msg, 200)})
 		return out, errors.New("fill : " + msg)
 	}
-	k.E.Audit.Record(audit.Event{Via: req.via, Result: "fill", Secret: req.Secret, Host: res.Origin, Reason: "field " + res.Type + " filled via CDP (value not read)"})
+	k.E.Audit.Record(audit.Event{Via: req.via, Peer: req.peer, Session: req.session, Result: "fill", Secret: req.Secret, Host: res.Origin, Reason: "field " + res.Type + " filled via CDP (value not read)"})
 	return FillResp{Origin: res.Origin, Type: res.Type}, nil
 }

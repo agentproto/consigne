@@ -536,7 +536,7 @@ func execSecret(p *parsed) {
 	}
 	req := map[string]any{"secrets": p.m["secret"], "argv": p.rem, "stdin_secret": p.s["stdin-secret"], "stdin_newline": p.b["stdin-newline"], "timeout": p.s["timeout"]}
 	body, _ := json.Marshal(req)
-	c, b := call(p.dir(), "POST", "/v1/exec", map[string]string{"Content-Type": "application/json"}, body)
+	c, b := call(p.dir(), "POST", "/v1/exec", laneHeaders(), body)
 	if c != 200 {
 		apiErr(c, b)
 	}
@@ -570,7 +570,7 @@ func fillSecret(p *parsed) {
 		die(errors.New("fill --secret NOM --cdp http://127.0.0.1:PORT --selector 'input[type=password]' [--page-url-prefix URL]"))
 	}
 	body, _ := json.Marshal(map[string]string{"secret": p.s["secret"], "cdp": p.s["cdp"], "selector": p.s["selector"], "page_url_prefix": p.s["page-url-prefix"]})
-	c, b := call(p.dir(), "POST", "/v1/fill", map[string]string{"Content-Type": "application/json"}, body)
+	c, b := call(p.dir(), "POST", "/v1/fill", laneHeaders(), body)
 	if c != 200 {
 		apiErr(c, b)
 	}
@@ -584,4 +584,14 @@ func fillSecret(p *parsed) {
 	}
 	json.Unmarshal(b, &r)
 	fmt.Printf("field %s filled on %s (value not displayed, not read back)\n", r.Type, r.Origin)
+}
+
+// laneHeaders: JSON content type, plus the session identifier when run exported one (CONSIGNE_SESSION), so the
+// daemon can attribute the call to that session in its audit log. The daemon validates it; it is never a label.
+func laneHeaders() map[string]string {
+	h := map[string]string{"Content-Type": "application/json"}
+	if id := os.Getenv("CONSIGNE_SESSION"); id != "" {
+		h["X-Consigne-Session"] = id
+	}
+	return h
 }
