@@ -288,6 +288,7 @@ func (k *Core) ServeConsoleSocket(path string, uid int) (net.Listener, error) {
 						}
 						k.E.Audit.Record(audit.Event{Result: "console-denied", Reason: reason, Peer: peerString(peerUID, peerPID, ok)})
 					}
+					drainRefusedRequest(conn)
 					writeConsoleHTTPError(conn, http.StatusForbidden, "peer not authorized")
 					return
 				}
@@ -358,6 +359,39 @@ func peerString(uid, pid int, ok bool) string {
 		return "uid=? pid=?"
 	}
 	return "uid=" + strconv.Itoa(uid) + " pid=" + strconv.Itoa(pid)
+}
+
+// Bounds for reading a refused peer's request before answering it.
+const (
+	refusedDrainMax      = 16 << 10
+	refusedDrainDeadline = 250 * time.Millisecond
+)
+
+// drainRefusedRequest reads and discards the request head of a refused peer
+// (up to the blank line ending the headers), bounded in size and time, so a
+// well-behaved client has finished writing before the 403 is sent and the
+// connection closed; otherwise its write could fail with EPIPE/ECONNRESET.
+// A slow or silent peer is never waited on beyond the short deadline.
+func drainRefusedRequest(conn net.Conn) {
+	_ = conn.SetReadDeadline(time.Now().Add(refusedDrainDeadline))
+	defer conn.SetReadDeadline(time.Time{})
+	buf := make([]byte, 4096)
+	var tail []byte
+	total := 0
+	for total < refusedDrainMax {
+		n, err := conn.Read(buf)
+		total += n
+		tail = append(tail, buf[:n]...)
+		if strings.Contains(string(tail), "\r\n\r\n") {
+			return
+		}
+		if len(tail) > 3 {
+			tail = tail[len(tail)-3:]
+		}
+		if err != nil {
+			return
+		}
+	}
 }
 
 func writeConsoleHTTPError(conn net.Conn, code int, msg string) {
