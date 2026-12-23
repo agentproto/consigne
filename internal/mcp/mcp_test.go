@@ -3,6 +3,8 @@ package mcp
 import (
 	"bytes"
 	"encoding/json"
+	"regexp"
+	"sort"
 	"strings"
 	"testing"
 )
@@ -135,6 +137,145 @@ func TestGuardNoFalsePositive(t *testing.T) {
 	for _, bad := range []string{"sk_live_" + strings.Repeat("a", 20), "Authorization: Bearer abcdefghijklmnopqrstuvwx", "-----BEGIN PRIVATE KEY-----", "AKIA" + strings.Repeat("A", 16)} {
 		if Guard(bad) == bad {
 			t.Errorf("not masked: %s", bad)
+		}
+	}
+}
+
+// publicFake mimics the public agent lane: allowlisted routes only, reduced answers, no log.
+type publicFake struct{ calls []string }
+
+func (f *publicFake) Lane() string { return LanePublic }
+func (f *publicFake) Do(method, path string, body []byte) (int, []byte, error) {
+	f.calls = append(f.calls, method+" "+path)
+	switch {
+	case strings.HasPrefix(path, "/v1/secrets"):
+		return 200, []byte(`[{"name":"ANTHROPIC","env_vars":["ANTHROPIC_API_KEY"]}]`), nil
+	case path == "/v1/status":
+		return 200, []byte(`{"locked":false}`), nil
+	case path == "/v1/requests":
+		return 200, []byte(`{"id":"req_0123456789","status":"pending"}`), nil
+	case strings.HasPrefix(path, "/v1/requests/"):
+		return 200, []byte(`{"id":"req_0123456789","status":"pending"}`), nil
+	}
+	return 404, []byte(`{"error":"not available through agent.sock"}`), nil
+}
+
+func resultOf(t *testing.T, m map[string]any) (map[string]any, bool) {
+	t.Helper()
+	res, _ := m["result"].(map[string]any)
+	if res == nil {
+		t.Fatalf("no result: %v", m)
+	}
+	txt := res["content"].([]any)[0].(map[string]any)["text"].(string)
+	var v map[string]any
+	if err := json.Unmarshal([]byte(txt), &v); err != nil {
+		t.Fatalf("not JSON: %q", txt)
+	}
+	return v, res["isError"] == true
+}
+
+func TestPublicLane(t *testing.T) {
+	f := &publicFake{}
+	s := &Server{Backend: f, Version: "t"}
+	// allowed tools keep working
+	for _, c := range []struct{ call, key string }{
+		{call("secrets_list", `{}`), "secrets"},
+		{call("secrets_status", `{}`), "locked"},
+		{call("secrets_request_access", `{"secret":"ANTHROPIC","reason":"need it","methods":["POST"]}`), "id"},
+		{call("secrets_request_status", `{"id":"req_0123456789"}`), "status"},
+	} {
+		v, isErr := resultOf(t, rpc(t, s, c.call)[0])
+		if isErr || v[c.key] == nil {
+			t.Errorf("%s must work on the public lane: %v", c.call, v)
+		}
+	}
+	// admin-only tools answer a structured lane_unavailable, without calling the daemon
+	f.calls = nil
+	for _, c := range []string{call("secrets_audit_tail", `{"n":5}`), call("secrets_profiles", `{}`)} {
+		v, isErr := resultOf(t, rpc(t, s, c)[0])
+		if !isErr || v["code"] != CodeLaneUnavailable || v["lane"] != LanePublic || v["tool"] == nil {
+			t.Errorf("expected lane_unavailable: %v", v)
+		}
+	}
+	if len(f.calls) != 0 {
+		t.Fatalf("lane-gated tools must not reach the daemon: %v", f.calls)
+	}
+	// explicit lane on the server wins over the backend; the agent lane serves every tool
+	s = &Server{Backend: &fake{}, Version: "t", Lane: LaneAgent}
+	if v, isErr := resultOf(t, rpc(t, s, call("secrets_audit_tail", `{"n":5}`))[0]); isErr {
+		t.Errorf("agent lane: %v", v)
+	}
+}
+
+func TestEveryToolHasLanes(t *testing.T) {
+	for _, d := range toolDefs() {
+		if len(toolLanes[d.Name]) == 0 {
+			t.Errorf("tool %s has no lane declared", d.Name)
+		}
+	}
+	if len(toolLanes) != len(toolDefs()) {
+		t.Error("toolLanes lists a tool that does not exist")
+	}
+}
+
+// Structure test: no tool schema may accept (or be named after) a secret value, passphrase, token or fake token.
+func TestSchemasAcceptNoValue(t *testing.T) {
+	// the exact allowed property set per tool: adding any property (whatever its name) must be a conscious change here
+	wantProps := map[string][]string{
+		"secrets_list": {"spaces"}, "secrets_profiles": {}, "secrets_status": {},
+		"secrets_audit_tail":     {"n"},
+		"secrets_request_access": {"methods", "path_prefixes", "reason", "secret"},
+		"secrets_request_status": {"id"},
+	}
+	bad := regexp.MustCompile(`(?i)value|passphrase|password|token|fake|key|credential|secret_value|plaintext`)
+	for _, d := range toolDefs() {
+		if d.InputSchema["additionalProperties"] != false {
+			t.Errorf("%s: schema must be closed", d.Name)
+		}
+		props, _ := d.InputSchema["properties"].(map[string]any)
+		var got []string
+		for k, v := range props {
+			got = append(got, k)
+			if bad.MatchString(k) {
+				t.Errorf("%s: property %q could carry a value", d.Name, k)
+			}
+			// no nested object, no free-form schema: only scalars and flat lists
+			pm, _ := v.(map[string]any)
+			switch pm["type"] {
+			case "string", "integer":
+			case "array":
+				it, _ := pm["items"].(map[string]any)
+				if it["type"] != "string" {
+					t.Errorf("%s.%s: array items must be strings: %v", d.Name, k, it)
+				}
+			default:
+				t.Errorf("%s.%s: unexpected schema type %v", d.Name, k, pm["type"])
+			}
+		}
+		sort.Strings(got)
+		if want := wantProps[d.Name]; strings.Join(got, ",") != strings.Join(want, ",") {
+			t.Errorf("%s: properties %v, expected exactly %v", d.Name, got, want)
+		}
+		if bad.MatchString(d.Name) {
+			t.Errorf("tool name %q suggests a value", d.Name)
+		}
+	}
+}
+
+func TestSecretsListForwardsSpaces(t *testing.T) {
+	f := &publicFake{}
+	s := &Server{Backend: f, Version: "t"}
+	if v, isErr := resultOf(t, rpc(t, s, call("secrets_list", `{"spaces":["acme/prod","legacy"]}`))[0]); isErr || v["secrets"] == nil {
+		t.Fatalf("%v", v)
+	}
+	if got := f.calls[len(f.calls)-1]; got != "GET /v1/secrets?space=acme%2Fprod&space=legacy" {
+		t.Fatalf("forwarded %q", got)
+	}
+	for _, bad := range []string{`{"spaces":["../x"]}`, `{"spaces":["Acme/prod"]}`, `{"spaces":"acme/prod"}`, `{"spaces":["a/b","c/d","e/f","g/h","i/j","k/l","m/n","o/p","q/r","s/t","u/v","w/x","y/z","a/a","b/b","c/c","d/d"]}`} {
+		n := len(f.calls)
+		rpc(t, s, call("secrets_list", bad))
+		if len(f.calls) != n {
+			t.Errorf("%s reached the daemon", bad)
 		}
 	}
 }
