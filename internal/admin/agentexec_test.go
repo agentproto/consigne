@@ -15,14 +15,17 @@ func TestDefaultAgentExecOff(t *testing.T) {
 		uid  int
 		list []int
 		off  bool
+		pub  bool
 	}{
-		{501, nil, false},
-		{501, []int{501}, false},
-		{501, []int{502}, true},
-		{501, []int{501, 502}, true},
-		{0, []int{501}, true},
+		{501, nil, false, false},
+		{501, []int{501}, false, false},
+		{501, []int{502}, true, false},
+		{501, []int{501, 502}, true, false},
+		{0, []int{501}, true, false},
+		{501, nil, true, true},
+		{501, []int{501}, false, true},
 	} {
-		if got := DefaultAgentExecOff(c.uid, c.list); got != c.off {
+		if got := DefaultAgentExecOff(c.uid, c.list, c.pub); got != c.off {
 			t.Errorf("uid %d list %v: got %v want %v", c.uid, c.list, got, c.off)
 		}
 	}
@@ -172,5 +175,23 @@ func TestApprovalRefusedWithExecOn(t *testing.T) {
 	k.AgentExecOff = true
 	if err := k.Unlock([]byte("test passphrase 123")); err != nil {
 		t.Fatalf("unlock with exec off: %v", err)
+	}
+}
+
+func TestAgentExecOffDenialsAreCapped(t *testing.T) {
+	k, echo := execOffCore(t)
+	k.AgentExecOff = true
+	logBuf.Reset()
+	for i := 0; i < 100; i++ {
+		if _, err := k.Exec(ExecReq{Secrets: []string{"acct/pwd"}, Argv: []string{echo}, via: viaAgent}); err == nil {
+			t.Fatal("exec accepted")
+		}
+		if _, err := k.Fill(FillReq{Secret: "acct/pwd", via: viaAgent}); err == nil {
+			t.Fatal("fill accepted")
+		}
+	}
+	n := strings.Count(logBuf.String(), "-denied")
+	if n == 0 || n > 30 {
+		t.Fatalf("%d denial lines, want 1..30", n)
 	}
 }

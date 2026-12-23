@@ -440,7 +440,6 @@ func TestAgentRequiresExactArgsAndFixedCDP(t *testing.T) {
 	}
 }
 
-// N2: exec runs in a private daemon directory (0700), never /tmp, removed afterwards.
 // N3: a limited administration session (secrets=) is indexed by stable identifier; it injects the right secret.
 func TestAdminSessionScopeByName(t *testing.T) {
 	k := newCore(t)

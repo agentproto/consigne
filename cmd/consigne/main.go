@@ -427,17 +427,12 @@ func serve(p *parsed) {
 			core.AgentUIDs = append(core.AgentUIDs, n)
 		}
 	}
-	execOff := admin.DefaultAgentExecOff(os.Getuid(), core.AgentUIDs)
-	switch p.s["agent-exec"] {
-	case "":
-	case "off":
-		execOff = true
-	case "on":
-		execOff = false
-	default:
-		die(errors.New("--agent-exec: off or on"))
+	execOff, execWhy, err := agentExecMode(p.s["agent-exec"], os.Getuid(), core.AgentUIDs, agentDir != "")
+	if err != nil {
+		die(err)
 	}
 	core.AgentExecOff = execOff
+	fmt.Fprintf(os.Stderr, "consigne: agent-lane exec/fill %s (%s)\n", map[bool]string{true: "OFF", false: "ON"}[execOff], execWhy)
 	if al := p.s["auto-lock"]; al != "" {
 		d, err := time.ParseDuration(al)
 		if err != nil {
@@ -506,6 +501,23 @@ func serve(p *parsed) {
 	os.Remove(core.SockPath())
 	os.Remove(core.AgentSockPath())
 	os.Remove(filepath.Join(dir, "serve.json"))
+}
+
+// agentExecMode computes the effective serve --agent-exec mode (true = off) and the reason to print at startup.
+// flag is the raw option value ("", "on" or "off"); publicSocket is true when the 0666 public socket is enabled.
+func agentExecMode(flag string, daemonUID int, agentUIDs []int, publicSocket bool) (bool, string, error) {
+	switch flag {
+	case "off":
+		return true, "--agent-exec off", nil
+	case "on":
+		return false, "--agent-exec on", nil
+	case "":
+		if admin.DefaultAgentExecOff(daemonUID, agentUIDs, publicSocket) {
+			return true, "default: public socket without --agent-uid, or an --agent-uid differs from the daemon's UID", nil
+		}
+		return false, "default: single-user setup", nil
+	}
+	return false, "", errors.New("--agent-exec: off or on")
 }
 
 func serveBrowser(core *admin.Core, p *parsed) (net.Listener, error) {
