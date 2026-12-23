@@ -97,7 +97,7 @@ Isolated installation: the daemon runs under a dedicated user, the state is 0700
 - Proof: `scripts/e2e-mcp.mjs BINARY`. Contract: AIP-19 v2 (`secrets/v2` manifest and `Broker` interface, package `@agentproto/secrets`).
 
 ## Console socket (read-only)
-- `serve --console-sock PATH --console-uid UID` exposes a separate Unix socket (0600) for a local read-only console.
+- `serve --console-sock PATH --console-uid UID` exposes a separate Unix socket (0666, allowed UID checked per connection) for a local read-only console. Put it in a dedicated directory such as `/var/db/consigne.console` (0711, owned by the service user).
 - Routes (allowlist): `/v1/console/secrets` (metadata, no value or fake token), `/v1/console/log` (filtered/paginated log + chain status), `/v1/console/status` (locked, version, passkeys, UI fingerprint).
 - The peer is identified (UID/PID); another UID or a route outside the list is refused and logged.
 - CLI: `consigne console list|log|status --console-sock PATH --json` (or `CONSIGNE_CONSOLE_SOCK`). No option accepts a secret value.
