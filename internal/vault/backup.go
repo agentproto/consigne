@@ -102,6 +102,13 @@ func (v *Vault) WriteBackup(stateDir, outDir string) (path, sum string, err erro
 	if err != nil {
 		return "", "", err
 	}
+	var total int64
+	for _, f := range files {
+		total += int64(len(f.data))
+	}
+	if total > maxRestoreBytes {
+		return "", "", fmt.Errorf("backup: state too large (%d bytes, limit %d): trim audit.log or the profiles, then retry", total, maxRestoreBytes)
+	}
 	slots, err := slotsOf(files[0].data) // vault.sbv is first; the slots of the file as backed up
 	if err != nil {
 		return "", "", err
@@ -283,7 +290,7 @@ func openPayload(master []byte, h backupHeader, hj, ct []byte) (map[string][]byt
 	}
 	tr := tar.NewReader(zr)
 	files := map[string][]byte{}
-	budget := int64(maxRestoreBytes)
+	budget := maxRestoreBytes
 	for {
 		hd, err := tr.Next()
 		if err == io.EOF {
@@ -308,7 +315,7 @@ func openPayload(master []byte, h backupHeader, hj, ct []byte) (map[string][]byt
 }
 
 // maxRestoreBytes bounds the total size of a backup's files once decompressed.
-const maxRestoreBytes = 1 << 30
+var maxRestoreBytes int64 = 1 << 30
 
 func allowedBackupName(n string) bool {
 	for _, a := range BackupFiles {
@@ -341,6 +348,14 @@ func RestoreBackup(path string, cred []byte, recovery bool, destDir string) ([]s
 	parent := filepath.Dir(filepath.Clean(destDir))
 	if err := os.MkdirAll(parent, 0o700); err != nil {
 		return nil, err
+	}
+	// leftovers of a restore that died (older than an hour, so a restore running now is never touched)
+	if ents, err := os.ReadDir(parent); err == nil {
+		for _, e := range ents {
+			if st, err := e.Info(); err == nil && e.IsDir() && strings.HasPrefix(e.Name(), ".restore-") && time.Since(st.ModTime()) > time.Hour {
+				os.RemoveAll(filepath.Join(parent, e.Name()))
+			}
+		}
 	}
 	stage, err := os.MkdirTemp(parent, ".restore-")
 	if err != nil {

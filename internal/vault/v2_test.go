@@ -947,3 +947,39 @@ func TestUnknownHeaderVersionRefused(t *testing.T) {
 		}
 	}
 }
+
+func TestBackupStateTooLargeAndStaleRestoreDirs(t *testing.T) {
+	state := t.TempDir()
+	v, _ := Create(filepath.Join(state, "vault.sbv"), []byte(testPass), Meta{})
+	v.Save(fixtureContent())
+	os.WriteFile(filepath.Join(state, "audit.log"), bytes.Repeat([]byte("x\n"), 4096), 0o600)
+	old := maxRestoreBytes
+	maxRestoreBytes = 4096
+	defer func() { maxRestoreBytes = old }()
+	out := filepath.Join(t.TempDir(), "bk")
+	_, _, err := v.WriteBackup(state, out)
+	if err == nil || !strings.Contains(err.Error(), "state too large") {
+		t.Fatalf("got %v", err)
+	}
+	maxRestoreBytes = old
+	path, _, err := v.WriteBackup(state, out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// stale staging directory (old) is removed by the next restore, a recent one is left alone
+	parent := t.TempDir()
+	stale := filepath.Join(parent, ".restore-stale")
+	fresh := filepath.Join(parent, ".restore-fresh")
+	os.Mkdir(stale, 0o700)
+	os.Mkdir(fresh, 0o700)
+	os.Chtimes(stale, time.Now().Add(-3*time.Hour), time.Now().Add(-3*time.Hour))
+	if _, err := RestoreBackup(path, []byte(testPass), false, filepath.Join(parent, "state")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(stale); err == nil {
+		t.Fatal("stale staging directory kept")
+	}
+	if _, err := os.Stat(fresh); err != nil {
+		t.Fatal("recent staging directory removed")
+	}
+}

@@ -263,6 +263,7 @@ func main() {
 		if len(pass) < 12 {
 			die(errors.New("passphrase: at least 12 characters"))
 		}
+		defer requireNoDaemon(p.dir(), "init")()
 		if err := admin.Init(p.dir(), pass); err != nil {
 			die(err)
 		}

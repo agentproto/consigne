@@ -136,6 +136,9 @@ File `consigne-backup-<UTC time>.cgbk` plus `….cgbk.sha256` (`<hex>  <name>`),
 - `serve --backup-keep N` prunes the oldest backups (only files named `consigne-backup-*.cgbk` and their `.sha256`).
   An existing backup directory that is open to group or others is refused. Keep copies off the machine; the
   recovery key must be kept elsewhere.
+- A backup refuses a state larger than 1 GiB ("state too large"). `restore` decrypts the whole backup in memory (up to that
+  size) before writing; a restore that died leaves a `.restore-*` directory beside the destination, removed by the next
+  restore once it is an hour old.
 - Each backup is decrypted with the master key right after it is built (self-check), and is refused when the key
   slots on disk no longer match the unlocked vault.
 - The `.sha256` file only detects accidental damage. It is **not a security control** (anyone who can alter the
