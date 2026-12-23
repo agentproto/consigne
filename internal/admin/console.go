@@ -122,11 +122,44 @@ type consoleChain struct {
 
 // lastUseBySecret returns, per secret, the last successful use (proxy allow, exec, fill) and the last attempt of
 // any kind (uses, refusals, access requests).
+//
+// The scan is cached per audit file by size and modification time: an unchanged log is not parsed again.
+// The returned maps are shared and must not be modified.
 func (k *Core) lastUseBySecret() (used, attempt map[string]string) {
-	b, err := os.ReadFile(k.AuditPath())
+	path := k.AuditPath()
+	st, err := os.Stat(path)
 	if err != nil {
 		return nil, nil
 	}
+	lastUseMu.Lock()
+	defer lastUseMu.Unlock()
+	if c, ok := lastUseCache[path]; ok && c.size == st.Size() && c.mtime.Equal(st.ModTime()) {
+		return c.used, c.attempt
+	}
+	used, attempt, size := k.scanLastUse(path)
+	lastUseCache[path] = lastUseEntry{size: size, mtime: st.ModTime(), used: used, attempt: attempt}
+	return used, attempt
+}
+
+type lastUseEntry struct {
+	size          int64
+	mtime         time.Time
+	used, attempt map[string]string
+}
+
+var (
+	lastUseMu    sync.Mutex
+	lastUseCache = map[string]lastUseEntry{}
+	lastUseScans int // number of full scans (tests)
+)
+
+func (k *Core) scanLastUse(path string) (used, attempt map[string]string, size int64) {
+	lastUseScans++
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, nil, -1
+	}
+	size = int64(len(b))
 	used, attempt = map[string]string{}, map[string]string{}
 	for _, raw := range strings.Split(strings.TrimSpace(string(b)), "\n") {
 		if len(raw) == 0 {
@@ -157,7 +190,7 @@ func (k *Core) lastUseBySecret() (used, attempt map[string]string) {
 			}
 		}
 	}
-	return used, attempt
+	return used, attempt, size
 }
 
 func verifyChain(data []byte) consoleChain {
@@ -326,6 +359,9 @@ func (k *Core) ConsoleHandler() http.Handler {
 		writeJSON(w, 200, out)
 	})
 	mux.HandleFunc("GET /v1/console/requests", func(w http.ResponseWriter, r *http.Request) {
+		if k.consoleLocked(w) { // a locked vault hides names, like the other routes
+			return
+		}
 		status := r.URL.Query().Get("status")
 		if status == "" {
 			status = "pending"
@@ -408,7 +444,9 @@ func (k *Core) ServeConsoleSocket(path string, uid int) (net.Listener, error) {
 	limited := &limitListener{Listener: l, sem: make(chan struct{}, 16)}
 	handler := k.ConsoleHandler()
 	denials := newDenialLimiter(consoleDenyWindow, consoleDenyMaxPeers)
-	reads := newReadLimiter(consoleReadWindow)
+	reads := newReadLimiter(consoleReadWindow, func(route, peer string, skipped int) {
+		k.E.Audit.Record(audit.Event{Result: "console", Reason: "GET " + route + " (" + strconv.Itoa(skipped) + " similar reads skipped)", Peer: peer})
+	})
 	go func() {
 		for {
 			c, err := limited.Accept()
@@ -439,7 +477,7 @@ func (k *Core) ServeConsoleSocket(path string, uid int) (net.Listener, error) {
 			}()
 		}
 	}()
-	return l, nil
+	return &flushListener{Listener: l, reads: reads}, nil
 }
 
 var consoleRoutes = map[string]bool{
@@ -447,33 +485,111 @@ var consoleRoutes = map[string]bool{
 	"/v1/console/requests": true, "/v1/console/grants": true, "/v1/console/space": true,
 }
 
-// consoleReadWindow: accepted console reads of one route write at most one audit line per window.
-// Refusals are never coalesced this way (see denialLimiter for refused peers).
-const consoleReadWindow = time.Minute
+// consoleReadWindow: repeated reads of a coalesced route by the same peer write at most one audit line per window.
+// Refusals are never coalesced this way (see denialLimiter for refused peers). A var so tests can shorten it.
+var consoleReadWindow = time.Minute
 
-// readLimiter coalesces accepted reads per route. The route set is a fixed allowlist, so state is bounded.
+// consoleCoalesced: the only route whose accepted reads are coalesced (the one a UI polls). Every other
+// accepted read is logged individually.
+var consoleCoalesced = map[string]bool{"/v1/console/status": true}
+
+// readLimiter coalesces accepted reads per route and peer (the peer string includes the PID, so a new process
+// always logs). Skipped reads are never lost: a summary line is written when the window closes (timer) and by
+// flush on shutdown.
 type readLimiter struct {
-	mu     sync.Mutex
-	window time.Duration
-	last   map[string]time.Time
-	n      map[string]int
+	mu      sync.Mutex
+	window  time.Duration
+	entries map[string]*readEntry
+	summary func(route, peer string, skipped int)
 }
 
-func newReadLimiter(window time.Duration) *readLimiter {
-	return &readLimiter{window: window, last: map[string]time.Time{}, n: map[string]int{}}
+type readEntry struct {
+	route, peer string
+	last        time.Time
+	n           int
+	timer       *time.Timer
 }
 
-// allow reports whether to write a line for this read, and how many reads were skipped since the last line.
-func (l *readLimiter) allow(route string, now time.Time) (bool, int) {
+const maxReadEntries = 1024
+
+func newReadLimiter(window time.Duration, summary func(route, peer string, skipped int)) *readLimiter {
+	return &readLimiter{window: window, entries: map[string]*readEntry{}, summary: summary}
+}
+
+// allow reports whether to write a line for this read now. Skipped reads are reported later by summary.
+func (l *readLimiter) allow(route, peer string, now time.Time) bool {
+	key := route + "|" + peer
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if t, ok := l.last[route]; ok && now.Sub(t) < l.window {
-		l.n[route]++
-		return false, 0
+	e, ok := l.entries[key]
+	if !ok {
+		if len(l.entries) >= maxReadEntries {
+			for k, v := range l.entries {
+				if v.n == 0 && now.Sub(v.last) >= l.window {
+					delete(l.entries, k)
+				}
+			}
+			if len(l.entries) >= maxReadEntries {
+				return true // table full of active peers: log rather than skip
+			}
+		}
+		l.entries[key] = &readEntry{route: route, peer: peer, last: now}
+		return true
 	}
-	n := l.n[route]
-	l.n[route], l.last[route] = 0, now
-	return true, n
+	if elapsed := now.Sub(e.last); elapsed < l.window {
+		e.n++
+		if e.timer == nil {
+			e.timer = time.AfterFunc(l.window-elapsed, func() { l.flushKey(key) })
+		}
+		return false
+	}
+	// Window over: the timer (if any) is about to flush the skipped reads; the new line starts a new window.
+	e.last = now
+	return true
+}
+
+func (l *readLimiter) flushKey(key string) {
+	l.mu.Lock()
+	e := l.entries[key]
+	if e == nil {
+		l.mu.Unlock()
+		return
+	}
+	n, route, peer := e.n, e.route, e.peer
+	e.n, e.timer = 0, nil
+	l.mu.Unlock()
+	if n > 0 {
+		l.summary(route, peer, n)
+	}
+}
+
+// flush writes every pending summary (shutdown).
+func (l *readLimiter) flush() {
+	l.mu.Lock()
+	keys := make([]string, 0, len(l.entries))
+	for k, e := range l.entries {
+		if e.timer != nil {
+			e.timer.Stop()
+		}
+		keys = append(keys, k)
+	}
+	l.mu.Unlock()
+	for _, k := range keys {
+		l.flushKey(k)
+	}
+}
+
+// flushListener writes the pending read summaries when the console socket is closed.
+type flushListener struct {
+	net.Listener
+	reads *readLimiter
+	once  sync.Once
+}
+
+func (f *flushListener) Close() error {
+	err := f.Listener.Close()
+	f.once.Do(f.reads.flush)
+	return err
 }
 
 const (
@@ -608,13 +724,9 @@ func serveConsoleConn(k *Core, conn net.Conn, handler http.Handler, reads *readL
 		rec.WriteHeader(http.StatusNotFound)
 		_ = json.NewEncoder(rec).Encode(map[string]string{"error": "unknown route"})
 	} else {
-		// Reads are coalesced: one line per route per window, carrying the number of reads since the previous line.
-		if log, n := reads.allow(req.URL.Path, time.Now()); log {
-			reason := cleanText(req.Method+" "+req.URL.Path, 200)
-			if n > 0 {
-				reason += " (+" + strconv.Itoa(n) + " similar reads since the previous line)"
-			}
-			k.E.Audit.Record(audit.Event{Result: "console", Reason: reason, Peer: peer})
+		// Only the polled status route is coalesced (summary lines carry the skipped count); the rest is always logged.
+		if !consoleCoalesced[req.URL.Path] || reads.allow(req.URL.Path, peer, time.Now()) {
+			k.E.Audit.Record(audit.Event{Result: "console", Reason: cleanText(req.Method+" "+req.URL.Path, 200), Peer: peer})
 		}
 		handler.ServeHTTP(rec, req)
 	}

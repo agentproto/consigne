@@ -132,7 +132,7 @@ Isolated installation: the daemon runs under a dedicated user, the state is 0700
   - `/v1/console/grants`: active grants (`id`, `space`, `label`, `peer_uid` or null, `created`, `expires`, `via`).
   - `/v1/console/space?space=acme/prod`: policy, secret count, active grants and pending requests of one space.
 - While the vault is locked, `secrets`, `spaces`, `grants` and `space` answer `423` with `{"code":"vault_locked"}`, not an empty list.
-- Audit: accepted reads are coalesced to one `console` line per route per minute (later lines say how many similar reads were skipped); refusals are never coalesced this way.
+- Audit: accepted reads are coalesced only for `/v1/console/status` (the route a UI polls): the first read logs, later reads in the minute are counted and a summary line with the skipped count is written when the window closes or the daemon shuts down. Every other route logs each read; refusals are never coalesced this way.
 - The peer is identified (UID/PID); another UID or a route outside the list is refused and logged.
 - CLI: `consigne console list|log|status --console-sock PATH --json` (or `CONSIGNE_CONSOLE_SOCK`). No option accepts a secret value.
 - Details: `docs/console.md`.

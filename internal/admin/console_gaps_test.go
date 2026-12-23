@@ -5,10 +5,13 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/agentproto/consigne/internal/audit"
 	"github.com/agentproto/consigne/internal/engine"
 )
 
@@ -162,7 +165,7 @@ func TestConsoleLockedIsDistinct(t *testing.T) {
 	k, _ := policyCore(t)
 	sock := consoleUp(t, k)
 	k.Lock()
-	for _, p := range []string{"/v1/console/secrets", "/v1/console/spaces", "/v1/console/grants", "/v1/console/space?space=acme/prod"} {
+	for _, p := range []string{"/v1/console/secrets", "/v1/console/spaces", "/v1/console/grants", "/v1/console/requests", "/v1/console/space?space=acme/prod"} {
 		var e map[string]string
 		if code := consoleGet(t, sock, p, &e); code != 423 || e["code"] != "vault_locked" {
 			t.Fatalf("%s: %d %v", p, code, e)
@@ -254,28 +257,73 @@ func TestConsoleLastUsedVsAttempt(t *testing.T) {
 	}
 }
 
-// Gap 5: repeated identical reads coalesce; refusals stay individual; the chain stays valid.
+func consoleLinesFor(t *testing.T, k *Core, reason string) (lines, skipped int) {
+	t.Helper()
+	for _, l := range auditLines(t, k) {
+		r, _ := l["reason"].(string)
+		if l["result"] == "console" && strings.HasPrefix(r, reason) {
+			lines++
+			if i := strings.Index(r, "("); i >= 0 {
+				n, _ := strconv.Atoi(strings.Fields(r[i+1:])[0])
+				skipped += n
+			}
+		}
+	}
+	return
+}
+
+func withReadWindow(t *testing.T, d time.Duration) {
+	old := consoleReadWindow
+	consoleReadWindow = d
+	t.Cleanup(func() { consoleReadWindow = old })
+}
+
+// Gap 5: only the polled status route is coalesced; every other read is logged; refusals stay individual; the
+// chain stays valid; skipped reads are summarized when the window closes.
 func TestConsoleReadsCoalesced(t *testing.T) {
+	withReadWindow(t, 150*time.Millisecond)
 	k, _ := policyCore(t)
 	sock := consoleUp(t, k)
 	for i := 0; i < 5; i++ {
 		consoleGet(t, sock, "/v1/console/status", nil)
 	}
-	consoleGet(t, sock, "/v1/console/grants", nil)
+	for _, p := range []string{"/v1/console/grants", "/v1/console/secrets", "/v1/console/requests", "/v1/console/log", "/v1/console/spaces", "/v1/console/space?space=acme/prod"} {
+		for i := 0; i < 3; i++ {
+			consoleGet(t, sock, p, nil)
+		}
+	}
 	for i := 0; i < 3; i++ {
 		consoleHTTP(t, sock, http.MethodGet, "/v1/nope")
 	}
-	reads, denied := map[string]int{}, 0
+	for _, r := range []string{"GET /v1/console/grants", "GET /v1/console/secrets", "GET /v1/console/requests", "GET /v1/console/log", "GET /v1/console/space"} {
+		want := 3
+		if r == "GET /v1/console/space" {
+			want = 6 // prefix of /spaces as well
+		}
+		if n, _ := consoleLinesFor(t, k, r); n != want {
+			t.Fatalf("%s: %d lines, want %d", r, n, want)
+		}
+	}
+	denied := 0
 	for _, l := range auditLines(t, k) {
-		switch l["result"] {
-		case "console":
-			reads[l["reason"].(string)]++
-		case "console-denied":
+		if l["result"] == "console-denied" {
 			denied++
 		}
 	}
-	if reads["GET /v1/console/status"] != 1 || reads["GET /v1/console/grants"] != 1 || denied != 3 {
-		t.Fatalf("reads=%v denied=%d", reads, denied)
+	if denied != 3 {
+		t.Fatalf("denied=%d", denied)
+	}
+	// the window closes: the timer writes the summary with the skipped count
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		n, skipped := consoleLinesFor(t, k, "GET /v1/console/status")
+		if n == 2 && skipped == 4 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("status lines=%d skipped=%d, want 2 and 4", n, skipped)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 	var resp consoleLogResponse
 	consoleGet(t, sock, "/v1/console/log?n=5", &resp)
@@ -284,21 +332,63 @@ func TestConsoleReadsCoalesced(t *testing.T) {
 	}
 }
 
-func TestReadLimiterCount(t *testing.T) {
-	l := newReadLimiter(time.Minute)
-	t0 := time.Now()
-	if ok, n := l.allow("/a", t0); !ok || n != 0 {
-		t.Fatal(ok, n)
+// Skipped reads are flushed on shutdown, not lost.
+func TestConsoleReadsFlushedOnClose(t *testing.T) {
+	withReadWindow(t, time.Hour)
+	k, _ := policyCore(t)
+	sock := filepath.Join(t.TempDir(), "console.sock")
+	ln, err := k.ServeConsoleSocket(sock, os.Getuid())
+	if err != nil {
+		t.Fatal(err)
 	}
 	for i := 0; i < 4; i++ {
-		if ok, _ := l.allow("/a", t0.Add(time.Second)); ok {
-			t.Fatal("must be suppressed")
-		}
+		consoleGet(t, sock, "/v1/console/status", nil)
 	}
-	if ok, _ := l.allow("/b", t0); !ok {
+	if n, skipped := consoleLinesFor(t, k, "GET /v1/console/status"); n != 1 || skipped != 0 {
+		t.Fatalf("before close: %d %d", n, skipped)
+	}
+	ln.Close()
+	if n, skipped := consoleLinesFor(t, k, "GET /v1/console/status"); n != 2 || skipped != 3 {
+		t.Fatalf("after close: %d %d", n, skipped)
+	}
+}
+
+func TestReadLimiterKeyedByPeer(t *testing.T) {
+	var got []string
+	var mu sync.Mutex
+	l := newReadLimiter(time.Hour, func(route, peer string, n int) {
+		mu.Lock()
+		got = append(got, route+" "+peer+" "+strconv.Itoa(n))
+		mu.Unlock()
+	})
+	t0 := time.Now()
+	if !l.allow("/a", "uid=1 pid=10", t0) || l.allow("/a", "uid=1 pid=10", t0) || l.allow("/a", "uid=1 pid=10", t0) {
+		t.Fatal("same peer: first logs, then skips")
+	}
+	if !l.allow("/a", "uid=1 pid=11", t0) {
+		t.Fatal("a new PID always logs")
+	}
+	if !l.allow("/b", "uid=1 pid=10", t0) {
 		t.Fatal("other route is independent")
 	}
-	if ok, n := l.allow("/a", t0.Add(2*time.Minute)); !ok || n != 4 {
-		t.Fatal(ok, n)
+	l.flush()
+	if len(got) != 1 || got[0] != "/a uid=1 pid=10 2" {
+		t.Fatalf("%v", got)
+	}
+}
+
+// Gap 6 support: the log scan is cached by size and mtime.
+func TestLastUseCache(t *testing.T) {
+	k, _ := policyCore(t)
+	before := lastUseScans
+	k.lastUseBySecret()
+	k.lastUseBySecret()
+	if lastUseScans-before != 1 {
+		t.Fatalf("scans=%d, want 1 for an unchanged log", lastUseScans-before)
+	}
+	k.E.Audit.Record(audit.Event{Result: "exec", Secret: "oldflat", Reason: "x"})
+	used, _ := k.lastUseBySecret()
+	if lastUseScans-before != 2 || used["oldflat"] == "" {
+		t.Fatalf("scans=%d used=%v", lastUseScans-before, used)
 	}
 }

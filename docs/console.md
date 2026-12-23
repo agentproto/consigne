@@ -36,7 +36,7 @@ Available routes (allowlist):
 
 While the vault is locked, secrets, spaces, grants and space answer `423` with `{"error":"vault is locked","code":"vault_locked"}`.
 
-Accepted reads are logged as `console` lines coalesced per route per minute (with a count of the skipped reads); refusals are logged individually.
+Accepted reads are logged one line each, except `/v1/console/status` (polled by UIs): per peer (UID and PID), the first read in a minute is logged and the rest are counted in a summary line written when the minute ends or the daemon shuts down. Refusals are logged individually.
 
 Any other route is refused with `404` and logged. Accepted calls are logged with the peer's PID/UID.
 

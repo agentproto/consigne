@@ -125,6 +125,10 @@ func (e *Engine) Evaluate(r *Req) *Decision {
 	if d.Allow {
 		ev.Result = "allow"
 	}
+	// NOTE: these lines carry secret names and spaces, possibly of spaces other than the session's (cross-space
+	// refusals). That is accepted: the audit log is readable only by the owner UID (admin socket, console socket,
+	// private agent socket); the public agent lane has no log route. Do not add a reader that is not owner-only
+	// without filtering by space first.
 	if d.Space != "" { // refusal about known secrets: keep the targeted secret and space in the audit only
 		ev.Secret = strings.Join(d.Secrets, ",")
 		ev.Space = d.Space
