@@ -72,7 +72,7 @@ Secrets  (the value is read from standard input, no echo; never from arguments)
   add ... --allow-short                            allows a value shorter than 8 bytes (explicit per secret, visible in list, logged)
   add/update ... --exec-allow CMD[:ARGS|:ARGS {SECRET}] [--exec-pin] [--exec-argv] --fill-allow-host H… [--fill-field-types T…] [--fill-cdp URL | --fill-cdp-any]
                                                    exec and fill guardrails (see below); an update that WIDENS the rule requires --widen (logged)
-  rotate   NAME                                     new value on standard input; rule and variable unchanged
+  rotate   NAME                                     new value on standard input; rule and variable unchanged (the only way to replace a value: add refuses an existing NAME)
   rename   OLD NEW                                  same value, rule and fake token; refuses if NEW exists; logged
   Names follow project/env/[service/]NAME (acme/prod/api/STRIPE_KEY): project, env and service in [a-z0-9_-], NAME in
   [A-Za-z0-9_.@+-]; 128 characters at most. The space of a secret is project/env. Old flat names (one or two segments)
