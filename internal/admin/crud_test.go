@@ -2,7 +2,11 @@ package admin
 
 import (
 	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
 	"io"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +16,7 @@ import (
 	"github.com/agentproto/consigne/internal/engine"
 	"github.com/agentproto/consigne/internal/model"
 	"github.com/agentproto/consigne/internal/profiles"
+	"github.com/agentproto/consigne/internal/seal"
 )
 
 func TestNameRe(t *testing.T) {
@@ -221,5 +226,92 @@ func TestAllowShort(t *testing.T) {
 	}
 	if _, err := k.Rotate("pin2", []byte("12")); err == nil {
 		t.Fatal("option removed but short value accepted")
+	}
+}
+
+// readValue is a test-only read of a stored secret value.
+func (k *Core) testValue(name string) string {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return string(k.c.Values[name].Bytes())
+}
+
+func TestAddRefusesExistingName(t *testing.T) {
+	k := newCore(t)
+	orig := []byte("sk_test_original_000111")
+	m, err := k.AddOpts("dup/one", orig, rule0, AddOpts{Env: "DUP_KEY"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	logBuf.Reset()
+	if _, err := k.AddOpts("dup/one", []byte("sk_test_attacker_999888"), rule0, AddOpts{}); err == nil || !errors.Is(err, errSecretExists) {
+		t.Fatalf("add on an existing name must be refused, got %v", err)
+	}
+	if _, err := k.Add("dup/one", []byte("sk_test_attacker_999888"), rule0, ""); err == nil {
+		t.Fatal("Add must refuse too")
+	}
+	if got := k.testValue("dup/one"); got != string(orig) {
+		t.Fatal("value changed by a refused add")
+	}
+	if l := k.List(); len(l) != 1 || l[0].Fake != m.Fake || l[0].EnvVar != "DUP_KEY" {
+		t.Fatalf("metadata changed: %+v", l)
+	}
+	log := logBuf.String()
+	if !strings.Contains(log, "add refused") || !strings.Contains(log, "dup/one") {
+		t.Fatalf("audit record missing: %s", log)
+	}
+	if strings.Contains(log, "attacker") || strings.Contains(log, "original") {
+		t.Fatal("a value leaked into the audit log")
+	}
+	// rotate remains the explicit replace path
+	if _, err := k.Rotate("dup/one", []byte("sk_test_rotated_444555")); err != nil {
+		t.Fatal(err)
+	}
+	if got := k.testValue("dup/one"); got != "sk_test_rotated_444555" {
+		t.Fatal("rotate did not replace the value")
+	}
+}
+
+func TestImportRefusesExistingName(t *testing.T) {
+	k := newCore(t)
+	if _, err := k.AddOpts("dup/two", []byte("sk_test_original_000111"), rule0, AddOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	pub, _, err := k.SealPublic()
+	if err != nil {
+		t.Fatal(err)
+	}
+	env, err := seal.Seal([]byte("sk_test_sealed_777666"), pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := k.Import("dup/two", env, rule0, ""); !errors.Is(err, errSecretExists) {
+		t.Fatalf("import must refuse an existing name, got %v", err)
+	}
+	if k.testValue("dup/two") != "sk_test_original_000111" {
+		t.Fatal("value changed")
+	}
+}
+
+// migrate-env applies each group with POST /v1/secrets/NAME: a name already in the vault must be refused.
+func TestAdminRouteAddRefusesExisting(t *testing.T) {
+	k := newCore(t)
+	rj, _ := json.Marshal(rule0)
+	post := func(name, val string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", "/v1/secrets/"+name, strings.NewReader(val))
+		req.Header.Set("X-Rule", base64.StdEncoding.EncodeToString(rj))
+		rr := httptest.NewRecorder()
+		k.Handler().ServeHTTP(rr, req)
+		return rr
+	}
+	if rr := post("AWS", "first_value_00001"); rr.Code != 200 {
+		t.Fatalf("first add: %d %s", rr.Code, rr.Body)
+	}
+	rr := post("AWS", "second_value_0002")
+	if rr.Code != 400 || !strings.Contains(rr.Body.String(), "already exists") {
+		t.Fatalf("second add must be refused: %d %s", rr.Code, rr.Body)
+	}
+	if k.testValue("AWS") != "first_value_00001" {
+		t.Fatal("value replaced through the admin route")
 	}
 }
