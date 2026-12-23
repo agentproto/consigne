@@ -504,7 +504,7 @@ func checkNewName(name string) error {
 	return model.CheckNewName(name)
 }
 
-// Add adds or replaces a simple secret. value is wiped by the caller.
+// Add adds a new simple secret; an existing name is refused (use Rotate to replace a value). value is wiped by the caller.
 func (k *Core) Add(name string, value []byte, rule model.Rule, env string) (string, error) {
 	m, err := k.AddOpts(name, value, rule, AddOpts{Env: env})
 	return m.Fake, err
@@ -557,7 +557,7 @@ func checkValue(value []byte, allowShort bool) error {
 	return nil
 }
 
-// AddOpts adds or replaces a secret, simple or composite (signing profile: value "part1:part2[:part3]").
+// AddOpts adds a new secret, never replaces one (Rotate is the only replace path), simple or composite (signing profile: value "part1:part2[:part3]").
 func (k *Core) AddOpts(name string, value []byte, rule model.Rule, o AddOpts) (model.SecretMeta, error) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
@@ -571,6 +571,10 @@ func (k *Core) AddOpts(name string, value []byte, rule model.Rule, o AddOpts) (m
 	if err := checkValue(value, rule.AllowShort); err != nil {
 		return none, err
 	}
+	if k.secretExistsLocked(name) {
+		k.E.Audit.Record(audit.Event{Result: "admin", Secret: name, Reason: "add refused: name already exists (use rotate)"})
+		return none, errSecretExists
+	}
 	var prof *profiles.Profile
 	if o.Profile != "" {
 		p, ok := profiles.GetIn(k.Dir, o.Profile)
@@ -580,6 +584,18 @@ func (k *Core) AddOpts(name string, value []byte, rule model.Rule, o AddOpts) (m
 		prof = &p
 	}
 	return k.putLocked(name, value, rule, o, prof, "secret added")
+}
+
+var errSecretExists = errors.New("secret already exists: add never replaces a value; use rotate NAME to replace it")
+
+// secretExistsLocked: a secret (simple or composite) already uses this name (k.mu held).
+func (k *Core) secretExistsLocked(name string) bool {
+	for _, m := range k.c.Meta.Secrets {
+		if m.Name == name {
+			return true
+		}
+	}
+	return k.c.Values[name] != nil
 }
 
 // putLocked: creates or replaces the secret (k.mu held, vault unlocked, name and value already checked).
