@@ -34,6 +34,13 @@ type RunReq struct {
 	Secrets    []string `json:"secrets,omitempty"`     // empty (and no space) = all existing secrets, or none with --agent-require-scope
 	Spaces     []string `json:"spaces,omitempty"`      // limits the session to the secrets of these spaces (project/env or legacy)
 	AllowHosts []string `json:"allow_hosts,omitempty"` // exceptions of the closed session (blind tunnel, no secret)
+	Refs       []string `json:"refs,omitempty"`        // secret references NAME or NAME.part (env templates); added to the scope
+}
+
+// RunToken: the fake token a reference resolved to. Never a value.
+type RunToken struct {
+	Ref  string `json:"ref"`
+	Fake string `json:"fake"`
 }
 
 // RunEnv: a fake-token environment variable.
@@ -44,12 +51,13 @@ type RunEnv struct {
 
 // RunResp: everything needed to launch a process behind the proxy. The values are FAKE tokens.
 type RunResp struct {
-	SessionID string   `json:"session_id"`
-	Expires   string   `json:"expires"`
-	Listen    string   `json:"listen"`
-	CAPEM     string   `json:"ca_pem"`
-	Env       []RunEnv `json:"env"`
-	Secrets   []string `json:"secrets"`
+	SessionID string     `json:"session_id"`
+	Expires   string     `json:"expires"`
+	Listen    string     `json:"listen"`
+	CAPEM     string     `json:"ca_pem"`
+	Env       []RunEnv   `json:"env"`
+	Secrets   []string   `json:"secrets"`
+	Tokens    []RunToken `json:"tokens,omitempty"` // one per requested reference
 }
 
 const (
@@ -186,7 +194,22 @@ func (k *Core) agentSession(req RunReq, peer Peer) (RunResp, error) {
 			return out, errors.New("unknown space: " + cleanText(sp, 60))
 		}
 	}
-	noScope := len(req.Secrets) == 0 && len(req.Spaces) == 0
+	if len(req.Refs) > 256 {
+		return out, errors.New("refs: 256 at most")
+	}
+	var tokens []RunToken
+	for _, ref := range req.Refs {
+		n, fake, err := model.ResolveRef(metas, ref)
+		if err == nil && !model.InScope(n, req.Secrets, req.Spaces) {
+			err = model.ErrRefUnavailable
+		}
+		if err != nil {
+			return out, errors.New("reference " + cleanText(ref, 80) + ": " + err.Error())
+		}
+		names = append(names, n)
+		tokens = append(tokens, RunToken{ref, fake})
+	}
+	noScope := len(req.Secrets) == 0 && len(req.Spaces) == 0 && len(req.Refs) == 0
 	if noScope && !k.AgentRequireScope {
 		for _, m := range metas {
 			names = append(names, m.Name)
@@ -224,7 +247,7 @@ func (k *Core) agentSession(req RunReq, peer Peer) (RunResp, error) {
 	}
 	k.as.sessions[s.ID] = agentSess{s.Expires, peer}
 	k.as.mu.Unlock()
-	out = RunResp{SessionID: s.ID, Expires: s.Expires.Format(time.RFC3339), Listen: k.Listen, CAPEM: k.CAPEM(), Secrets: uniq, Env: []RunEnv{}}
+	out = RunResp{SessionID: s.ID, Expires: s.Expires.Format(time.RFC3339), Listen: k.Listen, CAPEM: k.CAPEM(), Secrets: uniq, Env: []RunEnv{}, Tokens: tokens}
 	for _, n := range uniq {
 		m := metas[byName[n]]
 		if m.EnvVar != "" {

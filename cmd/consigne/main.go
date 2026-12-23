@@ -94,9 +94,12 @@ Guided input (the value never goes through the agent)
            and the field has the right type (password by default). Never reads back or displays the value.
 
 Agents
-  run      [--label L] [--ttl 1h] [--open] [--allow-host H…] [--space S…] [--secret NAME…] [--quiet] -- COMMAND…
+  run      [--label L] [--ttl 1h] [--open] [--allow-host H…] [--space S…] [--secret NAME…] [--env-template FILE] [--quiet] -- COMMAND…
            own session; fake tokens in variables; proxy and local authority in the environment.
            By default the session is CLOSED: hosts without a rule are refused (--allow-host for exceptions, --open to relay everything).
+           --env-template FILE: dotenv file whose $$SECRET[NAME]$$ / $$SECRET[NAME.part]$$ references become the session's fake
+           tokens in the command's environment (no value, no file written); the session covers the referenced secrets (and --space).
+  env-template check FILE                          lists the references of a template and whether each exists (never values)
 
 Agent path (other system user, without administration power)
   run | exec | fill  [--agent]     go through agent.sock (CONSIGNE_AGENT_SOCK, or <state>.pub/agent.sock) when admin.sock is
@@ -271,7 +274,9 @@ func main() {
 		p := parse(cmd, args, spec{bools: []string{"json"}})
 		os.Exit(runDoctor(p.dir(), p.b["json"]))
 	case "run":
-		run(parse(cmd, args, spec{strs: []string{"label", "ttl"}, multis: []string{"allow-host", "secret", "space"}, bools: []string{"open", "quiet"}}))
+		run(parse(cmd, args, spec{strs: []string{"label", "ttl", "env-template"}, multis: []string{"allow-host", "secret", "space"}, bools: []string{"open", "quiet"}}))
+	case "env-template":
+		envTemplateCheck(parse(cmd, args, spec{}))
 	case "mcp":
 		p := parse(cmd, args, spec{})
 		srv := &mcp.Server{Backend: agentBackend{p.dir()}, Version: version, Log: os.Stderr, StateDir: p.dir()}
@@ -1248,6 +1253,14 @@ func run(p *parsed) {
 		label = filepath.Base(cmdline[0])
 	}
 	closed := !p.b["open"] // closed by default: every host without a rule is refused
+	var tmpl []tmplEntry
+	var refs []string
+	if f := p.s["env-template"]; f != "" {
+		tmpl = loadTemplate(f)
+		refs = templateRefs(tmpl)
+	}
+	tokens := map[string]string{} // reference -> FAKE token
+	secrets := append([]string(nil), p.m["secret"]...)
 	var sess struct {
 		ID string `json:"session_id"`
 	}
@@ -1264,7 +1277,7 @@ func run(p *parsed) {
 		if p.b["open"] {
 			die(errors.New("--open: reserved for administration (not available through agent.sock)"))
 		}
-		body, _ := json.Marshal(map[string]any{"label": label, "ttl": ttl, "secrets": p.m["secret"], "spaces": p.m["space"], "allow_hosts": p.m["allow-host"]})
+		body, _ := json.Marshal(map[string]any{"label": label, "ttl": ttl, "secrets": p.m["secret"], "spaces": p.m["space"], "allow_hosts": p.m["allow-host"], "refs": refs})
 		c, rb := call(dir, "POST", "/v1/run/session", map[string]string{"Content-Type": "application/json"}, body)
 		if c != 200 {
 			apiErr(c, rb)
@@ -1274,6 +1287,7 @@ func run(p *parsed) {
 			Listen    string `json:"listen"`
 			CAPEM     string `json:"ca_pem"`
 			Env       []struct{ Name, Value string }
+			Tokens    []struct{ Ref, Fake string }
 		}
 		json.Unmarshal(rb, &rr)
 		// The daemon is trusted only insofar as the socket is; we never run what it sends as-is.
@@ -1281,6 +1295,9 @@ func run(p *parsed) {
 			die(fmt.Errorf("daemon response refused: %v", err))
 		}
 		sess.ID, st.Listen, capem = rr.SessionID, rr.Listen, []byte(rr.CAPEM)
+		for _, t := range rr.Tokens {
+			tokens[t.Ref] = t.Fake
+		}
 		for _, e := range rr.Env {
 			if err := checkEnvName(e.Name); err != nil {
 				die(fmt.Errorf("daemon response refused: %v", err))
@@ -1301,6 +1318,20 @@ func run(p *parsed) {
 		if st.Locked {
 			die(errors.New("vault locked: consigne unlock --state " + dir))
 		}
+		var metas []model.SecretMeta
+		_, lb := call(dir, "GET", "/v1/secrets", nil, nil)
+		json.Unmarshal(lb, &metas)
+		for _, r := range refs {
+			n, fake, err := model.ResolveRef(metas, r)
+			if err == nil && !model.InScope(n, p.m["secret"], p.m["space"]) {
+				err = model.ErrRefUnavailable
+			}
+			if err != nil {
+				die(fmt.Errorf("env-template: reference %s: %v", clipRef(r), err))
+			}
+			tokens[r] = fake
+			secrets = append(secrets, n)
+		}
 		q := "?label=" + url.QueryEscape(label) + "&ttl=" + url.QueryEscape(ttl)
 		if closed {
 			q += "&closed=1"
@@ -1308,7 +1339,7 @@ func run(p *parsed) {
 		if al := p.m["allow-host"]; len(al) > 0 {
 			q += "&allow=" + url.QueryEscape(strings.Join(al, ","))
 		}
-		if sc := p.m["secret"]; len(sc) > 0 {
+		if sc := secrets; len(sc) > 0 {
 			q += "&secrets=" + url.QueryEscape(strings.Join(sc, ","))
 		}
 		for _, sp := range p.m["space"] {
@@ -1319,11 +1350,8 @@ func run(p *parsed) {
 		if c != 200 || sess.ID == "" {
 			apiErr(c, ss)
 		}
-		_, lb := call(dir, "GET", "/v1/secrets", nil, nil)
-		var metas []model.SecretMeta
-		json.Unmarshal(lb, &metas)
 		only := map[string]bool{}
-		for _, n := range p.m["secret"] {
+		for _, n := range secrets {
 			only[n] = true
 		}
 		onlySp := map[string]bool{}
@@ -1349,6 +1377,17 @@ func run(p *parsed) {
 	proxyURL := fmt.Sprintf("http://session:%s@%s", sess.ID, st.Listen)
 	env := os.Environ()
 	set := func(k, v string) { env = append(env, k+"="+v) }
+	if len(tmpl) > 0 {
+		// Template first: the proxy and authority variables set below win over a template line of the same name.
+		kvs, err := renderTemplate(tmpl, tokens)
+		if err != nil {
+			endSession()
+			die(fmt.Errorf("env-template: %v", err))
+		}
+		for _, kv := range kvs {
+			set(kv[0], kv[1])
+		}
+	}
 	for _, k := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY"} {
 		set(k, proxyURL)
 	}
