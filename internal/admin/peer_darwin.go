@@ -47,6 +47,9 @@ func peerCred(c net.Conn) (uid, pid int, ok bool) {
 		if getsockopt(int(fd), solLocal, localPeerCred, unsafe.Pointer(&x), &n) != nil {
 			return
 		}
+		if x.Version != xucredVersion {
+			return // unknown struct layout: fail closed
+		}
 		uid, ok = int(x.UID), true
 		var p int32
 		pn := uint32(4)
