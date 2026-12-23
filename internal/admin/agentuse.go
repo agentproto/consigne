@@ -13,6 +13,7 @@ import (
 
 	"github.com/agentproto/consigne/internal/audit"
 	"github.com/agentproto/consigne/internal/cdp"
+	"github.com/agentproto/consigne/internal/model"
 )
 
 // "Agent" path: on agent.sock, in addition to reading and access requests, an agent can ONLY
@@ -30,7 +31,8 @@ const viaAgent = "agent"
 type RunReq struct {
 	Label      string   `json:"label,omitempty"`
 	TTL        string   `json:"ttl,omitempty"`
-	Secrets    []string `json:"secrets,omitempty"`     // empty = all existing secrets
+	Secrets    []string `json:"secrets,omitempty"`     // empty (and no space) = all existing secrets, or none with --agent-require-scope
+	Spaces     []string `json:"spaces,omitempty"`      // limits the session to the secrets of these spaces (project/env or legacy)
 	AllowHosts []string `json:"allow_hosts,omitempty"` // exceptions of the closed session (blind tunnel, no secret)
 }
 
@@ -166,7 +168,26 @@ func (k *Core) agentSession(req RunReq, peer Peer) (RunResp, error) {
 		byName[m.Name] = i
 	}
 	names := append([]string(nil), req.Secrets...)
-	if len(names) == 0 {
+	if len(req.Spaces) > 16 {
+		return out, errors.New("spaces: 16 at most")
+	}
+	for _, sp := range req.Spaces {
+		if !model.ValidSpace(sp) {
+			return out, errors.New("invalid space: " + cleanText(sp, 60) + " (expected project/env or legacy)")
+		}
+		found := false
+		for _, m := range metas {
+			if model.SpaceOf(m.Name) == sp {
+				names = append(names, m.Name)
+				found = true
+			}
+		}
+		if !found {
+			return out, errors.New("unknown space: " + cleanText(sp, 60))
+		}
+	}
+	noScope := len(req.Secrets) == 0 && len(req.Spaces) == 0
+	if noScope && !k.AgentRequireScope {
 		for _, m := range metas {
 			names = append(names, m.Name)
 		}
@@ -193,6 +214,9 @@ func (k *Core) agentSession(req RunReq, peer Peer) (RunResp, error) {
 		ids = append(ids, metas[byName[n]].ID) // scope by stable identifier: a secret deleted then recreated does not inherit it
 	}
 	s := k.E.NewSessionScoped(label, ttl, true, req.AllowHosts, ids)
+	if len(req.Spaces) > 0 {
+		k.E.SetSpaces(s.ID, req.Spaces)
+	}
 	k.E.SetStrict(s.ID) // blind tunnels: no private or link-local addresses
 	k.as.mu.Lock()
 	if k.as.sessions == nil {
@@ -212,7 +236,11 @@ func (k *Core) agentSession(req RunReq, peer Peer) (RunResp, error) {
 			}
 		}
 	}
-	k.E.Audit.Record(audit.Event{Via: viaAgent, Peer: peer.String(), Session: s.ID, Result: "session", Reason: fmt.Sprintf("closed session (%s), %d secret(s): %s", label, len(uniq), cleanText(strings.Join(uniq, ","), 300))})
+	reason := fmt.Sprintf("closed session (%s), %d secret(s): %s", label, len(uniq), cleanText(strings.Join(uniq, ","), 300))
+	if noScope && k.AgentRequireScope {
+		reason += " (no space or secret named, --agent-require-scope: nothing granted)"
+	}
+	k.E.Audit.Record(audit.Event{Via: viaAgent, Peer: peer.String(), Session: s.ID, Result: "session", Space: model.SpacesOfList(strings.Join(uniq, ",")), Reason: reason})
 	return out, nil
 }
 
@@ -289,12 +317,12 @@ func (k *Core) registerAgentUse(mux *http.ServeMux, public bool) {
 		dec := json.NewDecoder(io.LimitReader(r.Body, 64<<10))
 		dec.DisallowUnknownFields()
 		if dec.Decode(&req) != nil {
-			fail(w, r, "POST /v1/run/session", "", errors.New("request unreadable (fields: label, ttl, secrets, allow_hosts)"))
+			fail(w, r, "POST /v1/run/session", "", errors.New("request unreadable (fields: label, ttl, secrets, spaces, allow_hosts)"))
 			return
 		}
 		resp, err := k.agentSession(req, peerOf(r))
 		if err != nil {
-			fail(w, r, "POST /v1/run/session", strings.Join(req.Secrets, ","), err)
+			fail(w, r, "POST /v1/run/session", strings.Join(append(append([]string(nil), req.Secrets...), req.Spaces...), ","), err)
 			return
 		}
 		call("POST /v1/run/session", r, strings.Join(resp.Secrets, ","), 200, nil)

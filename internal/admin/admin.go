@@ -56,6 +56,9 @@ type Core struct {
 	AgentMaxTTL     time.Duration
 	// AgentUIDs: if non-empty, only these UIDs (peer of the public socket) may use it.
 	AgentUIDs []int
+	// AgentRequireScope: set by the human (serve --agent-require-scope). A session opened on the agent lane that
+	// names neither a space nor a secret receives nothing; the public name list is empty without a space.
+	AgentRequireScope bool
 }
 
 // AgentSockPath: the PRIVATE agent socket (MCP): <state>/agent.sock, 0600, in the 0700 state directory.
@@ -485,6 +488,14 @@ var nameRe = func(s string) bool {
 // RouteKey: relay key of a secret (/relay/<key>/…): lowercase, "/" replaced by "~" (absent from names).
 func RouteKey(name string) string { return strings.ToLower(strings.ReplaceAll(name, "/", "~")) }
 
+// checkNewName: charset, then the space convention (project/env/[service/]NAME), for add, import and rename.
+func checkNewName(name string) error {
+	if !nameRe(name) {
+		return errors.New("invalid name (segments [A-Za-z0-9_.@+-] separated by \"/\", 128 max; expected project/env/[service/]NAME, e.g. acme/prod/api/STRIPE_KEY)")
+	}
+	return model.CheckNewName(name)
+}
+
 // Add adds or replaces a simple secret. value is wiped by the caller.
 func (k *Core) Add(name string, value []byte, rule model.Rule, env string) (string, error) {
 	m, err := k.AddOpts(name, value, rule, AddOpts{Env: env})
@@ -546,8 +557,8 @@ func (k *Core) AddOpts(name string, value []byte, rule model.Rule, o AddOpts) (m
 	if k.v == nil || !k.v.Unlocked() {
 		return none, errors.New("vault locked")
 	}
-	if !nameRe(name) {
-		return none, errors.New("invalid name (segments [A-Za-z0-9_.@+-] separated by \"/\", 128 max; e.g. stripe/acme/test)")
+	if err := checkNewName(name); err != nil {
+		return none, err
 	}
 	if err := checkValue(value, rule.AllowShort); err != nil {
 		return none, err
@@ -848,8 +859,8 @@ func (k *Core) UpdateRule(name string, rule model.Rule, widen bool) (model.Secre
 // Rename renames a secret: same value, same rule, same fake token (it does not depend on the stored name). Refuses if the
 // new name exists. Pending access requests follow the new name. Logged.
 func (k *Core) Rename(oldName, newName string) error {
-	if !nameRe(newName) {
-		return errors.New("invalid name (segments [A-Za-z0-9_.@+-] separated by \"/\", 128 max; e.g. stripe/acme/test)")
+	if err := checkNewName(newName); err != nil {
+		return err
 	}
 	if oldName == newName {
 		return errors.New("old and new names are identical")
@@ -1031,6 +1042,48 @@ func (k *Core) ImportOpts(name, sealed string, rule model.Rule, o AddOpts) (stri
 // List: public metadata (never a value).
 func (k *Core) List() []model.SecretMeta { return k.ListPrefix("") }
 
+// ListSpace: public metadata of the secrets of one space ("project/env" or "legacy").
+func (k *Core) ListSpace(space string) []model.SecretMeta { return k.ListSpaces([]string{space}) }
+
+// ListSpaces: secrets belonging to any of these spaces. An empty list means no filter (all secrets).
+func (k *Core) ListSpaces(spaces []string) []model.SecretMeta {
+	all := k.List()
+	if len(spaces) == 0 {
+		return all
+	}
+	want := map[string]bool{}
+	for _, sp := range spaces {
+		want[sp] = true
+	}
+	out := []model.SecretMeta{}
+	for _, m := range all {
+		if want[model.SpaceOf(m.Name)] {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// SpaceInfo: a space and its number of secrets.
+type SpaceInfo struct {
+	Space   string `json:"space"`
+	Secrets int    `json:"secrets"`
+}
+
+// Spaces lists the spaces that hold at least one secret, sorted.
+func (k *Core) Spaces() []SpaceInfo {
+	cnt := map[string]int{}
+	for _, m := range k.List() {
+		cnt[model.SpaceOf(m.Name)]++
+	}
+	out := []SpaceInfo{}
+	for sp, n := range cnt {
+		out = append(out, SpaceInfo{sp, n})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Space < out[j].Space })
+	return out
+}
+
 // ListPrefix: public metadata of the secrets whose name starts with prefix ("stripe/").
 func (k *Core) ListPrefix(prefix string) []model.SecretMeta {
 	k.mu.Lock()
@@ -1098,10 +1151,26 @@ func (k *Core) Handler() http.Handler {
 	})
 	mux.HandleFunc("GET /v1/secrets", func(w http.ResponseWriter, r *http.Request) {
 		out := k.ListPrefix(r.URL.Query().Get("prefix"))
+		if sp := r.URL.Query()["space"]; len(sp) > 0 {
+			want := map[string]bool{}
+			for _, x := range sp {
+				want[x] = true
+			}
+			kept := out[:0:0]
+			for _, m := range out {
+				if want[model.SpaceOf(m.Name)] {
+					kept = append(kept, m)
+				}
+			}
+			out = kept
+		}
 		if out == nil {
 			out = []model.SecretMeta{}
 		}
 		writeJSON(w, 200, out)
+	})
+	mux.HandleFunc("GET /v1/spaces", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, k.Spaces())
 	})
 	mux.HandleFunc("PUT /v1/secrets/{name}/rule", func(w http.ResponseWriter, r *http.Request) {
 		var rule model.Rule
@@ -1266,17 +1335,36 @@ func (k *Core) Handler() http.Handler {
 				}
 			}
 		}
+		spaces := r.URL.Query()["space"]
+		for _, sp := range spaces {
+			if !model.ValidSpace(sp) {
+				writeJSON(w, 400, map[string]string{"error": "invalid space: " + cleanText(sp, 60)})
+				return
+			}
+			found := false
+			for _, m := range k.ListSpace(sp) {
+				only = append(only, m.Name)
+				found = true
+			}
+			if !found {
+				writeJSON(w, 400, map[string]string{"error": "unknown space: " + cleanText(sp, 60)})
+				return
+			}
+		}
 		ids, err := k.scopeIDs(only)
 		if err != nil {
 			writeJSON(w, 400, map[string]string{"error": err.Error()})
 			return
 		}
 		s := k.E.NewSessionScoped(r.URL.Query().Get("label"), ttl, closed, allow, ids)
+		if len(spaces) > 0 {
+			k.E.SetSpaces(s.ID, spaces)
+		}
 		mode := "ouverte"
 		if closed {
 			mode = "closed"
 		}
-		k.E.Audit.Record(audit.Event{Session: s.ID, Result: "admin", Reason: "session " + mode + " (" + s.Label + ")"})
+		k.E.Audit.Record(audit.Event{Session: s.ID, Result: "admin", Space: strings.Join(spaces, ","), Reason: "session " + mode + " (" + s.Label + ")"})
 		writeJSON(w, 200, map[string]any{"session_id": s.ID, "expires": s.Expires.Format(time.RFC3339), "closed": closed, "allow": allow})
 	})
 	mux.HandleFunc("DELETE /v1/sessions/{id}", func(w http.ResponseWriter, r *http.Request) {

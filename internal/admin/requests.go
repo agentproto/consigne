@@ -374,7 +374,12 @@ func (k *Core) agentMux(public bool) http.Handler {
 	})
 	mux.HandleFunc("GET /v1/secrets", func(w http.ResponseWriter, r *http.Request) {
 		out := []agentSecret{}
-		for _, m := range k.List() {
+		sp := r.URL.Query()["space"]
+		if len(sp) == 0 && k.AgentRequireScope {
+			k.guarded(w, 200, out)
+			return
+		}
+		for _, m := range k.ListSpaces(sp) {
 			a := agentSecret{Name: m.Name, Profile: m.Profile, Sign: m.Sign, Origins: m.Rule.AllowedOrigins, Methods: m.Rule.Methods, PathPrefixes: m.Rule.PathPrefixes}
 			if a.Methods == nil {
 				a.Methods = []string{}
@@ -549,7 +554,12 @@ func (k *Core) registerPublicReads(mux *http.ServeMux) {
 			EnvVars []string `json:"env_vars,omitempty"`
 		}
 		out := []pub{}
-		for _, m := range k.List() {
+		sp := r.URL.Query()["space"]
+		if len(sp) == 0 && k.AgentRequireScope {
+			k.guarded(w, 200, out) // scope required: nothing is listed without a space
+			return
+		}
+		for _, m := range k.ListSpaces(sp) {
 			p := pub{Name: m.Name}
 			if m.EnvVar != "" {
 				p.EnvVars = append(p.EnvVars, m.EnvVar)

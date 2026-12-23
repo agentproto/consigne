@@ -148,7 +148,7 @@ func (f *publicFake) Lane() string { return LanePublic }
 func (f *publicFake) Do(method, path string, body []byte) (int, []byte, error) {
 	f.calls = append(f.calls, method+" "+path)
 	switch {
-	case path == "/v1/secrets":
+	case strings.HasPrefix(path, "/v1/secrets"):
 		return 200, []byte(`[{"name":"ANTHROPIC","env_vars":["ANTHROPIC_API_KEY"]}]`), nil
 	case path == "/v1/status":
 		return 200, []byte(`{"locked":false}`), nil
@@ -222,7 +222,7 @@ func TestEveryToolHasLanes(t *testing.T) {
 func TestSchemasAcceptNoValue(t *testing.T) {
 	// the exact allowed property set per tool: adding any property (whatever its name) must be a conscious change here
 	wantProps := map[string][]string{
-		"secrets_list": {}, "secrets_profiles": {}, "secrets_status": {},
+		"secrets_list": {"spaces"}, "secrets_profiles": {}, "secrets_status": {},
 		"secrets_audit_tail":     {"n"},
 		"secrets_request_access": {"methods", "path_prefixes", "reason", "secret"},
 		"secrets_request_status": {"id"},
@@ -258,6 +258,24 @@ func TestSchemasAcceptNoValue(t *testing.T) {
 		}
 		if bad.MatchString(d.Name) {
 			t.Errorf("tool name %q suggests a value", d.Name)
+		}
+	}
+}
+
+func TestSecretsListForwardsSpaces(t *testing.T) {
+	f := &publicFake{}
+	s := &Server{Backend: f, Version: "t"}
+	if v, isErr := resultOf(t, rpc(t, s, call("secrets_list", `{"spaces":["acme/prod","legacy"]}`))[0]); isErr || v["secrets"] == nil {
+		t.Fatalf("%v", v)
+	}
+	if got := f.calls[len(f.calls)-1]; got != "GET /v1/secrets?space=acme%2Fprod&space=legacy" {
+		t.Fatalf("forwarded %q", got)
+	}
+	for _, bad := range []string{`{"spaces":["../x"]}`, `{"spaces":["Acme/prod"]}`, `{"spaces":"acme/prod"}`, `{"spaces":["a/b","c/d","e/f","g/h","i/j","k/l","m/n","o/p","q/r","s/t","u/v","w/x","y/z","a/a","b/b","c/c","d/d"]}`} {
+		n := len(f.calls)
+		rpc(t, s, call("secrets_list", bad))
+		if len(f.calls) != n {
+			t.Errorf("%s reached the daemon", bad)
 		}
 	}
 }

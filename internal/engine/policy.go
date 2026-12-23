@@ -9,6 +9,7 @@ import (
 	"github.com/agentproto/consigne/internal/model"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 )
 
@@ -40,6 +41,8 @@ type Decision struct {
 	Header     http.Header
 	Injections []Injection
 	Secrets    []string
+	Space      string // space concerned by a cross-space refusal (audit only)
+	From       string // the session's own spaces (audit only)
 }
 
 // fakeForms: the fake token is public; we look for all its forms (raw, base64, base64url, hex).
@@ -116,7 +119,11 @@ func (e *Engine) Evaluate(r *Req) *Decision {
 	ev := audit.Event{Session: r.Session, Host: r.Authority, Method: r.Method, Reason: d.Reason, Result: "deny"}
 	if d.Allow {
 		ev.Result = "allow"
+	}
+	if d.Space != "" { // cross-space refusal: keep the targeted secret and space in the audit only
 		ev.Secret = strings.Join(d.Secrets, ",")
+		ev.Space = d.Space
+		ev.SessionSpace = d.From
 	}
 	e.audit(ev)
 	return d
@@ -246,6 +253,25 @@ func (e *Engine) evaluate(r *Req) *Decision {
 		inj = append(inj, Injection{Placeholder: ph, Secret: s, Scheme: scheme, User: u.user})
 		names = append(names, s.Name)
 	}
+	if cur != nil && cur.Spaces != nil {
+		// A space-scoped session never reaches the host of a secret that belongs to another space (unless a
+		// secret of its own scope covers the same host).
+		var other *model.Secret
+		mine := false
+		for _, s := range e.secrets {
+			if !originAllowed(s, r.Authority) {
+				continue
+			}
+			if cur.Secrets == nil || cur.Secrets[s.ID] {
+				mine = true
+			} else if other == nil || s.Name < other.Name {
+				other = s
+			}
+		}
+		if !mine && other != nil && !matchAllow(cur.Allow, r.Authority) {
+			return &Decision{Status: 403, Reason: "host refused: outside this session's spaces", Secrets: []string{other.Name}, Space: model.SpaceOf(other.Name), From: sortedKeys(cur.Spaces)}
+		}
+	}
 	if len(used) == 0 {
 		sess := e.sessions[r.Session]
 		closed := e.Unknown == "closed" || (sess != nil && sess.Closed)
@@ -284,4 +310,13 @@ func hasPrefixAny(p string, pre []string) bool {
 		}
 	}
 	return false
+}
+
+func sortedKeys(m map[string]bool) string {
+	l := make([]string, 0, len(m))
+	for k := range m {
+		l = append(l, k)
+	}
+	sort.Strings(l)
+	return strings.Join(l, ",")
 }

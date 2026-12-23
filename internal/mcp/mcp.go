@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"github.com/agentproto/consigne/internal/profiles"
 	"io"
+	"net/url"
 	"regexp"
 	"strings"
 	"sync"
@@ -36,6 +37,9 @@ const (
 
 // CodeLaneUnavailable: stable error code of a tool that has no right on the lane in use.
 const CodeLaneUnavailable = "lane_unavailable"
+
+// spaceRe: a space as accepted by secrets_list: "legacy" or "project/env".
+var spaceRe = regexp.MustCompile(`^(legacy|[a-z0-9][a-z0-9_-]{0,31}/[a-z0-9][a-z0-9_-]{0,31})$`)
 
 // ErrSocketUntrusted: a backend error meaning an agent socket exists but failed the trust check (details on stderr).
 var ErrSocketUntrusted = errors.New("agent socket failed the trust check")
@@ -256,7 +260,7 @@ func obj(props map[string]any, required ...string) map[string]any {
 func toolDefs() []tool {
 	ro := map[string]any{"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
 	return []tool{
-		{"secrets_list", "List secrets", "Names, profiles, allowed origins, methods and paths of each secret. Never a value or a fake token.", obj(map[string]any{}), ro},
+		{"secrets_list", "List secrets", "Names, profiles, allowed origins, methods and paths of each secret. Never a value or a fake token. Optional spaces (project/env) restrict the list; required when the daemon runs with --agent-require-scope.", obj(map[string]any{"spaces": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "maxItems": 16, "description": "spaces (project/env or legacy) to list"}}), ro},
 		{"secrets_profiles", "Profile catalog", "Ready-to-use provider profiles (origins, methods, token location or signature).", obj(map[string]any{}), ro},
 		{"secrets_status", "Broker status", "Locked or not, number of secrets and sessions, pending requests, log integrity.", obj(map[string]any{}), ro},
 		{"secrets_audit_tail", "Latest log entries", "Latest decisions of the chained log (without values).", obj(map[string]any{"n": map[string]any{"type": "integer", "minimum": 1, "maximum": 100, "description": "number of entries (20 by default)"}}), ro},
@@ -350,7 +354,25 @@ func (s *Server) call(r rpcReq) any {
 		}
 		return okResp(r.ID, toolResult(map[string]any{"profiles": out}, false))
 	case "secrets_list":
-		return s.fwd(r.ID, "GET", "/v1/secrets", nil, "secrets")
+		path := "/v1/secrets"
+		if raw, ok := args["spaces"]; ok {
+			var sp []string
+			if json.Unmarshal(raw, &sp) != nil || len(sp) > 16 {
+				return errResp(r.ID, -32602, "spaces: list of 16 strings at most")
+			}
+			for i, x := range sp {
+				if !spaceRe.MatchString(x) {
+					return errResp(r.ID, -32602, "spaces: project/env or legacy expected")
+				}
+				if i == 0 {
+					path += "?"
+				} else {
+					path += "&"
+				}
+				path += "space=" + url.QueryEscape(x)
+			}
+		}
+		return s.fwd(r.ID, "GET", path, nil, "secrets")
 	case "secrets_status":
 		return s.fwd(r.ID, "GET", "/v1/status", nil, "")
 	case "secrets_audit_tail":

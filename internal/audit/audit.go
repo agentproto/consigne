@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"github.com/agentproto/consigne/internal/model"
 	"io"
 	"sync"
 	"time"
@@ -13,15 +14,17 @@ import (
 
 // Event: one line per decision.
 type Event struct {
-	Time    string `json:"t"`
-	Session string `json:"session,omitempty"`
-	Secret  string `json:"secret,omitempty"`
-	Host    string `json:"host,omitempty"`
-	Method  string `json:"method,omitempty"`
-	Result  string `json:"result"` // allow | deny | lock | unlock | admin ...
-	Reason  string `json:"reason,omitempty"`
-	Via     string `json:"via,omitempty"`  // call path: "agent" (agent.sock); empty = administration
-	Peer    string `json:"peer,omitempty"` // socket peer (uid=N pid=N) when known
+	Time         string `json:"t"`
+	Session      string `json:"session,omitempty"`
+	Secret       string `json:"secret,omitempty"`
+	SessionSpace string `json:"session_space,omitempty"` // space(s) the requesting session is limited to (cross-space refusals)
+	Space        string `json:"space,omitempty"`         // space(s) of the secret(s) concerned (project/env, or legacy); filled from Secret when empty
+	Host         string `json:"host,omitempty"`
+	Method       string `json:"method,omitempty"`
+	Result       string `json:"result"` // allow | deny | lock | unlock | admin ...
+	Reason       string `json:"reason,omitempty"`
+	Via          string `json:"via,omitempty"`  // call path: "agent" (agent.sock); empty = administration
+	Peer         string `json:"peer,omitempty"` // socket peer (uid=N pid=N) when known
 }
 
 type Log struct {
@@ -51,6 +54,9 @@ func (l *Log) Record(e Event) {
 	if e.Session != "" { // the session identifier is a proxy credential: never in clear in the log
 		h := sha256.Sum256([]byte(e.Session))
 		e.Session = "h:" + hex.EncodeToString(h[:])[:12]
+	}
+	if e.Space == "" && e.Secret != "" {
+		e.Space = model.SpacesOfList(e.Secret)
 	}
 	if e.Time == "" {
 		e.Time = time.Now().UTC().Format(time.RFC3339Nano)
