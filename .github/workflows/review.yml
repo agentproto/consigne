@@ -1,0 +1,128 @@
+name: agentic-review
+# Automated PR review, reusing the review pipeline and the GitHub App that
+# agentproto/ts already uses. Runs when a PR is marked ready for review, or when
+# the `re-review` label is added. Drafts and fork PRs are skipped.
+on:
+  pull_request:
+    types: [ready_for_review, labeled]
+permissions:
+  contents: read
+concurrency:
+  group: agentic-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  review:
+    if: >-
+      !github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (github.event.action == 'ready_for_review' || github.event.label.name == 're-review')
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      # The review needs the App credentials. Until BOT_APP_ID (variable) and
+      # BOT_APP_PRIVATE_KEY (secret) are available to this repository, the job
+      # reports that and exits successfully instead of failing the PR.
+      - name: Check review credentials
+        id: creds
+        env:
+          APP_ID: ${{ vars.BOT_APP_ID }}
+          APP_KEY: ${{ secrets.BOT_APP_PRIVATE_KEY }}
+          OPENCODE_KEY: ${{ secrets.OPENCODE_API_KEY }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$APP_KEY" ] && [ -n "$OPENCODE_KEY" ]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Review credentials are not available to this repository; skipping the automated review."
+          fi
+
+      - uses: actions/create-github-app-token@v1
+        if: steps.creds.outputs.ok == 'true'
+        id: app
+        with:
+          app-id: ${{ vars.BOT_APP_ID }}
+          private-key: ${{ secrets.BOT_APP_PRIVATE_KEY }}
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.creds.outputs.ok == 'true'
+        with:
+          ref: refs/pull/${{ github.event.pull_request.number }}/head
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: steps.creds.outputs.ok == 'true'
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      # The review runner lives in the public agentproto/ts repository. It is
+      # pinned to a commit, checked out beside the PR, and never executes PR code.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.creds.outputs.ok == 'true'
+        with:
+          repository: agentproto/ts
+          ref: 1cdc7e50ba401f5b784ae6ffe4ae47cb26f8af4a
+          path: .review-runner
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v6
+        if: steps.creds.outputs.ok == 'true'
+        with:
+          package_json_file: .review-runner/package.json
+
+      - uses: actions/setup-node@v5
+        if: steps.creds.outputs.ok == 'true'
+        with:
+          node-version: 22
+
+      - name: Build the review runner
+        if: steps.creds.outputs.ok == 'true'
+        working-directory: .review-runner
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build --filter @agentproto/cli... --filter @agentproto/adapter-opencode...
+          pnpm install --frozen-lockfile --filter @agentproto/git-cas... && pnpm --filter @agentproto/git-cas build
+
+      - name: Resolve review inputs
+        if: steps.creds.outputs.ok == 'true'
+        id: review
+        working-directory: .review-runner
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          AGENT_BACKEND: opencode-free
+        run: |
+          CONFIG=$(node scripts/resolve-agent-action.mjs review --review-config)
+          echo "config=$CONFIG" >> "$GITHUB_OUTPUT"
+          echo "adapter=$(printf '%s' "$CONFIG" | jq -r .reviewerAdapter)" >> "$GITHUB_OUTPUT"
+          echo "auth-mode=$(printf '%s' "$CONFIG" | jq -r .reviewerAuthMode)" >> "$GITHUB_OUTPUT"
+          echo "model=$(printf '%s' "$CONFIG" | jq -r .reviewerModel)" >> "$GITHUB_OUTPUT"
+
+      - name: Review the pull request
+        if: steps.creds.outputs.ok == 'true'
+        uses: ./.review-runner/.github/actions/agentproto-run
+        env:
+          GITHUB_TOKEN: ${{ steps.app.outputs.token }}
+        with:
+          adapter: ${{ steps.review.outputs.adapter }}
+          auth-mode: ${{ steps.review.outputs.auth-mode }}
+          model: ${{ steps.review.outputs.model }}
+          api-key: ${{ secrets.OPENCODE_API_KEY }}
+          provider-key: ${{ secrets.OPENCODE_API_KEY }}
+          provider-key-env: OPENCODE_API_KEY
+          workflow-path: .review-runner/.github/agentproto-workflows/pr-review/WORKFLOW.md
+          cli-source: workspace
+          workflow-input: |
+            {
+              "prNumber": ${{ github.event.pull_request.number }},
+              "baseRef": "${{ github.event.pull_request.base.ref }}",
+              "repo": "${{ github.repository }}",
+              "lastReviewedSha": "",
+              "priorReviewBody": "",
+              "githubToken": "${{ steps.app.outputs.token }}",
+              "reviewConfig": ${{ toJSON(fromJSON(steps.review.outputs.config || '{}')) }}
+            }
+          timeout-minutes: '50'
