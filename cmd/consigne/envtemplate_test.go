@@ -23,10 +23,7 @@ func testMetas() []model.SecretMeta {
 func resolveAll(t *testing.T, es []tmplEntry, scopeSecrets, scopeSpaces []string) (map[string]string, error) {
 	tokens := map[string]string{}
 	for _, r := range templateRefs(es) {
-		n, f, err := model.ResolveRef(testMetas(), r)
-		if err == nil && !model.InScope(n, scopeSecrets, scopeSpaces) {
-			err = model.ErrRefUnavailable
-		}
+		_, f, err := model.ResolveRefIn(testMetas(), r, scopeSecrets, scopeSpaces)
 		if err != nil {
 			return nil, err
 		}
@@ -107,7 +104,7 @@ func TestTemplateRefusals(t *testing.T) {
 	if _, err := resolveAll(t, es, nil, nil); err == nil {
 		t.Fatal("composite without part accepted")
 	}
-	if _, err := renderTemplate(es, map[string]string{}); err == nil || !strings.Contains(err.Error(), "acme/dev/aws/AWS") {
+	if _, err := renderTemplate(es, map[string]string{}); err == nil || !strings.Contains(err.Error(), "line 1 (A)") {
 		t.Fatalf("missing token: %v", err)
 	}
 }
@@ -155,5 +152,79 @@ func TestChildSeesFakeTokensOnly(t *testing.T) {
 	os.WriteFile(f, []byte(sampleTemplate), 0o600)
 	if b, _ := os.ReadFile(f); strings.Contains(string(b), "csg_fake") || strings.Contains(string(b), canary) {
 		t.Fatal("template file holds a token or value")
+	}
+}
+
+func TestOutOfScopeCompositeIsNeutral(t *testing.T) {
+	// A composite secret outside the scope must be indistinguishable from a missing one.
+	for _, ref := range []string{"acme/dev/aws/AWS", "acme/dev/aws/AWS.secret_access_key", "acme/dev/aws/MISSING", "acme/dev/api/STRIPE_KEY"} {
+		_, _, err := model.ResolveRefIn(testMetas(), ref, nil, []string{"acme/prod"})
+		if err != model.ErrRefUnavailable {
+			t.Errorf("%s: %v", ref, err)
+		}
+	}
+	// in scope, the hint is given
+	if _, _, err := model.ResolveRefIn(testMetas(), "acme/dev/aws/AWS", nil, []string{"acme/dev"}); err != model.ErrNeedsPart {
+		t.Fatalf("in-scope composite: %v", err)
+	}
+}
+
+func TestTemplateReservedAndDuplicateKeys(t *testing.T) {
+	for _, k := range []string{"PATH", "HOME", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "NODE_OPTIONS", "PYTHONPATH", "BASH_ENV", "HTTPS_PROXY", "https_proxy", "SSL_CERT_FILE", "CONSIGNE_SESSION", "GIT_SSH_COMMAND", "NODE_EXTRA_CA_CERTS"} {
+		if _, err := parseEnvTemplate([]byte(k + "=x\n")); err == nil {
+			t.Errorf("%s accepted", k)
+		}
+	}
+	for _, k := range []string{"PORT", "NODE_ENV", "DATABASE_URL", "STRIPE_API_KEY", "PYTHONUNBUFFERED", "LANG"} {
+		if _, err := parseEnvTemplate([]byte(k + "=x\n")); err != nil {
+			t.Errorf("%s refused: %v", k, err)
+		}
+	}
+	if _, err := parseEnvTemplate([]byte("A=1\nA=2\n")); err == nil {
+		t.Error("duplicate key accepted")
+	}
+}
+
+func TestTemplateErrorsNeverEchoContent(t *testing.T) {
+	for _, src := range []string{
+		"A=$$SECRET[" + canary + " oops]$$\n",
+		"A=$$SECRET[" + canary + "\n",
+		"A=\"x\" " + canary + "\n",
+	} {
+		_, err := parseEnvTemplate([]byte(src))
+		if err == nil || strings.Contains(err.Error(), canary) {
+			t.Errorf("%q: %v", src[:12], err)
+		}
+	}
+	es, _ := parseEnvTemplate([]byte("A=$$SECRET[" + canary + "]$$\n"))
+	if _, err := renderTemplate(es, map[string]string{}); err == nil || strings.Contains(err.Error(), canary) || !strings.Contains(err.Error(), "line 1 (A)") {
+		t.Fatalf("render error: %v", err)
+	}
+}
+
+func TestTemplateQuotesAndLimits(t *testing.T) {
+	for _, bad := range []string{`A="x" $$SECRET[bad`, `A='x' y`, `A="x"y`} {
+		if _, err := parseEnvTemplate([]byte(bad)); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+	for _, ok := range []string{`A="x" # comment`, `A='x'   # c`, `A="x"`} {
+		if _, err := parseEnvTemplate([]byte(ok)); err != nil {
+			t.Errorf("%q: %v", ok, err)
+		}
+	}
+	if _, err := parseEnvTemplate(make([]byte, maxTemplateBytes+1)); err == nil {
+		t.Error("oversized template accepted")
+	}
+}
+
+func TestValidToken(t *testing.T) {
+	for _, bad := range []string{"", "a b", "a\nb", "a\x00b", "é", strings.Repeat("x", 513)} {
+		if validToken(bad) {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+	if !validToken("csg_fake_0123-abc.DEF") {
+		t.Error("fake token refused")
 	}
 }

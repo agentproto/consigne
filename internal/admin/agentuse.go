@@ -198,13 +198,11 @@ func (k *Core) agentSession(req RunReq, peer Peer) (RunResp, error) {
 		return out, errors.New("refs: 256 at most")
 	}
 	var tokens []RunToken
-	for _, ref := range req.Refs {
-		n, fake, err := model.ResolveRef(metas, ref)
-		if err == nil && !model.InScope(n, req.Secrets, req.Spaces) {
-			err = model.ErrRefUnavailable
-		}
+	for i, ref := range req.Refs {
+		n, fake, err := model.ResolveRefIn(metas, ref, req.Secrets, req.Spaces)
 		if err != nil {
-			return out, errors.New("reference " + cleanText(ref, 80) + ": " + err.Error())
+			// The reference text is never echoed (it may be a pasted value): its position is enough for the caller.
+			return out, fmt.Errorf("reference #%d: %v", i+1, err)
 		}
 		names = append(names, n)
 		tokens = append(tokens, RunToken{ref, fake})

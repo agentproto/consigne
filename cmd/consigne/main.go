@@ -1255,7 +1255,10 @@ func run(p *parsed) {
 	closed := !p.b["open"] // closed by default: every host without a rule is refused
 	var tmpl []tmplEntry
 	var refs []string
-	if f := p.s["env-template"]; f != "" {
+	if f, given := p.s["env-template"]; given {
+		if f == "" {
+			die(errors.New("run: --env-template expects a file name"))
+		}
 		tmpl = loadTemplate(f)
 		refs = templateRefs(tmpl)
 	}
@@ -1280,6 +1283,12 @@ func run(p *parsed) {
 		body, _ := json.Marshal(map[string]any{"label": label, "ttl": ttl, "secrets": p.m["secret"], "spaces": p.m["space"], "allow_hosts": p.m["allow-host"], "refs": refs})
 		c, rb := call(dir, "POST", "/v1/run/session", map[string]string{"Content-Type": "application/json"}, body)
 		if c != 200 {
+			if len(refs) > 0 {
+				var e struct{ Error string }
+				if json.Unmarshal(rb, &e) == nil && e.Error != "" {
+					die(fmt.Errorf("%s (HTTP %d)", locateRefError(e.Error, tmpl, refs), c))
+				}
+			}
 			apiErr(c, rb)
 		}
 		var rr struct {
@@ -1296,6 +1305,10 @@ func run(p *parsed) {
 		}
 		sess.ID, st.Listen, capem = rr.SessionID, rr.Listen, []byte(rr.CAPEM)
 		for _, t := range rr.Tokens {
+			if !validToken(t.Fake) {
+				endSession()
+				die(errors.New("daemon response refused: invalid fake token"))
+			}
 			tokens[t.Ref] = t.Fake
 		}
 		for _, e := range rr.Env {
@@ -1319,15 +1332,19 @@ func run(p *parsed) {
 			die(errors.New("vault locked: consigne unlock --state " + dir))
 		}
 		var metas []model.SecretMeta
-		_, lb := call(dir, "GET", "/v1/secrets", nil, nil)
+		mc, lb := call(dir, "GET", "/v1/secrets", nil, nil)
+		if mc != 200 {
+			apiErr(mc, lb)
+		}
 		json.Unmarshal(lb, &metas)
 		for _, r := range refs {
-			n, fake, err := model.ResolveRef(metas, r)
-			if err == nil && !model.InScope(n, p.m["secret"], p.m["space"]) {
-				err = model.ErrRefUnavailable
-			}
+			n, fake, err := model.ResolveRefIn(metas, r, p.m["secret"], p.m["space"])
 			if err != nil {
-				die(fmt.Errorf("env-template: reference %s: %v", clipRef(r), err))
+				ln, key := refLoc(tmpl, r)
+				die(fmt.Errorf("env-template: line %d (%s): %v", ln, key, err))
+			}
+			if !validToken(fake) {
+				die(errors.New("env-template: daemon returned an invalid fake token"))
 			}
 			tokens[r] = fake
 			secrets = append(secrets, n)
@@ -1380,8 +1397,21 @@ func run(p *parsed) {
 	if len(tmpl) > 0 {
 		// Template first: the proxy and authority variables set below win over a template line of the same name.
 		kvs, err := renderTemplate(tmpl, tokens)
+		if err == nil {
+			// A template line may repeat a variable a secret declares only with the same fake token.
+			for _, kv := range kvs {
+				for _, pr := range pairs {
+					if pr[0] == kv[0] && pr[1] != kv[1] {
+						err = fmt.Errorf("variable %s is also declared by a secret of the session with another token", kv[0])
+					}
+				}
+			}
+		}
 		if err != nil {
 			endSession()
+			if agentMode {
+				os.RemoveAll(filepath.Dir(bundle)) // die exits without running the deferred cleanup
+			}
 			die(fmt.Errorf("env-template: %v", err))
 		}
 		for _, kv := range kvs {

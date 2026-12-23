@@ -447,8 +447,14 @@ func TestAgentSessionRefs(t *testing.T) {
 		}
 	}
 	rr := agentDo(k, "POST", "/v1/run/session", `{"spaces":["acme/prod"],"refs":["acme/staging/STRIPE_KEY"]}`)
-	if !strings.Contains(rr.Body.String(), "acme/staging/STRIPE_KEY") {
-		t.Fatalf("offending name missing: %s", rr.Body)
+	if !strings.Contains(rr.Body.String(), "reference #1") || strings.Contains(rr.Body.String(), "acme/staging") {
+		t.Fatalf("refusal should give the position, not the text: %s", rr.Body)
+	}
+	// an out-of-scope composite is as neutral as a missing name
+	a := agentDo(k, "POST", "/v1/run/session", `{"spaces":["acme/staging"],"refs":["acme/prod/aws/AWS"]}`).Body.String()
+	b := agentDo(k, "POST", "/v1/run/session", `{"spaces":["acme/staging"],"refs":["acme/prod/aws/MISSING"]}`).Body.String()
+	if a != b {
+		t.Fatalf("out-of-scope composite distinguishable: %s / %s", a, b)
 	}
 	all := rr.Body.String() + logBuf.String()
 	for _, c := range canaries {

@@ -23,6 +23,24 @@ func ValidRef(ref string) bool {
 	return true
 }
 
+// ErrNeedsPart: the reference names a composite secret without ".part". It is returned together with the secret name;
+// callers must apply the scope (ResolveRefIn) before showing it, otherwise it would reveal that the secret exists.
+var ErrNeedsPart = errors.New("composite secret: name a part (NAME.part)")
+
+// ResolveRefIn resolves ref and applies the requested scope FIRST: whatever lies outside the scope (or does not exist)
+// yields the single ErrRefUnavailable, so the caller cannot probe names outside its scope. The composite hint is
+// only given for in-scope names.
+func ResolveRefIn(metas []SecretMeta, ref string, secrets, spaces []string) (name, fake string, err error) {
+	name, fake, err = ResolveRef(metas, ref)
+	if err != nil && err != ErrNeedsPart {
+		return "", "", err
+	}
+	if !InScope(name, secrets, spaces) {
+		return "", "", ErrRefUnavailable
+	}
+	return name, fake, err
+}
+
 // ResolveRef finds the secret designated by ref among metas ("NAME" or "NAME.part") and returns the secret name and
 // its fake token. A composite secret requires ".part"; a simple one refuses it. Names are tried first as a whole, then
 // with the last dot-separated segment taken as the part name.
@@ -33,7 +51,7 @@ func ResolveRef(metas []SecretMeta, ref string) (name, fake string, err error) {
 	for _, m := range metas {
 		if m.Name == ref {
 			if len(m.Parts) > 0 {
-				return "", "", errors.New("composite secret: name a part (NAME.part)")
+				return m.Name, "", ErrNeedsPart
 			}
 			return m.Name, m.Fake, nil
 		}

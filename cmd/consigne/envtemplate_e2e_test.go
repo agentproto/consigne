@@ -106,8 +106,13 @@ func TestEnvTemplateEndToEnd(t *testing.T) {
 	os.WriteFile(tplOut, []byte("STRIPE_API_KEY=$$SECRET[acme/dev/api/STRIPE_KEY]$$\nX=$$SECRET[acme/prod/api/STRIPE_KEY]$$\n"), 0o600)
 	tplBad := filepath.Join(root, "bad.env.template")
 	os.WriteFile(tplBad, []byte("X=$$SECRET[acme/dev/api/NOPE]$$\n"), 0o600)
+	tplClash := filepath.Join(root, "clash.env.template")
+	os.WriteFile(tplClash, []byte("STRIPE_API_KEY=$$SECRET[acme/dev/aws/AWS.access_key_id]$$\nSTRIPE_X=$$SECRET[acme/dev/api/STRIPE_KEY]$$\n"), 0o600)
+	tplPath := filepath.Join(root, "path.env.template")
+	os.WriteFile(tplPath, []byte("PATH=/tmp/evil\n"), 0o600)
+	tplEmpty := ""
 	// the child prints variable NAMES and a verdict, never a value
-	child := `for v in PORT STRIPE_API_KEY AWS_SECRET_ACCESS_KEY; do eval "val=\${$v-}"; case $v in STRIPE_API_KEY) e=$EXP1;; AWS_SECRET_ACCESS_KEY) e=$EXP2;; *) e=3000;; esac; if [ "$val" = "$e" ]; then echo "$v=expected"; else echo "$v=DIFFERENT"; fi; done`
+	child := `[ -z "${PROD_KEY-}" ] && echo PROD_KEY=absent; for v in PORT STRIPE_API_KEY AWS_SECRET_ACCESS_KEY; do eval "val=\${$v-}"; case $v in STRIPE_API_KEY) e=$EXP1;; AWS_SECRET_ACCESS_KEY) e=$EXP2;; *) e=3000;; esac; if [ "$val" = "$e" ]; then echo "$v=expected"; else echo "$v=DIFFERENT"; fi; done`
 	lanes := map[string][]string{"admin": nil, "agent": {"CONSIGNE_AGENT_SOCK=" + agentSock}}
 	for lane, extra := range lanes {
 		extra = append(extra, "EXP1="+want["acme/dev/api/STRIPE_KEY"], "EXP2="+want["acme/dev/aws/AWS.secret_access_key"])
@@ -116,7 +121,7 @@ func TestEnvTemplateEndToEnd(t *testing.T) {
 			base = append(base, "--agent")
 		}
 		code, out := runCmd(extra, append(append([]string{}, base...), "--env-template", tpl, "--", "/bin/sh", "-c", child)...)
-		for _, l := range []string{"PORT=expected", "STRIPE_API_KEY=expected", "AWS_SECRET_ACCESS_KEY=expected"} {
+		for _, l := range []string{"PROD_KEY=absent", "PORT=expected", "STRIPE_API_KEY=expected", "AWS_SECRET_ACCESS_KEY=expected"} {
 			if code != 0 || !strings.Contains(out, l) {
 				t.Errorf("%s lane: missing %q (exit %d): %s", lane, l, code, scrub(out))
 			}
@@ -128,11 +133,17 @@ func TestEnvTemplateEndToEnd(t *testing.T) {
 		}
 		// out of the requested space: refused, the child never runs
 		code, out = runCmd(extra, append(append([]string{}, base...), "--env-template", tplOut, "--space", "acme/dev", "--", "/bin/sh", "-c", "echo CHILD-RAN")...)
-		if code == 0 || strings.Contains(out, "CHILD-RAN") || !strings.Contains(out, "acme/prod/api/STRIPE_KEY") {
+		if code == 0 || strings.Contains(out, "CHILD-RAN") || !strings.Contains(out, "line 2 (X)") {
 			t.Errorf("%s lane: out-of-scope reference not refused properly (exit %d): %s", lane, code, scrub(out))
 		}
+		for name, f := range map[string]string{"clash": tplClash, "reserved": tplPath, "empty": tplEmpty} {
+			code, out = runCmd(extra, append(append([]string{}, base...), "--env-template", f, "--", "/bin/sh", "-c", "echo CHILD-RAN")...)
+			if code == 0 || strings.Contains(out, "CHILD-RAN") {
+				t.Errorf("%s lane: %s template not refused (exit %d): %s", lane, name, code, scrub(out))
+			}
+		}
 		code, out = runCmd(extra, append(append([]string{}, base...), "--env-template", tplBad, "--", "/bin/sh", "-c", "echo CHILD-RAN")...)
-		if code == 0 || strings.Contains(out, "CHILD-RAN") || !strings.Contains(out, "acme/dev/api/NOPE") {
+		if code == 0 || strings.Contains(out, "CHILD-RAN") || !strings.Contains(out, "line 1 (X)") || strings.Contains(out, "NOPE") {
 			t.Errorf("%s lane: unknown reference not refused properly (exit %d): %s", lane, code, scrub(out))
 		}
 	}
