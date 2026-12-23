@@ -2,6 +2,7 @@ package admin
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -367,14 +368,28 @@ const (
 	refusedDrainDeadline = 250 * time.Millisecond
 )
 
+// refusedDrainSem bounds how many refused peers are drained at once, so
+// refused connections cannot hold the listener slots for long. When it is
+// full the drain is skipped and the 403 is sent immediately.
+var refusedDrainSem = make(chan struct{}, 4)
+
 // drainRefusedRequest reads and discards the request head of a refused peer
 // (up to the blank line ending the headers), bounded in size and time, so a
 // well-behaved client has finished writing before the 403 is sent and the
 // connection closed; otherwise its write could fail with EPIPE/ECONNRESET.
 // A slow or silent peer is never waited on beyond the short deadline.
+//
+// Only the head is drained, not a request body. That is fine: the console
+// API is read-only GET and the peer is refused anyway. Do not extend this to
+// read bodies.
 func drainRefusedRequest(conn net.Conn) {
+	select {
+	case refusedDrainSem <- struct{}{}:
+		defer func() { <-refusedDrainSem }()
+	default:
+		return
+	}
 	_ = conn.SetReadDeadline(time.Now().Add(refusedDrainDeadline))
-	defer conn.SetReadDeadline(time.Time{})
 	buf := make([]byte, 4096)
 	var tail []byte
 	total := 0
@@ -382,7 +397,7 @@ func drainRefusedRequest(conn net.Conn) {
 		n, err := conn.Read(buf)
 		total += n
 		tail = append(tail, buf[:n]...)
-		if strings.Contains(string(tail), "\r\n\r\n") {
+		if bytes.Contains(tail, []byte("\r\n\r\n")) {
 			return
 		}
 		if len(tail) > 3 {
