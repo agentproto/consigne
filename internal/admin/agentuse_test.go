@@ -441,31 +441,6 @@ func TestAgentRequiresExactArgsAndFixedCDP(t *testing.T) {
 }
 
 // N2: exec runs in a private daemon directory (0700), never /tmp, removed afterwards.
-func TestExecPrivateCwd(t *testing.T) {
-	pwd := "/bin/pwd"
-	if _, err := os.Stat(pwd); err != nil {
-		t.Skip("pwd absent")
-	}
-	k := newCore(t)
-	r := rule0
-	r.ExecAllow = []string{pwd}
-	k.AddOpts("cwd/test", []byte("long-enough-value"), r, AddOpts{})
-	resp, err := k.Exec(ExecReq{StdinSecret: "cwd/test", Argv: []string{pwd}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	got := strings.TrimSpace(resp.Stdout)
-	if !strings.HasPrefix(got, realPath(k.Dir)+"/exec-cwd-") {
-		t.Fatalf("working directory: %q", got)
-	}
-	ents, _ := os.ReadDir(k.Dir)
-	for _, e := range ents {
-		if strings.HasPrefix(e.Name(), "exec-cwd-") {
-			t.Fatalf("working directory not removed: %s", e.Name())
-		}
-	}
-}
-
 // N3: a limited administration session (secrets=) is indexed by stable identifier; it injects the right secret.
 func TestAdminSessionScopeByName(t *testing.T) {
 	k := newCore(t)

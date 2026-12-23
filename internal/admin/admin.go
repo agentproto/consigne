@@ -59,6 +59,9 @@ type Core struct {
 	// AgentRequireScope: set by the human (serve --agent-require-scope). A session opened on the agent lane that
 	// names neither a space nor a secret receives nothing; the public name list is empty without a space.
 	AgentRequireScope bool
+	// AgentExecOff: set by the human (serve --agent-exec off). exec and fill received on the agent lane (private and
+	// public sockets) are refused and logged; the admin socket is unaffected. Zero value = open.
+	AgentExecOff bool
 }
 
 // AgentSockPath: the PRIVATE agent socket (MCP): <state>/agent.sock, 0600, in the 0700 state directory.

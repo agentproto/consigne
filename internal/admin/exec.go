@@ -121,6 +121,9 @@ func (k *Core) Exec(req ExecReq) (ExecResp, error) {
 	if req.StdinSecret != "" {
 		names = append(names, req.StdinSecret)
 	}
+	if req.via == viaAgent && k.AgentExecOff {
+		return resp, k.refuseAgentLane("exec", names)
+	}
 	if len(req.Argv) == 0 || req.Argv[0] == "" {
 		return resp, errors.New("exec: command required")
 	}
@@ -227,11 +230,12 @@ func (k *Core) Exec(req ExecReq) (ExecResp, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, path, args[1:]...)
-	// Private working directory: empty, 0700, owned by the daemon, removed after the exec. Never /tmp: a tool that reads
-	// the current directory (python -m, node, npm, make, .env…) finds nothing planted there by another user.
-	cwd, cerr := os.MkdirTemp(k.Dir, "exec-cwd-")
+	// Private working directory: fresh, empty, 0700, owned by the daemon, removed after the exec, and never inside the
+	// state directory (vault, passphrase file): a tool that reads the current directory finds neither the state nor
+	// anything planted by another user.
+	cwd, cerr := k.execWorkDir()
 	if cerr != nil {
-		return resp, errors.New("exec: cannot create the working directory")
+		return resp, cerr
 	}
 	defer os.RemoveAll(cwd)
 	cmd.Dir = cwd
@@ -307,6 +311,9 @@ type FillResp struct {
 // Fill writes a secret into a browser page field (CDP), if the page host is in the rule.
 func (k *Core) Fill(req FillReq) (FillResp, error) {
 	var out FillResp
+	if req.via == viaAgent && k.AgentExecOff {
+		return out, k.refuseAgentLane("fill", []string{req.Secret})
+	}
 	k.mu.Lock()
 	if k.v == nil || !k.v.Unlocked() {
 		k.mu.Unlock()

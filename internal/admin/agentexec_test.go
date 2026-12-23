@@ -1,0 +1,125 @@
+package admin
+
+import (
+	"encoding/json"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+)
+
+func TestDefaultAgentExecOff(t *testing.T) {
+	for _, c := range []struct {
+		uid  int
+		list []int
+		off  bool
+	}{
+		{501, nil, false},
+		{501, []int{501}, false},
+		{501, []int{502}, true},
+		{501, []int{501, 502}, true},
+		{0, []int{501}, true},
+	} {
+		if got := DefaultAgentExecOff(c.uid, c.list); got != c.off {
+			t.Errorf("uid %d list %v: got %v want %v", c.uid, c.list, got, c.off)
+		}
+	}
+}
+
+func execOffCore(t *testing.T) (*Core, string) {
+	echo := lookEcho(t)
+	k := newCore(t)
+	r := rule0
+	r.ExecArgv = true
+	r.ExecAllow = []string{echo + ":hi {SECRET}"}
+	if _, err := k.AddOpts("acct/pwd", []byte("secret-value-agent"), r, AddOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	return k, echo
+}
+
+func TestAgentExecOffRefusesBothSockets(t *testing.T) {
+	k, echo := execOffCore(t)
+	k.AgentExecOff = true
+	eb, _ := json.Marshal(ExecReq{Secrets: []string{"acct/pwd"}, Argv: []string{echo, "hi", "{acct/pwd}"}})
+	fb, _ := json.Marshal(FillReq{Secret: "acct/pwd", CDP: "http://127.0.0.1:1", Selector: "input"})
+	for name, h := range map[string]func() *Core{"private": func() *Core { return k }, "public": func() *Core { return k }} {
+		for path, body := range map[string][]byte{"/v1/exec": eb, "/v1/fill": fb} {
+			logBuf.Reset()
+			rr := httptest.NewRecorder()
+			req := httptest.NewRequest("POST", path, strings.NewReader(string(body)))
+			if name == "private" {
+				h().AgentHandler().ServeHTTP(rr, req)
+			} else {
+				h().PublicAgentHandler().ServeHTTP(rr, req)
+			}
+			if rr.Code != 400 || !strings.Contains(rr.Body.String(), "--agent-exec off") {
+				t.Fatalf("%s %s: %d %s", name, path, rr.Code, rr.Body)
+			}
+			op := strings.TrimPrefix(path, "/v1/")
+			log := logBuf.String()
+			if !strings.Contains(log, `"result":"`+op+`-denied"`) || !strings.Contains(log, "acct/pwd") {
+				t.Fatalf("%s %s: no audit record: %s", name, path, log)
+			}
+			if strings.Contains(log, "secret-value") || strings.Contains(rr.Body.String(), "secret-value") {
+				t.Fatal("value leaked")
+			}
+		}
+	}
+}
+
+func TestAgentExecOnAllowed(t *testing.T) {
+	k, echo := execOffCore(t)
+	k.AgentExecOff = false
+	b, _ := json.Marshal(ExecReq{Secrets: []string{"acct/pwd"}, Argv: []string{echo, "hi", "{acct/pwd}"}})
+	rr := httptest.NewRecorder()
+	k.PublicAgentHandler().ServeHTTP(rr, httptest.NewRequest("POST", "/v1/exec", strings.NewReader(string(b))))
+	if rr.Code != 200 || !strings.Contains(rr.Body.String(), "hi ***") {
+		t.Fatalf("%d %s", rr.Code, rr.Body)
+	}
+}
+
+func TestAdminLaneUnaffectedByAgentExecOff(t *testing.T) {
+	k, echo := execOffCore(t)
+	k.AgentExecOff = true
+	resp, err := k.Exec(ExecReq{Secrets: []string{"acct/pwd"}, Argv: []string{echo, "hi", "{acct/pwd}"}})
+	if err != nil || !strings.Contains(resp.Stdout, "hi ***") {
+		t.Fatalf("admin exec: %v %+v", err, resp)
+	}
+	if _, err := k.Fill(FillReq{Secret: "acct/pwd", CDP: "http://127.0.0.1:1", Selector: "input"}); err != nil && strings.Contains(err.Error(), "--agent-exec") {
+		t.Fatalf("admin fill refused by the agent switch: %v", err)
+	}
+}
+
+func TestExecWorkDirOutsideState(t *testing.T) {
+	pwd := "/bin/pwd"
+	if _, err := os.Stat(pwd); err != nil {
+		t.Skip("pwd absent")
+	}
+	k := newCore(t)
+	r := rule0
+	r.ExecAllow = []string{pwd}
+	k.AddOpts("cwd/test", []byte("long-enough-value"), r, AddOpts{})
+	resp, err := k.Exec(ExecReq{StdinSecret: "cwd/test", Argv: []string{pwd}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := strings.TrimSpace(resp.Stdout)
+	if underDir(got, k.Dir) || !strings.HasPrefix(got, realPath(os.TempDir())+"/consigne-exec-") {
+		t.Fatalf("working directory: %q (state %q)", got, k.Dir)
+	}
+	if _, err := os.Stat(got); err == nil {
+		t.Fatal("working directory not removed")
+	}
+	// TMPDIR pointing into the state: refused rather than used.
+	t.Setenv("TMPDIR", k.Dir)
+	if _, err := k.Exec(ExecReq{StdinSecret: "cwd/test", Argv: []string{pwd}}); err == nil || !strings.Contains(err.Error(), "state directory") {
+		t.Fatalf("expected refusal, got %v", err)
+	}
+}
+
+func TestApprovalHookDefault(t *testing.T) {
+	if newCore(t).ApprovalRulesPresent() {
+		t.Fatal("no approval concept yet")
+	}
+}
