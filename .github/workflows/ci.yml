@@ -37,7 +37,45 @@ jobs:
           git worktree add --detach "$d/other" HEAD
           (cd "$d/other" && CGO_ENABLED=0 go build -trimpath -buildvcs=false -o "$d/consigne2" ./cmd/consigne)
           cmp consigne "$d/consigne2"
+      - name: darwin/arm64 cross-build is reproducible
+        shell: bash
+        run: |
+          set -euo pipefail
+          d=$(mktemp -d)
+          mkdir -p "$d/a" "$d/b"
+          git worktree add --detach "$d/other" HEAD
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -buildvcs=false -o "$d/a/consigne" ./cmd/consigne
+          (cd "$d/other" && CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -buildvcs=false -o "$d/b/consigne" ./cmd/consigne)
+          cmp "$d/a/consigne" "$d/b/consigne"
       - name: public-readiness scan
         run: scripts/check-public-ready.sh
       - name: no third-party dependency
         run: "! grep -q '^require' go.mod && test ! -e go.sum"
+
+  macos:
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: build (darwin/arm64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          uname -m
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -buildvcs=false -o consigne ./cmd/consigne
+      - name: build is reproducible (darwin/arm64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          d=$(mktemp -d)
+          mkdir -p "$d/other-bin"
+          git worktree add --detach "$d/other" HEAD
+          (cd "$d/other" && CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -buildvcs=false -o "$d/other-bin/consigne" ./cmd/consigne)
+          cmp consigne "$d/other-bin/consigne"
+      - name: public-readiness scan
+        run: scripts/check-public-ready.sh

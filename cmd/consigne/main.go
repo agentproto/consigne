@@ -32,6 +32,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -117,7 +118,7 @@ Agent path (other system user, without administration power)
 
 MCP agents and access requests
   mcp      [--state DIR]                           MCP server (stdio): secrets_list, secrets_profiles, secrets_status, secrets_audit_tail,
-                                                   secrets_request_access, secrets_request_status. No value, no write.
+                                                   secrets_request_access, secrets_request_status. No value, no write. Public lane: lane_unavailable for audit_tail, profiles.
   requests [--all] [--json]                        agents' access requests (pending by default)
   approve ID [--note T] | deny ID [--note T]       human decision (extends the secret's rule / refuses)
 
@@ -297,7 +298,7 @@ func main() {
 		run(parse(cmd, args, spec{strs: []string{"label", "ttl"}, multis: []string{"allow-host", "secret", "space"}, bools: []string{"open", "quiet"}}))
 	case "mcp":
 		p := parse(cmd, args, spec{})
-		srv := &mcp.Server{Backend: agentBackend{p.dir()}, Version: version, Log: os.Stderr, StateDir: p.dir()}
+		srv := &mcp.Server{Backend: newAgentBackend(p.dir()), Version: version, Log: os.Stderr, StateDir: p.dir()}
 		if err := srv.Serve(os.Stdin, os.Stdout); err != nil {
 			die(err)
 		}
@@ -741,11 +742,65 @@ func apiClient(dir string) *http.Client {
 }
 
 // agentBackend: restricted agent API (agent.sock); the MCP server's only access to the daemon.
-type agentBackend struct{ dir string }
+// The socket is resolved once and reused (so the lane reported and the socket dialed are the same, and the
+// CONSIGNE_AGENT_SOCK / CONSIGNE_TRUST_SOCK warning prints once); a failed dial forgets it so a restarted daemon is found.
+type agentBackend struct {
+	dir  string
+	mu   sync.Mutex
+	sock string
+	lane string
+	last string // last resolve error reported on stderr (not repeated)
+}
 
-func (b agentBackend) Do(method, path string, body []byte) (int, []byte, error) {
+func newAgentBackend(dir string) *agentBackend { return &agentBackend{dir: dir} }
+
+// resolve returns the socket and its lane: "agent" if it is the private socket directly in the state directory, "public"
+// otherwise. No socket at all: errNoSock. Any other error (trust check failed...) is returned as is.
+func (b *agentBackend) resolve() (string, string, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.sock != "" {
+		return b.sock, b.lane, nil
+	}
+	p, err := resolveAgentSock(b.dir)
+	if err != nil {
+		if !errors.Is(err, errNoSock) && err.Error() != b.last {
+			b.last = err.Error()
+			fmt.Fprintf(os.Stderr, "consigne mcp : agent socket not usable: %v\n", err)
+		}
+		return "", "", err
+	}
+	b.last = ""
+	b.sock, b.lane = p, mcp.LanePublic
+	if filepath.Clean(filepath.Dir(p)) == filepath.Clean(b.dir) {
+		b.lane = mcp.LaneAgent
+	}
+	return b.sock, b.lane, nil
+}
+
+// Lane fails closed: only a trusted socket directly in the state directory is the agent lane. A trust failure or any
+// other resolve error gives "public"; only "no socket yet" gives "agent" (tools then report "broker unreachable").
+func (b *agentBackend) Lane() string {
+	_, lane, err := b.resolve()
+	switch {
+	case err == nil:
+		return lane
+	case errors.Is(err, errNoSock):
+		return mcp.LaneAgent
+	}
+	return mcp.LanePublic
+}
+
+func (b *agentBackend) Do(method, path string, body []byte) (int, []byte, error) {
+	sock, _, err := b.resolve()
+	if err != nil {
+		if errors.Is(err, errNoSock) {
+			return 0, nil, err // reported by the tool as "broker unreachable", never fatal
+		}
+		return 0, nil, fmt.Errorf("%w", mcp.ErrSocketUntrusted)
+	}
 	cl := &http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, "unix", agentSockFor(b.dir))
+		return (&net.Dialer{}).DialContext(ctx, "unix", sock)
 	}}}
 	req, _ := http.NewRequest(method, "http://consigne"+path, bytes.NewReader(body))
 	if body != nil {
@@ -753,6 +808,9 @@ func (b agentBackend) Do(method, path string, body []byte) (int, []byte, error) 
 	}
 	resp, err := cl.Do(req)
 	if err != nil {
+		b.mu.Lock()
+		b.sock = "" // forget it: the daemon may have restarted
+		b.mu.Unlock()
 		return 0, nil, err
 	}
 	defer resp.Body.Close()

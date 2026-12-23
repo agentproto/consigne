@@ -7,9 +7,11 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/agentproto/consigne/internal/profiles"
 	"io"
+	"net/url"
 	"regexp"
 	"strings"
 	"sync"
@@ -24,8 +26,64 @@ type Backend interface {
 	Do(method, path string, body []byte) (status int, resp []byte, err error)
 }
 
+// Lanes: the daemon socket a server talks to.
+//   - LaneAgent: the private agent.sock (0600, next to the state): full read and request API.
+//   - LanePublic: the public agent.sock (0666, alone in a neighbouring directory): strict allowlist of routes,
+//     no log, no rule details, and the state directory (profiles) is out of reach.
+const (
+	LaneAgent  = "agent"
+	LanePublic = "public"
+)
+
+// CodeLaneUnavailable: stable error code of a tool that has no right on the lane in use.
+const CodeLaneUnavailable = "lane_unavailable"
+
+// spaceRe: a space as accepted by secrets_list: "legacy" or "project/env".
+var spaceRe = regexp.MustCompile(`^(legacy|[a-z0-9][a-z0-9_-]{0,31}/[a-z0-9][a-z0-9_-]{0,31})$`)
+
+// ErrSocketUntrusted: a backend error meaning an agent socket exists but failed the trust check (details on stderr).
+var ErrSocketUntrusted = errors.New("agent socket failed the trust check")
+
+// LaneBackend: optional Backend extension telling which lane the backend reaches.
+type LaneBackend interface {
+	Lane() string
+}
+
+// toolLanes: lanes on which each tool works. A tool absent from a lane answers lane_unavailable there.
+var toolLanes = map[string][]string{
+	"secrets_list":           {LaneAgent, LanePublic}, // public lane: names and environment variables only
+	"secrets_status":         {LaneAgent, LanePublic}, // public lane: locked or not only
+	"secrets_request_access": {LaneAgent, LanePublic},
+	"secrets_request_status": {LaneAgent, LanePublic},
+	"secrets_profiles":       {LaneAgent}, // reads <state>/profiles.d: not reachable from the public lane
+	"secrets_audit_tail":     {LaneAgent}, // the public lane has no log route
+}
+
+func (s *Server) lane() string {
+	if s.Lane != "" {
+		return s.Lane
+	}
+	if lb, ok := s.Backend.(LaneBackend); ok {
+		if l := lb.Lane(); l != "" {
+			return l
+		}
+	}
+	return LaneAgent
+}
+
+func laneAllows(tool, lane string) bool {
+	for _, l := range toolLanes[tool] {
+		if l == lane {
+			return true
+		}
+	}
+	return false
+}
+
 type Server struct {
 	Backend Backend
+	// Lane: LaneAgent or LanePublic; empty = ask the Backend (LaneBackend), otherwise LaneAgent.
+	Lane    string
 	Version string
 	Log     io.Writer // diagnostics (never a value); may be nil
 	// StateDir: state directory, to merge user profiles (profiles.d) into the catalog; empty = built-ins only.
@@ -153,7 +211,7 @@ func (s *Server) handle(line []byte) any {
 			"protocolVersion": proto,
 			"capabilities":    map[string]any{"tools": map[string]any{"listChanged": false}},
 			"serverInfo":      map[string]any{"name": "consigne", "title": "Secrets broker (read and requests only)", "version": s.Version},
-			"instructions":    "No tool returns or accepts a secret value. To obtain more rights, use secrets_request_access: a human approves in the CLI.",
+			"instructions":    "Lane: " + s.lane() + ". Tools with no right on this lane answer code lane_unavailable. No tool returns or accepts a secret value. To obtain more rights, use secrets_request_access: a human approves in the CLI.",
 		})
 	case "ping":
 		return okResp(r.ID, map[string]any{})
@@ -202,7 +260,7 @@ func obj(props map[string]any, required ...string) map[string]any {
 func toolDefs() []tool {
 	ro := map[string]any{"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
 	return []tool{
-		{"secrets_list", "List secrets", "Names, profiles, allowed origins, methods and paths of each secret. Never a value or a fake token.", obj(map[string]any{}), ro},
+		{"secrets_list", "List secrets", "Names, profiles, allowed origins, methods and paths of each secret. Never a value or a fake token. Optional spaces (project/env) restrict the list; required when the daemon runs with --agent-require-scope.", obj(map[string]any{"spaces": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "maxItems": 16, "description": "spaces (project/env or legacy) to list"}}), ro},
 		{"secrets_profiles", "Profile catalog", "Ready-to-use provider profiles (origins, methods, token location or signature).", obj(map[string]any{}), ro},
 		{"secrets_status", "Broker status", "Locked or not, number of secrets and sessions, pending requests, log integrity.", obj(map[string]any{}), ro},
 		{"secrets_audit_tail", "Latest log entries", "Latest decisions of the chained log (without values).", obj(map[string]any{"n": map[string]any{"type": "integer", "minimum": 1, "maximum": 100, "description": "number of entries (20 by default)"}}), ro},
@@ -257,6 +315,12 @@ func (s *Server) call(r rpcReq) any {
 			return errResp(r.ID, -32602, "arguments: JSON object expected")
 		}
 	}
+	if lane := s.lane(); !laneAllows(p.Name, lane) {
+		return okResp(r.ID, toolResult(map[string]any{
+			"error": "unavailable on this lane: " + p.Name + " needs the private agent socket; this server reaches the " + lane + " lane",
+			"code":  CodeLaneUnavailable, "lane": lane, "tool": p.Name,
+		}, true))
+	}
 	props, _ := def.InputSchema["properties"].(map[string]any)
 	for k := range args { // unknown fields refused, in particular any "value", "passphrase", "secret_value" field…
 		if _, ok := props[k]; !ok {
@@ -290,7 +354,25 @@ func (s *Server) call(r rpcReq) any {
 		}
 		return okResp(r.ID, toolResult(map[string]any{"profiles": out}, false))
 	case "secrets_list":
-		return s.fwd(r.ID, "GET", "/v1/secrets", nil, "secrets")
+		path := "/v1/secrets"
+		if raw, ok := args["spaces"]; ok {
+			var sp []string
+			if json.Unmarshal(raw, &sp) != nil || len(sp) > 16 {
+				return errResp(r.ID, -32602, "spaces: list of 16 strings at most")
+			}
+			for i, x := range sp {
+				if !spaceRe.MatchString(x) {
+					return errResp(r.ID, -32602, "spaces: project/env or legacy expected")
+				}
+				if i == 0 {
+					path += "?"
+				} else {
+					path += "&"
+				}
+				path += "space=" + url.QueryEscape(x)
+			}
+		}
+		return s.fwd(r.ID, "GET", path, nil, "secrets")
 	case "secrets_status":
 		return s.fwd(r.ID, "GET", "/v1/status", nil, "")
 	case "secrets_audit_tail":
@@ -333,6 +415,9 @@ func (s *Server) call(r rpcReq) any {
 // fwd calls the daemon's restricted API and wraps the response (wraps an array in {wrap: [...]}).
 func (s *Server) fwd(id json.RawMessage, method, path string, body []byte, wrap string) any {
 	st, resp, err := s.Backend.Do(method, path, body)
+	if errors.Is(err, ErrSocketUntrusted) {
+		return okResp(id, toolResult(map[string]any{"error": "broker unreachable: an agent socket exists but failed the trust check (owner or directory permissions); see the consigne mcp log on stderr"}, true))
+	}
 	if err != nil {
 		return okResp(id, toolResult(map[string]any{"error": "broker unreachable (is consigne serve running?)"}, true))
 	}

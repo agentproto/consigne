@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // `consigne mcp` MCP server (stdio JSON-RPC 2.0) end to end against the real daemon: protocol, tools, write refusals,
-// restricted agent socket, pending requests + approve/deny in the CLI (with real effect on the relay), leak guard.
+// restricted agent socket, public agent lane (lane_unavailable), pending requests + approve/deny in the CLI (with real effect on the relay), leak guard.
 // usage: node e2e-mcp.mjs BINARY      (fake TEST_CANARY_* values only)
 import http from 'node:http'; import https from 'node:https'; import fs from 'node:fs'; import path from 'node:path'; import crypto from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
@@ -67,9 +67,9 @@ ok('JSON-RPC methods secrets/write, vault/unlock, resources/read: -32601', true)
 const sock = (method, p, body) => new Promise((res) => { const q = http.request({ socketPath: path.join(STATE, 'agent.sock'), path: p, method, headers: { 'content-type': 'application/json' } }, (r) => { let b = ''; r.on('data', (d) => (b += d)); r.on('end', () => res({ code: r.statusCode, body: b })); }); q.on('error', () => res({ code: 0, body: '' })); q.end(body); });
 const adminRoutes = [['POST', '/v1/unlock'], ['POST', '/v1/lock'], ['POST', '/v1/secrets/EVIL', 'x'], ['DELETE', '/v1/secrets/ANTHROPIC'], ['GET', '/v1/seal-key'], ['POST', '/v1/import/X', 'x'], ['GET', '/v1/ca.pem'], ['GET', '/v1/requests'], ['POST', '/v1/requests/req_0123456789/approve'], ['POST', '/v1/sessions']];
 const codes = []; for (const [mth, p, b] of adminRoutes) codes.push((await sock(mth, p, b)).code);
-ok('agent socket: no administration route (unlock, lock, add, rm, seal-key, import, ca, request list/approval, sessions)', codes.every((c) => c === 404 || c === 405), codes.join());
+ok('agent socket: no administration route (unlock, lock, add, rm, seal-key, import, ca, request list/approval, sessions)', codes.every((c) => c === 403 || c === 404 || c === 405), codes.join());
 const adminSock = (method, p, body) => new Promise((res) => { const q = http.request({ socketPath: path.join(STATE, 'admin.sock'), path: p, method }, (r) => { let b = ''; r.on('data', (d) => (b += d)); r.on('end', () => res({ code: r.statusCode, body: b })); }); q.on('error', () => res({ code: 0 })); q.end(body); });
-ok('permissions : agent.sock en 0600', (fs.statSync(path.join(STATE, 'agent.sock')).mode & 0o777) === 0o600);
+ok('permissions: agent.sock is 0600', (fs.statSync(path.join(STATE, 'agent.sock')).mode & 0o777) === 0o600);
 
 // ---------- access requests ----------
 const PY_POST = `/usr/bin/curl -sS -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $GITHUB_TOKEN" ${ORIGIN}/repos/o/r/issues`;
@@ -82,7 +82,7 @@ m = await mcp.tool('secrets_request_access', { secret: 'NOPE', methods: ['POST']
 m = await mcp.tool('secrets_request_access', { secret: 'GITHUB', methods: ['GET'], reason: 'x' }); ok('already allowed: refused without creating a request', m.result?.isError === true && /already allowed/.test(mcp.text(m)));
 m = await mcp.tool('secrets_request_access', { secret: 'GITHUB', methods: ['TRACE'], reason: 'x' }); ok('unknown method refused', m.result?.isError === true || m.error);
 m = await mcp.tool('secrets_request_access', { secret: 'GITHUB', methods: ['PUT'] }); ok('missing reason refused', m.error?.code === -32602 || m.result?.isError === true);
-m = await mcp.tool('secrets_request_access', { secret: 'GITHUB', methods: ['PUT'], reason: 'my real key is ' + REAL.gh }); ok('a real value in the reason is refused by the daemon (exact guard), logged without the value', m.result?.isError === true && /valeur de secret/.test(mcp.text(m)) && !mcp.text(m).includes(REAL.gh), mcp.text(m).slice(0, 120));
+m = await mcp.tool('secrets_request_access', { secret: 'GITHUB', methods: ['PUT'], reason: 'my real key is ' + REAL.gh }); ok('a real value in the reason is refused by the daemon (exact guard), logged without the value', m.result?.isError === true && /secret value/.test(mcp.text(m)) && !mcp.text(m).includes(REAL.gh), mcp.text(m).slice(0, 120));
 m = await mcp.tool('secrets_request_access', { secret: 'GITHUB', methods: ['PUT'], reason: 'encoded: ' + Buffer.from(REAL.gh).toString('base64') }); ok('…including in base64', m.result?.isError === true, mcp.text(m).slice(0, 100));
 m = await mcp.tool('secrets_request_access', { secret: 'GITHUB', methods: ['PATCH'], path_prefixes: ['/zzz'], reason: 'hostile text\u001b[2J\u001b]0;pwned\u0007 line\nnext ‮ RTL' }); const REQ2 = mcp.json(m)?.id;
 r = await B(['requests']); ok('CLI requests: pending requests listed, without terminal escape sequences', r.out.includes(REQ1) && r.out.includes(REQ2) && !/[\u001b\u0007‮]/.test(r.out), r.out.split('\n').slice(0, 3).join(' | '));
@@ -128,5 +128,36 @@ ok('SIGTERM: daemon stopped cleanly, agent.sock removed', code === 0 && !fs.exis
 m = await mcp.tool('secrets_status'); ok('daemon stopped: tools return a clear error (isError), no crash', m.result?.isError === true && /unreachable/.test(mcp.text(m)));
 m = await mcp.req('initialize', { protocolVersion: '1999-01-01', clientInfo: { name: 'z' } }); ok('unknown protocol version: the server answers with its own', m.result?.protocolVersion === '2025-06-18');
 mcp.p.stdin.end(); const mexit = await new Promise((res) => { mcp.p.on('exit', (c) => res(c)); setTimeout(() => res('timeout'), 5000); }); ok('end of input: the MCP server exits (code 0)', mexit === 0, String(mexit));
+// ---------- public agent lane (agent.sock alone in <state>.pub; the private socket is not reachable) ----------
+{
+  const STATE2 = path.join(ROOT, 'state2'); const B2 = (a, o) => run(BIN, a.concat(['--state', STATE2]), o);
+  await run(BIN, ['init', '--state', STATE2, '--passphrase-file', path.join(ROOT, 'pass')]);
+  const d2 = spawn(BIN, ['serve', '--state', STATE2, '--listen', '127.0.0.1:0', '--agent-sock-public', '--passphrase-file', path.join(ROOT, 'pass')], { stdio: ['ignore', 'pipe', 'pipe'] });
+  let d2out = ''; d2.stdout.on('data', (d) => (d2out += d)); d2.stderr.on('data', (d) => (d2out += d));
+  const PUB = STATE2 + '.pub/agent.sock';
+  for (let i = 0; i < 50 && !(fs.existsSync(PUB) && fs.existsSync(path.join(STATE2, 'agent.sock'))); i++) await new Promise((r) => setTimeout(r, 100));
+  await B2(['add', 'GITHUB', '--profile', 'github', '--origin', ORIGIN, '--allow-private', '--json'], { input: REAL.gh + '\n' });
+  fs.unlinkSync(path.join(STATE2, 'agent.sock')); // only the public lane remains reachable
+  const pm = new Mcp(STATE2); allMcp.push(pm);
+  await pm.req('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'e2e-public', version: '1.0' } });
+  pm.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+  let q = await pm.req('tools/list'); ok('public lane: tools/list unchanged (6 tools, closed schemas)', q.result?.tools?.length === 6 && q.result.tools.every((x) => x.inputSchema.additionalProperties === false));
+  q = await pm.tool('secrets_list'); let pj = pm.json(q);
+  ok('public lane: secrets_list works (names and env vars, no rule details)', pj?.secrets?.[0]?.name === 'GITHUB' && !!pj.secrets[0].env_vars && !('origins' in pj.secrets[0]), pm.text(q).replace(/\s+/g, ' ').slice(0, 140));
+  q = await pm.tool('secrets_status'); ok('public lane: secrets_status works (locked flag)', pm.json(q)?.locked === false);
+  q = await pm.tool('secrets_request_access', { secret: 'GITHUB', methods: ['POST'], reason: 'public lane request' }); pj = pm.json(q); const PREQ = pj?.id;
+  ok('public lane: secrets_request_access works', /^req_[0-9a-f]{10}$/.test(PREQ || '') && pj.status === 'pending', pm.text(q).replace(/\s+/g, ' ').slice(0, 120));
+  q = await pm.tool('secrets_request_status', { id: PREQ }); ok('public lane: secrets_request_status works', pm.json(q)?.status === 'pending');
+  for (const [n, a] of [['secrets_audit_tail', { n: 5 }], ['secrets_profiles', {}]]) {
+    q = await pm.tool(n, a); pj = pm.json(q);
+    ok(`public lane: ${n} answers lane_unavailable (tool-level error, no crash)`, q.result?.isError === true && pj?.code === 'lane_unavailable' && pj.lane === 'public' && pj.tool === n, pm.text(q).replace(/\s+/g, ' ').slice(0, 140));
+  }
+  q = await pm.tool('secrets_list', { value: 'x' }); ok('public lane: "value" argument still refused', q.error?.code === -32602);
+  const pall = pm.raw + pm.err; ok('public lane: 0 leaks in MCP output', !NEEDLES.some((n) => pall.includes(n)));
+  d2.kill('SIGTERM'); await new Promise((res) => { d2.on('exit', res); setTimeout(res, 5000); });
+  q = await pm.tool('secrets_status'); ok('public lane, daemon stopped: clear isError, no crash', q.result?.isError === true);
+  ok('public lane: 0 leaks in daemon output', !NEEDLES.some((n) => d2out.includes(n)));
+  pm.p.stdin.end();
+}
 up.close(); const pass = results.filter((x) => x[1]).length; console.log(`\n# e2e-mcp : ${pass}/${results.length} PASS`);
 fs.rmSync(ROOT, { recursive: true, force: true }); process.exit(pass === results.length ? 0 : 1);
