@@ -164,8 +164,10 @@ func (e *Engine) evaluate(r *Req) *Decision {
 			}
 		}
 		u := &use{s: s}
-		if cur != nil && cur.Agent && e.Gate != nil {
-			if ok, why := e.Gate(cur.Label, s.Name); !ok {
+		if cur != nil && cur.Agent {
+			if e.Gate == nil { // fail closed: an agent session is never served without the space policy
+				u.gate = "space policy unavailable (fail-closed)"
+			} else if ok, why := e.Gate(cur.Label, cur.Caller, s.Name); !ok {
 				u.gate = why
 			}
 		}

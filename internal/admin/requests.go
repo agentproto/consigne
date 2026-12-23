@@ -1,8 +1,6 @@
 package admin
 
 import (
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,6 +24,7 @@ type Request struct {
 	Space        string   `json:"space,omitempty"` // space request: a grant for the whole space (Secret is empty)
 	Label        string   `json:"label,omitempty"` // space request: session label the grant is bound to
 	TTL          string   `json:"ttl,omitempty"`   // space request: requested lifetime of the grant
+	UID          *int     `json:"uid,omitempty"`   // space request: attested peer UID of the requester (the grant is bound to it)
 	Methods      []string `json:"methods,omitempty"`
 	PathPrefixes []string `json:"path_prefixes,omitempty"`
 	Reason       string   `json:"reason"`
@@ -175,9 +174,18 @@ func (k *Core) CreateRequest(secret string, methods, prefixes []string, reason, 
 	if pending >= maxPending {
 		return nil, errors.New("too many pending requests (50): the user must process some")
 	}
-	id := make([]byte, 5)
-	rand.Read(id)
-	r := &Request{ID: "req_" + hex.EncodeToString(id), Secret: secret, Methods: ms, PathPrefixes: ps, Reason: reason, Client: client, Status: "pending", Created: time.Now().UTC().Format(time.RFC3339)}
+	rid, err := newID("req_", func(id string) bool {
+		for _, x := range k.rs.list {
+			if x.ID == id {
+				return true
+			}
+		}
+		return false
+	})
+	if err != nil {
+		return nil, err
+	}
+	r := &Request{ID: rid, Secret: secret, Methods: ms, PathPrefixes: ps, Reason: reason, Client: client, Status: "pending", Created: time.Now().UTC().Format(time.RFC3339)}
 	k.rs.list = append(k.rs.list, r)
 	if err := k.saveReqs(); err != nil {
 		return nil, err
@@ -449,7 +457,11 @@ func (k *Core) agentMux(public bool) http.Handler {
 		var req *Request
 		var err error
 		if in.Space != "" {
-			req, err = k.CreateSpaceRequest(in.Space, in.Label, in.TTL, in.Reason, in.Client)
+			var uid *int
+			if p := peerOf(r); p.OK {
+				uid = &p.UID
+			}
+			req, err = k.CreateSpaceRequest(in.Space, in.Label, in.TTL, in.Reason, in.Client, uid)
 		} else {
 			req, err = k.CreateRequest(in.Secret, in.Methods, in.PathPrefixes, in.Reason, in.Client)
 		}
@@ -532,7 +544,7 @@ func (k *Core) publicRequests(mux *http.ServeMux) {
 		var req *Request
 		var err error
 		if in.Space != "" {
-			req, err = k.CreateSpaceRequest(in.Space, in.Label, in.TTL, in.Reason, fmt.Sprintf("uid=%d", p.UID))
+			req, err = k.CreateSpaceRequest(in.Space, in.Label, in.TTL, in.Reason, fmt.Sprintf("uid=%d", p.UID), &p.UID)
 		} else {
 			req, err = k.CreateRequest(in.Secret, in.Methods, in.PathPrefixes, in.Reason, fmt.Sprintf("uid=%d", p.UID))
 		}

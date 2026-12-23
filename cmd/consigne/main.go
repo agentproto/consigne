@@ -79,7 +79,7 @@ Secrets  (the value is read from standard input, no echo; never from arguments)
   spaces   [--json]                                 lists the spaces with their number of secrets and policy
   space set S [--policy open|approval|deny] [--allowed-host H…] [--clear-allowed-hosts]    per-space policy (default open) and allowed hosts
   space show S [--json]                             policy, allowed hosts, secrets and active grants of a space
-  grant S --label L [--ttl 1h]                      time-limited grant of the approval space S to sessions labelled L (8h at most; lost on lock)
+  grant S --label L [--ttl 1h] [--uid N]            time-limited grant of the approval space S to sessions labelled L and run by user N (without --uid: the first session under L binds its user; 8h at most; lost on lock)
   grants [--json] | revoke-grant ID | revoke-grant --space S [--label L]     active grants / revocation (cuts open sessions)
   list     --space S [--json]                       only the secrets of space S (repeatable)
 
@@ -925,7 +925,7 @@ func client(cmd string, args []string) {
 	case "space":
 		p = parse(cmd, args, spec{strs: []string{"policy"}, multis: []string{"allowed-host"}, bools: []string{"clear-allowed-hosts", "json"}})
 	case "grant":
-		p = parse(cmd, args, spec{strs: []string{"label", "ttl"}, bools: []string{"json"}})
+		p = parse(cmd, args, spec{strs: []string{"label", "ttl", "uid"}, bools: []string{"json"}})
 	case "revoke-grant":
 		p = parse(cmd, args, spec{strs: []string{"space", "label"}, bools: []string{"json"}})
 	case "request-access":
@@ -1112,7 +1112,15 @@ func client(cmd string, args []string) {
 		if ttl == "" {
 			ttl = "1h"
 		}
-		body, _ := json.Marshal(map[string]string{"space": p.pos[0], "label": p.s["label"], "ttl": ttl})
+		gb := map[string]any{"space": p.pos[0], "label": p.s["label"], "ttl": ttl}
+		if u := p.s["uid"]; u != "" {
+			n, err := strconv.Atoi(u)
+			if err != nil || n < 0 {
+				die(errors.New("--uid: numeric user ID"))
+			}
+			gb["uid"] = n
+		}
+		body, _ := json.Marshal(gb)
 		c, b := call(dir, "POST", "/v1/grants", map[string]string{"Content-Type": "application/json"}, body)
 		if c != 200 {
 			apiErr(c, b)

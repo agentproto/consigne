@@ -46,10 +46,14 @@ type Grant struct {
 	Expires time.Time `json:"expires"`
 	Revoked bool      `json:"revoked,omitempty"`
 	Via     string    `json:"via"` // decision channel: admin | request
+	// UID: the only peer UID that may use the grant (attested by the kernel on the socket). nil = not yet bound:
+	// it matches only callers without credentials, until the first session opened under the label claims it.
+	UID *int `json:"uid,omitempty"`
 }
 
 // Active: not revoked and not expired at t.
-func (g *Grant) Active(t time.Time) bool { return !g.Revoked && t.Before(g.Expires) }
+// Times are wall-clock only (Round(0) strips the monotonic reading, which stops during sleep).
+func (g *Grant) Active(t time.Time) bool { return !g.Revoked && t.Round(0).Before(g.Expires.Round(0)) }
 
 // grantDecision: a decision to grant, whatever the channel that produced it.
 type grantDecision struct {
@@ -58,6 +62,7 @@ type grantDecision struct {
 	TTL   time.Duration
 	Via   string
 	Note  string // for the log (request id)
+	UID   *int   // bind to this peer UID; nil = bind to the first session that opens under the label
 }
 
 // spaceState: snapshot of the settings (read by the engine hooks) and the grants. Its own mutex: the hooks are
@@ -103,7 +108,16 @@ func (k *Core) settingsOf(space string) model.SpaceSettings {
 
 // spaceAccess decides whether a session labelled label may use the secrets of space. Returns a reason (no value)
 // when it may not. Used when a session opens and, through the engine gate, on every request.
-func (k *Core) spaceAccess(label, space string) (bool, string) {
+//
+// The grant must also match the peer UID the daemon attested for the session (see Grant.UID). claim is true only
+// when a session opens: a grant without UID is then bound to that session's UID and the claim is audited.
+func (k *Core) spaceAccess(label string, c engine.Caller, space string, claim bool) (bool, string) {
+	claimed := ""
+	defer func() {
+		if claimed != "" {
+			k.E.Audit.Record(audit.Event{Result: "grant-claimed", Space: space, Reason: claimed})
+		}
+	}()
 	k.sp.mu.Lock()
 	defer k.sp.mu.Unlock()
 	switch k.sp.settings[space].EffectivePolicy() {
@@ -117,6 +131,15 @@ func (k *Core) spaceAccess(label, space string) (bool, string) {
 				continue
 			}
 			switch {
+			case g.Active(now) && g.UID != nil && !(c.OK && *g.UID == c.UID):
+				why = "space " + space + " requires approval: the grant belongs to another user"
+			case g.Active(now) && g.UID == nil && c.OK && claim:
+				uid := c.UID
+				g.UID = &uid
+				claimed = fmt.Sprintf("%s: bound to uid=%d (first session under label %q)", g.ID, uid, g.Label)
+				return true, ""
+			case g.Active(now) && g.UID == nil && c.OK:
+				why = "space " + space + " requires approval: the grant is not bound to this user yet"
 			case g.Active(now):
 				return true, ""
 			case g.Revoked:
@@ -131,8 +154,8 @@ func (k *Core) spaceAccess(label, space string) (bool, string) {
 }
 
 // gate: engine hook (agent-lane sessions).
-func (k *Core) gate(label, secret string) (bool, string) {
-	return k.spaceAccess(label, model.SpaceOf(secret))
+func (k *Core) gate(label string, c engine.Caller, secret string) (bool, string) {
+	return k.spaceAccess(label, c, model.SpaceOf(secret), false)
 }
 
 // hostOK: engine hook (all sessions): allowed hosts of the secret's space.
@@ -272,15 +295,24 @@ func (k *Core) spaceApprovalPresentLocked() bool {
 
 // ---------- grants ----------
 
-func newGrantID() string {
-	b := make([]byte, 5)
-	rand.Read(b)
-	return "grt_" + hex.EncodeToString(b)
+// newID returns prefix + 10 hex digits from the system random source, never one that taken() reports as used.
+func newID(prefix string, taken func(string) bool) (string, error) {
+	for i := 0; i < 8; i++ {
+		b := make([]byte, 5)
+		if _, err := rand.Read(b); err != nil {
+			return "", errors.New("no random source available")
+		}
+		if id := prefix + hex.EncodeToString(b); !taken(id) {
+			return id, nil
+		}
+	}
+	return "", errors.New("cannot allocate an identifier")
 }
 
 // IssueGrant: decision of the administration lane (terminal). Returns the grant.
-func (k *Core) IssueGrant(space, label string, ttl time.Duration) (Grant, error) {
-	return k.issueGrant(grantDecision{Space: space, Label: label, TTL: ttl, Via: "admin"})
+// uid, when non-nil, binds the grant to that peer UID; otherwise it binds to the first session opened under the label.
+func (k *Core) IssueGrant(space, label string, ttl time.Duration, uid *int) (Grant, error) {
+	return k.issueGrant(grantDecision{Space: space, Label: label, TTL: ttl, Via: "admin", UID: uid})
 }
 
 // issueGrant: the single place where a grant is created (see the seam note at the top of the file).
@@ -304,9 +336,22 @@ func (k *Core) issueGrant(d grantDecision) (Grant, error) {
 	case model.PolicyOpen:
 		return Grant{}, errors.New("space " + d.Space + " is open: no grant needed")
 	}
-	now := time.Now()
-	g := &Grant{ID: newGrantID(), Space: d.Space, Label: d.Label, Created: now, Expires: now.Add(d.TTL), Via: d.Via}
+	now := time.Now().Round(0)
+	g := &Grant{Space: d.Space, Label: d.Label, Created: now, Expires: now.Add(d.TTL), Via: d.Via, UID: d.UID}
 	k.sp.mu.Lock()
+	id, err := newID("grt_", func(id string) bool {
+		for _, x := range k.sp.grants {
+			if x.ID == id {
+				return true
+			}
+		}
+		return false
+	})
+	if err != nil {
+		k.sp.mu.Unlock()
+		return Grant{}, err
+	}
+	g.ID = id
 	k.pruneGrantsLocked(now)
 	active := 0
 	for _, x := range k.sp.grants {
@@ -324,6 +369,9 @@ func (k *Core) issueGrant(d grantDecision) (Grant, error) {
 	k.sp.grants = append(k.sp.grants, g)
 	k.sp.mu.Unlock()
 	reason := fmt.Sprintf("%s: label %q for %s until %s (%s)", g.ID, g.Label, g.TTLString(), g.Expires.UTC().Format(time.RFC3339), d.Via)
+	if g.UID != nil {
+		reason += fmt.Sprintf(" bound to uid=%d", *g.UID)
+	}
 	if d.Note != "" {
 		reason += " " + d.Note
 	}
@@ -427,7 +475,8 @@ func (k *Core) agentSpaceBlocked(op string, names []string) error {
 // ---------- space access requests ----------
 
 // CreateSpaceRequest records a pending request for a whole space: a grant for the session label during ttl.
-func (k *Core) CreateSpaceRequest(space, label, ttl, reason, client string) (*Request, error) {
+// uid is the requester's attested peer UID (nil when the socket gives none); the grant will be bound to it.
+func (k *Core) CreateSpaceRequest(space, label, ttl, reason, client string, uid *int) (*Request, error) {
 	space, label = strings.TrimSpace(space), strings.TrimSpace(label)
 	reason, client = cleanText(reason, 500), cleanText(client, 80)
 	if reason == "" {
@@ -453,14 +502,20 @@ func (k *Core) CreateSpaceRequest(space, label, ttl, reason, client string) (*Re
 	if !k.Unlocked() {
 		return nil, errors.New("vault locked: the user must unlock it")
 	}
-	if len(k.ListSpace(space)) == 0 {
-		return nil, errors.New("unknown space")
+	// One neutral answer for unknown, open and denied spaces, so that requests reveal nothing about the policies.
+	// The audit log keeps the real reason.
+	why := ""
+	switch {
+	case len(k.ListSpace(space)) == 0:
+		why = "unknown space"
+	case k.settingsOf(space).EffectivePolicy() == model.PolicyOpen:
+		why = "space is open: no request needed"
+	case k.settingsOf(space).EffectivePolicy() == model.PolicyDeny:
+		why = "space is denied by policy"
 	}
-	switch k.settingsOf(space).EffectivePolicy() {
-	case model.PolicyOpen:
-		return nil, errors.New("space is open: no request needed")
-	case model.PolicyDeny:
-		return nil, errors.New("space is denied by policy: only the user can change it")
+	if why != "" {
+		k.E.Audit.Record(audit.Event{Result: "request-refused", Space: space, Reason: "space request refused: " + why})
+		return nil, errors.New("no access request is possible for this space")
 	}
 	k.rs.mu.Lock()
 	defer k.rs.mu.Unlock()
@@ -471,16 +526,25 @@ func (k *Core) CreateSpaceRequest(space, label, ttl, reason, client string) (*Re
 			continue
 		}
 		pending++
-		if r.Space == space && r.Label == label && r.TTL == d.String() {
+		if r.Space == space && r.Label == label && r.TTL == d.String() && sameUID(r.UID, uid) {
 			return r, nil
 		}
 	}
 	if pending >= maxPending {
 		return nil, errors.New("too many pending requests (50): the user must process some")
 	}
-	id := make([]byte, 5)
-	rand.Read(id)
-	r := &Request{ID: "req_" + hex.EncodeToString(id), Space: space, Label: label, TTL: d.String(), Reason: reason, Client: client, Status: "pending", Created: time.Now().UTC().Format(time.RFC3339)}
+	rid, err := newID("req_", func(id string) bool {
+		for _, x := range k.rs.list {
+			if x.ID == id {
+				return true
+			}
+		}
+		return false
+	})
+	if err != nil {
+		return nil, err
+	}
+	r := &Request{ID: rid, UID: uid, Space: space, Label: label, TTL: d.String(), Reason: reason, Client: client, Status: "pending", Created: time.Now().UTC().Format(time.RFC3339)}
 	k.rs.list = append(k.rs.list, r)
 	if err := k.saveReqs(); err != nil {
 		return nil, err
@@ -495,7 +559,7 @@ func (k *Core) decideSpaceRequest(r *Request) error {
 	if err != nil {
 		return errors.New("request has an invalid ttl")
 	}
-	_, err = k.issueGrant(grantDecision{Space: r.Space, Label: r.Label, TTL: d, Via: "request", Note: "(" + r.ID + ")"})
+	_, err = k.issueGrant(grantDecision{Space: r.Space, Label: r.Label, TTL: d, Via: "request", UID: r.UID, Note: "(" + r.ID + ")"})
 	return err
 }
 
@@ -536,11 +600,12 @@ func (k *Core) registerSpacePolicy(mux *http.ServeMux) {
 			Space string `json:"space"`
 			Label string `json:"label"`
 			TTL   string `json:"ttl"`
+			UID   *int   `json:"uid"`
 		}
 		dec := json.NewDecoder(io.LimitReader(r.Body, 16<<10))
 		dec.DisallowUnknownFields()
 		if dec.Decode(&in) != nil {
-			bad(w, errors.New("request unreadable (fields: space, label, ttl)"))
+			bad(w, errors.New("request unreadable (fields: space, label, ttl, uid)"))
 			return
 		}
 		d, err := time.ParseDuration(in.TTL)
@@ -548,7 +613,7 @@ func (k *Core) registerSpacePolicy(mux *http.ServeMux) {
 			bad(w, errors.New("ttl: duration such as 30m or 1h"))
 			return
 		}
-		g, err := k.IssueGrant(in.Space, in.Label, d)
+		g, err := k.IssueGrant(in.Space, in.Label, d, in.UID)
 		if err != nil {
 			bad(w, err)
 			return
@@ -575,3 +640,5 @@ func (k *Core) registerSpacePolicy(mux *http.ServeMux) {
 		writeJSON(w, 200, map[string]int{"revoked": n})
 	})
 }
+
+func sameUID(a, b *int) bool { return (a == nil && b == nil) || (a != nil && b != nil && *a == *b) }

@@ -111,7 +111,7 @@ func TestApprovalSpaceNeedsGrant(t *testing.T) {
 		t.Fatal("secret injected without a grant")
 	}
 
-	g, err := k.IssueGrant("acme/prod", "ci", time.Hour)
+	g, err := k.IssueGrant("acme/prod", "ci", time.Hour, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,7 +146,7 @@ func TestGrantBoundToSpaceAndLabel(t *testing.T) {
 	k, _ := policyCore(t)
 	setPolicy(t, k, "acme/prod", "approval")
 	setPolicy(t, k, "acme/staging", "approval")
-	if _, err := k.IssueGrant("acme/prod", "ci", time.Hour); err != nil {
+	if _, err := k.IssueGrant("acme/prod", "ci", time.Hour, nil); err != nil {
 		t.Fatal(err)
 	}
 	// a grant for A is unusable for B
@@ -173,7 +173,7 @@ func TestGrantExpiryAndRevocationCutOpenSessions(t *testing.T) {
 	k, _ := policyCore(t)
 	setPolicy(t, k, "acme/prod", "approval")
 	fake := fakeOf(t, k, prodSecret)
-	g, _ := k.IssueGrant("acme/prod", "ci", time.Hour)
+	g, _ := k.IssueGrant("acme/prod", "ci", time.Hour, nil)
 	out := openSession(t, k, sessionBody("ci", "acme/prod"))
 	if d := evalTo(k, out.SessionID, "prod.example.com", fake); !d.Allow {
 		t.Fatalf("%+v", d)
@@ -194,7 +194,7 @@ func TestGrantExpiryAndRevocationCutOpenSessions(t *testing.T) {
 	}
 
 	// revocation by id and by space+label
-	g, _ = k.IssueGrant("acme/prod", "ci", time.Hour)
+	g, _ = k.IssueGrant("acme/prod", "ci", time.Hour, nil)
 	out = openSession(t, k, sessionBody("ci", "acme/prod"))
 	if d := evalTo(k, out.SessionID, "prod.example.com", fake); !d.Allow {
 		t.Fatalf("%+v", d)
@@ -212,8 +212,8 @@ func TestGrantExpiryAndRevocationCutOpenSessions(t *testing.T) {
 	if _, err := k.RevokeGrant("", "", ""); err == nil {
 		t.Fatal("empty revocation accepted")
 	}
-	k.IssueGrant("acme/prod", "ci", time.Hour)
-	k.IssueGrant("acme/prod", "other", time.Hour)
+	k.IssueGrant("acme/prod", "ci", time.Hour, nil)
+	k.IssueGrant("acme/prod", "other", time.Hour, nil)
 	if n, _ := k.RevokeGrant("", "acme/prod", "ci"); n != 1 || len(k.ListGrants()) != 1 {
 		t.Fatalf("revoke by label: %d, %+v", n, k.ListGrants())
 	}
@@ -221,14 +221,14 @@ func TestGrantExpiryAndRevocationCutOpenSessions(t *testing.T) {
 		t.Fatalf("revoke by space: %d", n)
 	}
 	// a second grant for the same (space, label) replaces the first
-	a, _ := k.IssueGrant("acme/prod", "ci", time.Hour)
-	b, _ := k.IssueGrant("acme/prod", "ci", time.Hour)
+	a, _ := k.IssueGrant("acme/prod", "ci", time.Hour, nil)
+	b, _ := k.IssueGrant("acme/prod", "ci", time.Hour, nil)
 	if l := k.ListGrants(); len(l) != 1 || l[0].ID != b.ID || a.ID == b.ID {
 		t.Fatalf("replacement: %+v", l)
 	}
 	// ttl bounds
 	for _, ttl := range []time.Duration{0, -time.Second, 9 * time.Hour} {
-		if _, err := k.IssueGrant("acme/prod", "ci", ttl); err == nil {
+		if _, err := k.IssueGrant("acme/prod", "ci", ttl, nil); err == nil {
 			t.Errorf("ttl %s accepted", ttl)
 		}
 	}
@@ -243,7 +243,7 @@ func TestGrantExpiryAndRevocationCutOpenSessions(t *testing.T) {
 func TestGrantsLostOnLock(t *testing.T) {
 	k, _ := policyCore(t)
 	setPolicy(t, k, "acme/prod", "approval")
-	k.IssueGrant("acme/prod", "ci", time.Hour)
+	k.IssueGrant("acme/prod", "ci", time.Hour, nil)
 	out := openSession(t, k, sessionBody("ci", "acme/prod"))
 	k.Lock()
 	if err := k.Unlock([]byte("test passphrase 123")); err != nil {
@@ -261,11 +261,11 @@ func TestGrantsLostOnLock(t *testing.T) {
 	if !strings.Contains(logBuf.String(), `"result":"grants-cleared"`) {
 		t.Fatal("grant loss not audited")
 	}
-	if _, err := k.IssueGrant("acme/prod", "ci", time.Hour); err != nil {
+	if _, err := k.IssueGrant("acme/prod", "ci", time.Hour, nil); err != nil {
 		t.Fatal(err)
 	}
 	k.Lock()
-	if _, err := k.IssueGrant("acme/prod", "ci", time.Hour); err == nil {
+	if _, err := k.IssueGrant("acme/prod", "ci", time.Hour, nil); err == nil {
 		t.Fatal("grant issued on a locked vault")
 	}
 }
@@ -273,7 +273,7 @@ func TestGrantsLostOnLock(t *testing.T) {
 func TestDenySpaceNeverAvailable(t *testing.T) {
 	k, canaries := policyCore(t)
 	setPolicy(t, k, "acme/prod", "deny")
-	if _, err := k.IssueGrant("acme/prod", "ci", time.Hour); err == nil || !strings.Contains(err.Error(), "denied") {
+	if _, err := k.IssueGrant("acme/prod", "ci", time.Hour, nil); err == nil || !strings.Contains(err.Error(), "denied") {
 		t.Fatalf("grant on a denied space: %v", err)
 	}
 	if rr := agentDo(k, "POST", "/v1/run/session", sessionBody("ci", "acme/prod")); rr.Code != 400 || !strings.Contains(rr.Body.String(), "denied") {
@@ -544,5 +544,151 @@ func TestSpaceAdminRoutesAndAgentLaneSeparation(t *testing.T) {
 	}
 	if model.ValidPolicy("") {
 		t.Fatal("empty policy must be unset, not valid")
+	}
+}
+
+func openAs(k *Core, uid int, label string, spaces ...string) (RunResp, error) {
+	return k.agentSession(RunReq{Label: label, Spaces: spaces}, Peer{UID: uid, PID: 1, OK: true})
+}
+
+func TestGrantBoundToPeerUID(t *testing.T) {
+	k, _ := policyCore(t)
+	setPolicy(t, k, "acme/prod", "approval")
+	fake := fakeOf(t, k, prodSecret)
+	uid := 1001
+	if _, err := k.IssueGrant("acme/prod", "ci", time.Hour, &uid); err != nil {
+		t.Fatal(err)
+	}
+	// same label, other UID: refused at open, whatever the label
+	if _, err := openAs(k, 1002, "ci", "acme/prod"); err == nil || !strings.Contains(err.Error(), "another user") {
+		t.Fatalf("other uid opened the space: %v", err)
+	}
+	// ... and also when it asks for everything: the space is left out
+	all, err := openAs(k, 1002, "ci")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range all.Secrets {
+		if n == prodSecret {
+			t.Fatal("space handed to another uid")
+		}
+	}
+	if d := evalTo(k, all.SessionID, "prod.example.com", fake); len(d.Injections) != 0 {
+		t.Fatal("injected for another uid")
+	}
+	// a caller without credentials cannot use a bound grant
+	if rr := agentDo(k, "POST", "/v1/run/session", sessionBody("ci", "acme/prod")); rr.Code != 400 {
+		t.Fatalf("peerless caller used a bound grant: %d", rr.Code)
+	}
+	// the right UID and label: served, and the gate also checks the UID recorded on the session
+	ok, err := openAs(k, 1001, "ci", "acme/prod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := evalTo(k, ok.SessionID, "prod.example.com", fake); !d.Allow || len(d.Injections) != 1 {
+		t.Fatalf("%+v", d)
+	}
+	if _, err := openAs(k, 1001, "other", "acme/prod"); err == nil {
+		t.Fatal("right uid, wrong label accepted")
+	}
+	if !strings.Contains(logBuf.String(), "bound to uid=1001") {
+		t.Fatal("binding not audited")
+	}
+}
+
+func TestGrantClaimedByFirstSession(t *testing.T) {
+	k, _ := policyCore(t)
+	setPolicy(t, k, "acme/prod", "approval")
+	k.IssueGrant("acme/prod", "ci", time.Hour, nil)
+	if _, err := openAs(k, 1001, "ci", "acme/prod"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openAs(k, 1002, "ci", "acme/prod"); err == nil {
+		t.Fatal("second uid shared the grant")
+	}
+	if _, err := openAs(k, 1001, "ci", "acme/prod"); err != nil {
+		t.Fatal("owner locked out:", err)
+	}
+	if l := k.ListGrants(); len(l) != 1 || l[0].UID == nil || *l[0].UID != 1001 {
+		t.Fatalf("%+v", l)
+	}
+	if !strings.Contains(logBuf.String(), `"result":"grant-claimed"`) {
+		t.Fatal("claim not audited")
+	}
+}
+
+func TestSpaceRequestBindsRequesterUID(t *testing.T) {
+	k, _ := policyCore(t)
+	setPolicy(t, k, "acme/prod", "approval")
+	req, err := k.CreateSpaceRequest("acme/prod", "ci", "10m", "deploy", "uid=1001", ptr0(1001))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// the same request from another uid is a distinct request, not an attachment to the first one
+	if r2, _ := k.CreateSpaceRequest("acme/prod", "ci", "10m", "deploy", "uid=1002", ptr0(1002)); r2 == nil || r2.ID == req.ID {
+		t.Fatal("requests of two users merged")
+	}
+	if _, err := k.Decide(req.ID, true, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openAs(k, 1002, "ci", "acme/prod"); err == nil {
+		t.Fatal("grant of user 1001 used by 1002")
+	}
+	if _, err := openAs(k, 1001, "ci", "acme/prod"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func ptr0(i int) *int { return &i }
+
+func TestSpaceRequestErrorsAreNeutral(t *testing.T) {
+	k, _ := policyCore(t)
+	setPolicy(t, k, "acme/staging", "deny")
+	var msgs []string
+	for _, sp := range []string{"nope/none", "legacy", "acme/staging"} { // unknown, open, denied
+		_, err := k.CreateSpaceRequest(sp, "ci", "", "why", "", nil)
+		if err == nil {
+			t.Fatal(sp)
+		}
+		msgs = append(msgs, err.Error())
+	}
+	if msgs[0] != msgs[1] || msgs[1] != msgs[2] {
+		t.Fatalf("distinguishable: %q", msgs)
+	}
+	if !strings.Contains(logBuf.String(), "space is denied by policy") {
+		t.Fatal("real reason missing from the audit log")
+	}
+}
+
+func TestGateMissingFailsClosed(t *testing.T) {
+	k, _ := policyCore(t)
+	out := openSession(t, k, sessionBody("a", "acme/prod"))
+	fake := fakeOf(t, k, prodSecret)
+	if d := evalTo(k, out.SessionID, "prod.example.com", fake); !d.Allow {
+		t.Fatalf("%+v", d)
+	}
+	k.E.SetSpaceHooks(nil, nil)
+	if d := evalTo(k, out.SessionID, "prod.example.com", fake); d.Allow || !strings.Contains(d.Reason, "fail-closed") {
+		t.Fatalf("agent session served without a gate: %+v", d)
+	}
+}
+
+func TestGrantIDsAndWallClock(t *testing.T) {
+	k, _ := policyCore(t)
+	setPolicy(t, k, "acme/prod", "approval")
+	g, _ := k.IssueGrant("acme/prod", "ci", time.Hour, nil)
+	if g.Expires != g.Expires.Round(0) {
+		t.Fatal("grant carries a monotonic reading")
+	}
+	if id, err := newID("x_", func(string) bool { return true }); err == nil {
+		t.Fatalf("collision not detected: %s", id)
+	}
+	seen := map[string]bool{}
+	for i := 0; i < 50; i++ {
+		id, err := newID("x_", func(s string) bool { return seen[s] })
+		if err != nil || seen[id] {
+			t.Fatal(id, err)
+		}
+		seen[id] = true
 	}
 }
