@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -90,6 +91,46 @@ type rateWin struct {
 	start   time.Time
 	count   int
 	dropped int
+}
+
+// laneSessionHeader: optional header on the agent lane naming the session the call is made for. The session
+// identifier is a bearer credential, so presenting it is an authenticated claim (the caller cannot name a
+// session it does not hold); a caller-supplied label is never accepted.
+const laneSessionHeader = "X-Consigne-Session"
+
+type laneSessKey struct{}
+
+// sessOf returns the validated session identifier of an agent-lane request, or "" (session-less call, or a
+// header that did not validate: unknown, expired, revoked, opened by another user).
+func sessOf(r *http.Request) string { s, _ := r.Context().Value(laneSessKey{}).(string); return s }
+
+// laneSession validates the optional session header of an agent-lane request.
+func (k *Core) laneSession(r *http.Request) string {
+	id := r.Header.Get(laneSessionHeader)
+	if id == "" || len(id) > 128 {
+		return ""
+	}
+	peer := peerOf(r)
+	k.as.mu.Lock()
+	as, ok := k.as.sessions[id]
+	k.as.mu.Unlock()
+	if !ok || time.Now().After(as.exp) || !k.E.SessionOK(id) {
+		return ""
+	}
+	if as.peer.OK && (!peer.OK || as.peer.UID != peer.UID) {
+		return ""
+	}
+	return id
+}
+
+// withLaneSession stores the validated session in the request context for the audit lines of the call.
+func (k *Core) withLaneSession(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if id := k.laneSession(r); id != "" {
+			r = r.WithContext(context.WithValue(r.Context(), laneSessKey{}, id))
+		}
+		h.ServeHTTP(w, r)
+	})
 }
 
 // dropAgentSessions forgets revoked agent sessions (secret deletion): the slot is freed.
@@ -349,12 +390,16 @@ func adminLike(path string) bool {
 
 // registerAgentUse adds to the agent path: fake-token session, exec, fill, and the logged refusal of everything else.
 func (k *Core) registerAgentUse(mux *http.ServeMux, public bool) {
-	call := func(what string, r *http.Request, secrets string, code int, err error) {
+	call := func(what string, r *http.Request, secrets string, code int, err error, opened ...string) {
+		sess := sessOf(r)
+		if len(opened) > 0 {
+			sess = opened[0] // the session this very call opened
+		}
 		reason := what + " -> " + fmt.Sprint(code)
 		if err != nil {
 			reason += " : " + cleanText(err.Error(), 200)
 		}
-		k.logAgent(false, audit.Event{Peer: peerOf(r).String(), Result: "agent-call", Secret: cleanText(secrets, 300), Reason: reason})
+		k.logAgent(false, audit.Event{Peer: peerOf(r).String(), Session: sess, Result: "agent-call", Secret: cleanText(secrets, 300), Reason: reason})
 	}
 	fail := func(w http.ResponseWriter, r *http.Request, what, secrets string, err error) {
 		call(what, r, secrets, 400, err)
@@ -373,12 +418,12 @@ func (k *Core) registerAgentUse(mux *http.ServeMux, public bool) {
 			fail(w, r, "POST /v1/run/session", strings.Join(append(append([]string(nil), req.Secrets...), req.Spaces...), ","), err)
 			return
 		}
-		call("POST /v1/run/session", r, strings.Join(resp.Secrets, ","), 200, nil)
+		call("POST /v1/run/session", r, strings.Join(resp.Secrets, ","), 200, nil, resp.SessionID)
 		k.guarded(w, 200, resp)
 	})
 	mux.HandleFunc("DELETE /v1/run/session/{id}", func(w http.ResponseWriter, r *http.Request) {
 		if !k.agentEnd(r.PathValue("id"), peerOf(r)) {
-			k.logAgent(true, audit.Event{Peer: peerOf(r).String(), Result: "agent-denied", Reason: "DELETE /v1/run/session: session unknown or not opened through the agent path"})
+			k.logAgent(true, audit.Event{Peer: peerOf(r).String(), Session: sessOf(r), Result: "agent-denied", Reason: "DELETE /v1/run/session: session unknown or not opened through the agent path"})
 			k.guarded(w, 404, map[string]string{"error": "unknown session"})
 			return
 		}
@@ -392,7 +437,7 @@ func (k *Core) registerAgentUse(mux *http.ServeMux, public bool) {
 			fail(w, r, "POST /v1/exec", "", errors.New("request unreadable"))
 			return
 		}
-		req.via = viaAgent
+		req.via, req.peer, req.session = viaAgent, peerOf(r).String(), sessOf(r)
 		names := strings.Join(append(append([]string(nil), req.Secrets...), req.StdinSecret), ",")
 		resp, err := k.Exec(req)
 		if err != nil {
@@ -410,7 +455,7 @@ func (k *Core) registerAgentUse(mux *http.ServeMux, public bool) {
 			fail(w, r, "POST /v1/fill", "", errors.New("request unreadable"))
 			return
 		}
-		req.via = viaAgent
+		req.via, req.peer, req.session = viaAgent, peerOf(r).String(), sessOf(r)
 		resp, err := k.Fill(req)
 		if err != nil {
 			fail(w, r, "POST /v1/fill", req.Secret, err)
@@ -427,7 +472,7 @@ func (k *Core) registerAgentUse(mux *http.ServeMux, public bool) {
 		if adminLike(r.URL.Path) {
 			code = 403
 		}
-		k.logAgent(true, audit.Event{Peer: peerOf(r).String(), Result: "agent-denied", Method: r.Method, Reason: fmt.Sprintf("%s %s -> %d (outside the agent path)", r.Method, cleanText(r.URL.Path, 120), code)})
+		k.logAgent(true, audit.Event{Peer: peerOf(r).String(), Session: sessOf(r), Result: "agent-denied", Method: r.Method, Reason: fmt.Sprintf("%s %s -> %d (outside the agent path)", r.Method, cleanText(r.URL.Path, 120), code)})
 		k.guarded(w, code, map[string]string{"error": "not available through agent.sock"})
 	})
 }

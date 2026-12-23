@@ -575,3 +575,79 @@ func TestAgentAuditCarriesLabelNeverValue(t *testing.T) {
 		t.Fatalf("value or fake token in the log: %s", log)
 	}
 }
+
+func agentDoSess(k *Core, method, path, body, sess string) *httptest.ResponseRecorder {
+	rr := httptest.NewRecorder()
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	if sess != "" {
+		req.Header.Set(laneSessionHeader, sess)
+	}
+	k.AgentHandler().ServeHTTP(rr, req)
+	return rr
+}
+
+// auditLines returns the audit lines recorded since mark, as maps.
+func auditLinesSince(t *testing.T, mark int) []map[string]any {
+	var out []map[string]any
+	for _, ln := range strings.Split(strings.TrimSpace(logBuf.String()), "\n")[mark:] {
+		var m map[string]any
+		if err := json.Unmarshal([]byte(ln), &m); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+func logLineCount() int { return len(strings.Split(strings.TrimSpace(logBuf.String()), "\n")) }
+
+func TestAgentLaneCallsCarrySessionLabel(t *testing.T) {
+	k := newCore(t)
+	k.Listen = "127.0.0.1:1"
+	if _, err := k.AddOpts("svc/a/test", []byte("0123456789abcdef"), rule0, AddOpts{Env: "SVC_A"}); err != nil {
+		t.Fatal(err)
+	}
+	rr := agentDo(k, "POST", "/v1/run/session", `{"label":"job-7","secrets":["svc/a/test"]}`)
+	var resp RunResp
+	json.Unmarshal(rr.Body.Bytes(), &resp)
+	execBody := `{"secrets":["svc/a/test"],"argv":["rel"]}`
+	probe := func(sess string) []map[string]any {
+		mark := logLineCount()
+		agentDoSess(k, "POST", "/v1/exec", execBody, sess)
+		agentDoSess(k, "POST", "/v1/fill", `{"secret":"svc/a/test","cdp":"http://127.0.0.1:1","selector":"x"}`, sess)
+		agentDoSess(k, "GET", "/nope", "", sess)
+		agentDoSess(k, "POST", "/v1/secrets/x", "", sess)
+		return auditLinesSince(t, mark)
+	}
+	// with a valid session: every line of the calls carries the label and the (hashed) session
+	lines := probe(resp.SessionID)
+	if len(lines) < 4 {
+		t.Fatalf("expected lines: %v", lines)
+	}
+	for _, m := range lines {
+		if m["label"] != "job-7" || m["session"] == nil {
+			t.Fatalf("session-bound line without label/session: %v", m)
+		}
+		if strings.Contains(fmt.Sprint(m), resp.SessionID) {
+			t.Fatal("session id in clear")
+		}
+	}
+	// session-less, unknown id, or the label offered by the caller: explicitly no label and no session
+	for _, sess := range []string{"", "sess_unknown", "job-7"} {
+		for _, m := range probe(sess) {
+			if _, has := m["label"]; has {
+				t.Fatalf("label on a session-less line (header %q): %v", sess, m)
+			}
+			if _, has := m["session"]; has {
+				t.Fatalf("session on a session-less line (header %q): %v", sess, m)
+			}
+		}
+	}
+	// a revoked session no longer attributes
+	agentDo(k, "DELETE", "/v1/run/session/"+resp.SessionID, "")
+	for _, m := range probe(resp.SessionID) {
+		if _, has := m["label"]; has {
+			t.Fatalf("label after revoke: %v", m)
+		}
+	}
+}

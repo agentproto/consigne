@@ -461,11 +461,11 @@ func (k *Core) refuseSpace(op, label, space, why string, peer Peer) error {
 
 // agentSpaceBlocked: for exec and fill on the agent lane. These calls carry no session label, so no grant can
 // cover them: any secret of a space that is not open is refused.
-func (k *Core) agentSpaceBlocked(op string, names []string) error {
+func (k *Core) agentSpaceBlocked(op string, names []string, peer, session string) error {
 	for _, n := range names {
 		sp := model.SpaceOf(n)
 		if p := k.settingsOf(sp).EffectivePolicy(); p != model.PolicyOpen {
-			k.E.Audit.Record(audit.Event{Via: viaAgent, Result: op + "-denied", Secret: n, Space: sp, Reason: "space " + sp + " has policy " + p + ": not available to exec or fill on the agent lane"})
+			k.E.Audit.Record(audit.Event{Via: viaAgent, Peer: peer, Session: session, Result: op + "-denied", Secret: n, Space: sp, Reason: "space " + sp + " has policy " + p + ": not available to exec or fill on the agent lane"})
 			return errors.New(op + " refused: space " + sp + " has policy " + p)
 		}
 	}
