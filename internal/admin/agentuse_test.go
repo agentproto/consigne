@@ -493,6 +493,10 @@ func TestPublicRequestsPerUID(t *testing.T) {
 	if rr.Code != 200 || !strings.Contains(rr.Body.String(), "uid=501") {
 		t.Fatalf("%d %s", rr.Code, rr.Body)
 	}
+	// the MCP server also sends a "client" label: accepted, never trusted (the recorded label stays the peer's UID)
+	if rc := do(503, "POST", "/v1/requests", `{"secret":"svc/a","methods":["DELETE"],"reason":"x","client":"spoofed 1.0"}`); rc.Code != 200 || strings.Contains(rc.Body.String(), "spoofed") || !strings.Contains(rc.Body.String(), "uid=503") {
+		t.Fatalf("client label: %d %s", rc.Code, rc.Body)
+	}
 	var rq Request
 	json.Unmarshal(rr.Body.Bytes(), &rq)
 	if r2 := do(501, "GET", "/v1/requests/"+rq.ID, ""); r2.Code != 200 {
