@@ -117,7 +117,9 @@ func (k *Core) laneSession(r *http.Request) string {
 	if !ok || time.Now().After(as.exp) || !k.E.SessionOK(id) {
 		return ""
 	}
-	if as.peer.OK && (!peer.OK || as.peer.UID != peer.UID) {
+	// Fail closed: a session whose opener was not identified (no kernel-attested UID) is never attributed from a
+	// header, so that holding the id alone is not enough.
+	if !as.peer.OK || !peer.OK || as.peer.UID != peer.UID {
 		return ""
 	}
 	return id
@@ -211,8 +213,9 @@ func (k *Core) agentSession(req RunReq, peer Peer) (RunResp, error) {
 	if full {
 		return out, fmt.Errorf("too many agent sessions open (%d at most): close one", maxAgentSessions)
 	}
+	// the leak check runs on the whole label, before truncation: a long value must not survive as a prefix
 	label := cleanText(req.Label, 64)
-	if k.E.LabelLeaks(label) { // the label goes to the audit log and to grant matching: never a value or fake token
+	if k.E.LabelLeaks(req.Label) || k.E.LabelLeaks(cleanText(req.Label, 1<<16)) || k.E.LabelLeaks(label) { // the label goes to the audit log and to grant matching: never a value or fake token
 		label = "[redacted]"
 	}
 	caller := engine.Caller{UID: peer.UID, OK: peer.OK} // attested by the kernel, not chosen by the caller

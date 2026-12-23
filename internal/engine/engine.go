@@ -430,14 +430,23 @@ func (e *Engine) SessionLabel(id string) string {
 	return ""
 }
 
-// LabelLeaks: the text contains a secret value (any masked form, whatever its length) or a fake token.
+// LabelLeaks: the text contains a secret value (any masked form) or a fake token. Run it on the whole label,
+// before any truncation. Unlike containsSecret (8-byte floor, to keep response scrubbing free of noise), it also
+// catches short values present in the vault: a form of 4 to 7 bytes matches as a substring, a form shorter than
+// 4 bytes only when it is the entire label (a 1-3 byte value would otherwise redact almost every label).
 func (e *Engine) LabelLeaks(text string) bool {
-	if e.containsSecret([]byte(text)) {
-		return true
-	}
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	for _, s := range e.secrets {
+		for _, p := range s.Patterns {
+			b := p.Bytes()
+			switch {
+			case len(b) >= 4 && bytes.Contains([]byte(text), b):
+				return true
+			case len(b) > 0 && len(b) < 4 && text == string(b):
+				return true
+			}
+		}
 		if s.Fake != "" && strings.Contains(text, s.Fake) {
 			return true
 		}

@@ -81,10 +81,17 @@ func (l *Log) Record(e Event) {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	// Lock order: l.mu, then e.mu (read) through Labeler/LabelGuard/Guard. Never call Record under e.mu.
 	if e.Label == "" && e.Session != "" && l.Labeler != nil {
 		e.Label = l.Labeler(e.Session)
 	}
 	if e.Label != "" {
+		// Guard first, on the whole text: a value longer than MaxLabel must not survive as a truncated prefix.
+		// Lock order: l.mu is held here and Labeler/LabelGuard/Guard take the engine lock (e.mu, read); the engine
+		// must therefore never call Record while holding e.mu.
+		if l.LabelGuard != nil && l.LabelGuard(e.Label) {
+			e.Label = "[redacted]"
+		}
 		e.Label = CleanLabel(e.Label)
 		if l.LabelGuard != nil && l.LabelGuard(e.Label) {
 			e.Label = "[redacted]"
