@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -411,4 +412,51 @@ func TestConsoleLogPaginationAndChain(t *testing.T) {
 		t.Fatalf("expected altered chain: %s", string(body))
 	}
 
+}
+
+func TestConsoleRefusedSilentPeerGets403Quickly(t *testing.T) {
+	k := newCore(t)
+	oldPeerCred := consolePeerCred
+	consolePeerCred = func(net.Conn) (int, int, bool) { return os.Getuid() + 1, 7, true }
+	defer func() { consolePeerCred = oldPeerCred }()
+
+	sock := filepath.Join(t.TempDir(), "console.sock")
+	ln, err := k.ServeConsoleSocket(sock, os.Getuid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	c, err := net.Dial("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+	start := time.Now()
+	b, err := io.ReadAll(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), "403") {
+		t.Fatalf("expected 403, got %q", b)
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("silent refused peer held for %s", d)
+	}
+}
+
+func TestDrainRefusedRequestEndsOnSplitHead(t *testing.T) {
+	srv, cli := net.Pipe()
+	defer srv.Close()
+	defer cli.Close()
+	go func() {
+		_, _ = cli.Write([]byte("GET / HTTP/1.1\r\n\r"))
+		time.Sleep(20 * time.Millisecond)
+		_, _ = cli.Write([]byte("\n"))
+	}()
+	start := time.Now()
+	drainRefusedRequest(srv)
+	if d := time.Since(start); d > 200*time.Millisecond {
+		t.Fatalf("drain did not end on the split head terminator: %s", d)
+	}
 }
