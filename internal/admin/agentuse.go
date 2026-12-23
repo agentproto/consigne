@@ -225,15 +225,17 @@ func (k *Core) agentSession(req RunReq, peer Peer) (RunResp, error) {
 	noScope := len(req.Secrets) == 0 && len(req.Spaces) == 0 && len(req.Refs) == 0
 	if noScope && !k.AgentRequireScope {
 		held := 0
+		var heldNames []string
 		for _, m := range metas {
 			if ok, _ := k.spaceAccess(label, caller, model.SpaceOf(m.Name), true); !ok {
 				held++ // approval without a grant, or deny: left out, never granted implicitly
+				heldNames = append(heldNames, m.Name)
 				continue
 			}
 			names = append(names, m.Name)
 		}
 		if held > 0 {
-			k.logAgent(true, audit.Event{Peer: peer.String(), Result: "space-denied", Reason: fmt.Sprintf("session (label %q): %d secret(s) left out by space policy", label, held)})
+			k.logAgent(true, audit.Event{Peer: peer.String(), Result: "space-denied", Space: model.SpacesOfList(strings.Join(heldNames, ",")), Reason: fmt.Sprintf("session (label %q): %d secret(s) left out by space policy", label, held)})
 		}
 	}
 	seen := map[string]bool{}

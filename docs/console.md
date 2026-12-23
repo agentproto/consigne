@@ -25,13 +25,20 @@ Both options must be provided together. The socket is created with mode `0666`: 
 
 Available routes (allowlist):
 
-- `GET /v1/console/secrets`: per-secret metadata (`name`, rule, environment variable, profile, note, creation / last replacement dates, last use). No value, no fake token.
+- `GET /v1/console/secrets`: per-secret metadata (`name`, rule, environment variable, profile, note, creation / last replacement dates, `last_used` = last successful use, `last_attempt` = last event of any kind). No value, no fake token.
 - `GET /v1/console/secrets?space=acme/prod`: same, restricted to one space (`legacy` for old flat names); each entry carries its `space`.
-- `GET /v1/console/spaces`: the spaces that hold at least one secret, with their secret counts and their policy (`open`, `approval` or `deny`). Grants and space settings are not exposed on the console socket; they are managed on the administration socket only.
+- `GET /v1/console/spaces`: the spaces that hold at least one secret, with their secret counts and their policy (`open`, `approval` or `deny`). Changing policies and grants is only possible on the administration socket.
 - `GET /v1/console/log?secret=&space=&before=&n=`: audit log lines filtered by secret, paginated backwards (`before` = number of most recent entries to skip, `n` = page size). The response includes the log chain status (`ok`, number of verified lines, and `altered_after` when the chain is broken).
-- `GET /v1/console/status`: locked/unlocked state, version, list of passkeys (empty for now), UI fingerprint (reserved field).
+- `GET /v1/console/status`: locked/unlocked state, version, `counts` (secrets, spaces, pending requests, active sessions, active grants; absent while locked), UI fingerprint (reserved field). No passkey list: passkeys are not implemented.
+- `GET /v1/console/requests?status=pending|approved|denied|all`: access requests (id, kind, space, secret name, requester `uid=N`, reason, created, requested `ttl`, status). Default `pending`.
+- `GET /v1/console/grants`: active grants (id, space, label, `peer_uid`, created, expires, via).
+- `GET /v1/console/space?space=acme/prod`: policy, secret count, active grants and pending requests of the space.
 
-Any other route is refused with `404` and logged. Every accepted call is logged with the peer's PID/UID.
+While the vault is locked, secrets, spaces, grants and space answer `423` with `{"error":"vault is locked","code":"vault_locked"}`.
+
+Accepted reads are logged as `console` lines coalesced per route per minute (with a count of the skipped reads); refusals are logged individually.
+
+Any other route is refused with `404` and logged. Accepted calls are logged with the peer's PID/UID.
 
 ## CLI
 
