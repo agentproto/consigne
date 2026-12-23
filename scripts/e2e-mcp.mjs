@@ -128,17 +128,18 @@ m = await mcp.req('ping'); ok('truncated JSON and giant line: the server stays a
   const r0 = await B3(['space', 'set', 'acme/prod', '--policy', 'approval']); ok('space set acme/prod --policy approval', r0.code === 0, r0.out + r0.err);
   m = await sm.tool('spaces_list'); j = sm.json(m); let tsp = sm.text(m);
   const sp = (n) => j?.spaces?.find((x) => x.space === n);
-  ok('spaces_list: legacy open (3 names) and acme/prod approval (1 name, available)', sp('legacy')?.policy === 'open' && sp('legacy').names === 3 && sp('acme/prod')?.policy === 'approval' && sp('acme/prod').names === 1 && sp('acme/prod').state === 'available' && sp('acme/prod').pending_requests === 0, tsp.replace(/\s+/g, ' ').slice(0, 200));
-  m = await sm.tool('space_names', { space: 'acme/prod' }); j = sm.json(m);
-  ok('space_names: names and metadata of one space, no value', j?.names?.length === 1 && j.names[0].name === 'acme/prod/CANARY_KEY' && j.names[0].origins[0] === ORIGIN && !/"fake"/.test(sm.text(m)));
+  ok('spaces_list: legacy open (3 names); acme/prod approval, request_required, no name count; no state or pending count', sp('legacy')?.policy === 'open' && sp('legacy').access === 'open' && sp('legacy').names === 3 && sp('acme/prod')?.policy === 'approval' && sp('acme/prod').access === 'request_required' && sp('acme/prod').names === undefined && !/pending_requests|"state"/.test(tsp), tsp.replace(/\s+/g, ' ').slice(0, 200));
+  m = await sm.tool('space_names', { space: 'acme/prod' }); const mUnk = await sm.tool('space_names', { space: 'nope/none' }); ok('space_names: approval space without grant answers exactly like an unknown space', m.result?.isError === true && /unknown space/.test(sm.text(m)) && sm.text(m) === sm.text(mUnk), sm.text(m).slice(0, 100));
+  ok('space_names: open space gives names and metadata, no value', (j = sm.json(await sm.tool('space_names', { space: 'legacy' })))?.names?.length === 3 && j.names[0].origins[0] === ORIGIN);
   m = await sm.tool('space_names', { space: '../etc' }); ok('space_names: invalid space refused', m.error?.code === -32602);
   m = await sm.tool('space_request_access', { space: 'legacy', reason: 'x' }); ok('space_request_access: open space → neutral refusal, no request', m.result?.isError === true && /no access request is possible/.test(sm.text(m)));
   m = await sm.tool('space_request_access', { space: 'acme/prod', reason: 'deploy the fix', duration: '30m', label: 'e2e' }); j = sm.json(m); const SPREQ = j?.id;
   ok('space_request_access: pending request, id and status only', /^req_[0-9a-f]{10}$/.test(SPREQ || '') && j.status === 'pending' && Object.keys(j).length === 2, sm.text(m).replace(/\s+/g, ' '));
   m = await sm.tool('space_request_access', { space: 'acme/prod', reason: 'x', duration: '99h' }); ok('space_request_access: duration out of bounds refused', m.error?.code === -32602);
-  m = await sm.tool('spaces_list'); j = sm.json(m); ok('spaces_list: the pending request is counted', sp('acme/prod')?.pending_requests === 1);
+  m = await sm.tool('space_request_access', { space: 'acme/prod', reason: 'again, other label', label: 'e2e2' }); ok('space_request_access: same space again is deduped (same id, flagged)', sm.json(m)?.id === SPREQ && sm.json(m).deduped === true, sm.text(m).replace(/\s+/g, ' '));
   const r1 = await B3(['requests', '--json']); ok('human side: the space request is listed as pending', JSON.parse(r1.out).some((x) => x.id === SPREQ && x.space === 'acme/prod' && x.status === 'pending'), r1.out.slice(0, 120));
-  const r2 = await B3(['deny', SPREQ, '--note', 'e2e']); ok('human side: deny', r2.code === 0, r2.out + r2.err);
+  const r2 = await B3(['approve', SPREQ, '--note', 'e2e']); ok('human side: approve', r2.code === 0, r2.out + r2.err);
+  m = await sm.tool('space_names', { space: 'acme/prod' }); j = sm.json(m); ok('space_names: readable once the grant for this user exists', j?.names?.length === 1 && j.names[0].name === 'acme/prod/CANARY_KEY' && !/"fake"/.test(sm.text(m)), sm.text(m).slice(0, 120));
   for (const meth of [['space_names', { space: 'acme/prod' }], ['spaces_list', {}]]) { const t2 = sm.text(await sm.tool(meth[0], meth[1])); ok('canary and fake tokens absent from ' + meth[0], !NEEDLES.some((n) => t2.includes(n)) && !FAKES.some((f) => t2.includes(f))); }
   d3.kill();
 }

@@ -474,6 +474,9 @@ func (k *Core) agentSpaceBlocked(op string, names []string) error {
 
 // ---------- space access requests ----------
 
+// denyCooldown: after the human denies a space request, the same user cannot ask for that space again for this long.
+var denyCooldown = 10 * time.Minute
+
 // CreateSpaceRequest records a pending request for a whole space: a grant for the session label during ttl.
 // uid is the requester's attested peer UID (nil when the socket gives none); the grant will be bound to it.
 func (k *Core) CreateSpaceRequest(space, label, ttl, reason, client string, uid *int) (*Request, error) {
@@ -520,15 +523,35 @@ func (k *Core) CreateSpaceRequest(space, label, ttl, reason, client string, uid 
 	k.rs.mu.Lock()
 	defer k.rs.mu.Unlock()
 	k.loadReqs()
-	pending := 0
+	pending, mine := 0, 0
+	now := time.Now()
 	for _, r := range k.rs.list {
+		if r.Space != "" && r.Space == space && r.Status == "denied" && sameUID(r.UID, uid) {
+			if t, err := time.Parse(time.RFC3339, r.Decided); err == nil && now.Sub(t) < denyCooldown {
+				k.E.Audit.Record(audit.Event{Result: "request-refused", Space: space, Reason: "space request refused: cooldown after a denial"})
+				return nil, fmt.Errorf("a request for this space was denied recently: wait %s before asking again", denyCooldown)
+			}
+		}
 		if r.Status != "pending" {
 			continue
 		}
 		pending++
-		if r.Space == space && r.Label == label && r.TTL == d.String() && sameUID(r.UID, uid) {
-			return r, nil
+		if r.Space != "" && sameUID(r.UID, uid) {
+			mine++
 		}
+		// dedupe on (space, requester): the caller-chosen label and duration cannot multiply requests
+		if r.Space == space && sameUID(r.UID, uid) {
+			r.Label, r.TTL, r.Reason, r.Client = label, d.String(), reason, client
+			if err := k.saveReqs(); err != nil {
+				return nil, err
+			}
+			cp := *r
+			cp.Deduped = true
+			return &cp, nil
+		}
+	}
+	if mine >= maxAgentReqUID {
+		return nil, fmt.Errorf("at most %d pending space requests per user", maxAgentReqUID)
 	}
 	if pending >= maxPending {
 		return nil, errors.New("too many pending requests (50): the user must process some")

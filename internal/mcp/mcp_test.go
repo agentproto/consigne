@@ -246,17 +246,26 @@ func TestSchemasAcceptNoValue(t *testing.T) {
 			pm, _ := v.(map[string]any)
 			switch pm["type"] {
 			case "string":
-				// a string that could carry a value must be bounded (maxLength or enum)
-				_, ml := pm["maxLength"]
+				// every string is bounded: an enum, or a maxLength small enough not to carry a credential-sized payload
+				ml, _ := pm["maxLength"].(int)
 				_, en := pm["enum"]
-				if !ml && !en && !(d.Name == "secrets_request_status" && k == "id") && !(d.Name == "secrets_request_access" && (k == "secret" || k == "space" || k == "ttl")) {
-					t.Errorf("%s.%s: free-form string without maxLength or enum", d.Name, k)
+				if !en && (ml < 1 || ml > 200) {
+					t.Errorf("%s.%s: string needs an enum or a maxLength of 200 at most (got %v)", d.Name, k, pm["maxLength"])
+				}
+				if (k == "reason" && ml > MaxReason) || (k == "label" && ml > MaxLabel) {
+					t.Errorf("%s.%s: maxLength %d too large", d.Name, k, ml)
 				}
 			case "integer":
 			case "array":
 				it, _ := pm["items"].(map[string]any)
 				if it["type"] != "string" {
 					t.Errorf("%s.%s: array items must be strings: %v", d.Name, k, it)
+				}
+				if mi, _ := pm["maxItems"].(int); mi < 1 || mi > 16 {
+					t.Errorf("%s.%s: array needs a maxItems of 16 at most", d.Name, k)
+				}
+				if iml, _ := it["maxLength"].(int); it["enum"] == nil && (iml < 1 || iml > 200) {
+					t.Errorf("%s.%s: array items need an enum or a maxLength of 200 at most", d.Name, k)
 				}
 			default:
 				t.Errorf("%s.%s: unexpected schema type %v", d.Name, k, pm["type"])
@@ -306,12 +315,12 @@ func (f *spaceFake) Do(method, path string, body []byte) (int, []byte, error) {
 	f.calls = append(f.calls, method+" "+path+" "+string(body))
 	switch {
 	case path == "/v1/spaces":
-		return 200, []byte(`[{"space":"acme/prod","policy":"approval","state":"available","names":2,"pending_requests":1}]`), nil
-	case strings.HasPrefix(path, "/v1/secrets?space="):
+		return 200, []byte(`[{"space":"acme/prod","policy":"approval","access":"granted","names":2}]`), nil
+	case strings.HasPrefix(path, "/v1/space-names?space="):
 		return 200, []byte(`[{"name":"acme/prod/KEY","origins":["https://x.example"],"methods":["GET"]}]`), nil
 	case path == "/v1/requests":
 		// the daemon answers with more fields than the agent should see
-		return 200, []byte(`{"id":"req_0123456789","status":"pending","uid":501,"reason":"r","note":"CANARY-LEAK"}`), nil
+		return 200, []byte(`{"id":"req_0123456789","status":"pending","deduped":true,"uid":501,"reason":"r","note":"CANARY-LEAK"}`), nil
 	}
 	return 404, []byte(`{"error":"unknown"}`), nil
 }
@@ -324,11 +333,11 @@ func TestSpaceTools(t *testing.T) {
 		t.Fatalf("spaces_list: %v", v)
 	}
 	v, isErr = resultOf(t, rpc(t, s, call("space_names", `{"space":"acme/prod"}`))[0])
-	if isErr || v["names"] == nil || f.calls[len(f.calls)-1] != "GET /v1/secrets?space=acme%2Fprod " {
+	if isErr || v["names"] == nil || f.calls[len(f.calls)-1] != "GET /v1/space-names?space=acme%2Fprod " {
 		t.Fatalf("space_names: %v %v", v, f.calls)
 	}
 	v, isErr = resultOf(t, rpc(t, s, call("space_request_access", `{"space":"acme/prod","reason":"deploy","duration":"30m"}`))[0])
-	if isErr || v["id"] != "req_0123456789" || v["status"] != "pending" || len(v) != 2 {
+	if isErr || v["id"] != "req_0123456789" || v["status"] != "pending" || v["deduped"] != true || len(v) != 3 {
 		t.Fatalf("space_request_access: %v", v)
 	}
 	if got := f.calls[len(f.calls)-1]; !strings.Contains(got, `"ttl":"30m"`) || !strings.Contains(got, `"space":"acme/prod"`) || !strings.Contains(got, `"label":"mcp"`) {
@@ -343,10 +352,10 @@ func TestSpaceToolsRefuseBadInput(t *testing.T) {
 		call("space_names", `{"space":"../x"}`), call("space_names", `{}`), call("space_names", `{"space":"Acme/prod"}`),
 		call("space_request_access", `{"space":"acme/prod"}`),
 		call("space_request_access", `{"space":"acme/prod","reason":""}`),
-		call("space_request_access", `{"space":"acme/prod","reason":"`+strings.Repeat("x", 501)+`"}`),
+		call("space_request_access", `{"space":"acme/prod","reason":"`+strings.Repeat("x", 201)+`"}`),
 		call("space_request_access", `{"space":"acme/prod","reason":"r","duration":"48h"}`),
 		call("space_request_access", `{"space":"acme/prod","reason":"r","duration":"1h","value":"x"}`),
-		call("space_request_access", `{"space":"acme/prod","reason":"r","label":"`+strings.Repeat("l", 65)+`"}`),
+		call("space_request_access", `{"space":"acme/prod","reason":"r","label":"`+strings.Repeat("l", 33)+`"}`),
 		call("space_request_access", `{"space":"nope","reason":"r"}`),
 		call("spaces_list", `{"space":"acme/prod"}`),
 	} {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/agentproto/consigne/internal/audit"
+	"github.com/agentproto/consigne/internal/engine"
 	"github.com/agentproto/consigne/internal/model"
 	"net/http"
 	"os"
@@ -33,6 +34,7 @@ type Request struct {
 	Created      string   `json:"created"`
 	Decided      string   `json:"decided,omitempty"`
 	Note         string   `json:"note,omitempty"`
+	Deduped      bool     `json:"deduped,omitempty"` // only on an answer: an identical pending request already existed (never stored)
 }
 
 const maxPending = 50
@@ -396,25 +398,7 @@ func (k *Core) agentMux(public bool) http.Handler {
 			k.guarded(w, 200, out)
 			return
 		}
-		for _, m := range k.ListSpaces(sp) {
-			a := agentSecret{Name: m.Name, Profile: m.Profile, Sign: m.Sign, Origins: m.Rule.AllowedOrigins, Methods: m.Rule.Methods, PathPrefixes: m.Rule.PathPrefixes}
-			if a.Methods == nil {
-				a.Methods = []string{}
-			}
-			if m.EnvVar != "" {
-				a.EnvVars = append(a.EnvVars, m.EnvVar)
-			}
-			for _, p := range m.Parts {
-				a.Parts = append(a.Parts, p.Name)
-				if p.EnvVar != "" {
-					a.EnvVars = append(a.EnvVars, p.EnvVar)
-				}
-			}
-			for _, l := range m.Rule.Locations {
-				a.Headers = append(a.Headers, l.Name+":"+l.Scheme)
-			}
-			out = append(out, a)
-		}
+		out = k.agentSecrets(sp)
 		k.guarded(w, 200, out)
 	})
 	mux.HandleFunc("GET /v1/log", func(w http.ResponseWriter, r *http.Request) {
@@ -438,7 +422,15 @@ func (k *Core) agentMux(public bool) http.Handler {
 		k.guarded(w, 200, evs)
 	})
 	mux.HandleFunc("GET /v1/spaces", func(w http.ResponseWriter, r *http.Request) {
-		k.guarded(w, 200, k.AgentSpaces())
+		k.guarded(w, 200, k.AgentSpaces(callerOf(r)))
+	})
+	mux.HandleFunc("GET /v1/space-names", func(w http.ResponseWriter, r *http.Request) {
+		names, ok := k.AgentSpaceNames(r.URL.Query().Get("space"), callerOf(r))
+		if !ok { // one answer for unknown, denied and not-granted spaces
+			k.guarded(w, 404, map[string]string{"error": "unknown space"})
+			return
+		}
+		k.guarded(w, 200, names)
 	})
 	mux.HandleFunc("POST /v1/requests", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
@@ -486,35 +478,102 @@ func (k *Core) agentMux(public bool) http.Handler {
 	return limitBody(mux)
 }
 
-// AgentSpace: what the agent lane learns about a space: policy, state and counts. Never a value or a fake token.
+// AgentSpace: what the agent lane learns about a space. Never a value or a fake token, nothing about other users.
 type AgentSpace struct {
-	Space           string `json:"space"`
-	Policy          string `json:"policy"` // open | approval | deny
-	State           string `json:"state"`  // locked | available
-	Names           int    `json:"names"`
-	PendingRequests int    `json:"pending_requests"`
+	Space  string `json:"space"`
+	Policy string `json:"policy"`          // open | approval
+	Access string `json:"access"`          // open | granted | request_required
+	Names  *int   `json:"names,omitempty"` // only where the caller may see the names
 }
 
-// AgentSpaces lists the spaces holding at least one secret, with the pending space requests of each.
-func (k *Core) AgentSpaces() []AgentSpace {
-	state := "available"
-	if !k.Unlocked() {
-		state = "locked"
-	}
-	pend := map[string]int{}
-	k.rs.mu.Lock()
-	k.loadReqs()
-	for _, r := range k.rs.list {
-		if r.Status == "pending" && r.Space != "" {
-			pend[r.Space]++
+// agentSecrets: public metadata of the secrets of these spaces (all when none), without values or fake tokens.
+func (k *Core) agentSecrets(sp []string) []agentSecret {
+	out := []agentSecret{}
+	for _, m := range k.ListSpaces(sp) {
+		a := agentSecret{Name: m.Name, Profile: m.Profile, Sign: m.Sign, Origins: m.Rule.AllowedOrigins, Methods: m.Rule.Methods, PathPrefixes: m.Rule.PathPrefixes}
+		if a.Methods == nil {
+			a.Methods = []string{}
 		}
-	}
-	k.rs.mu.Unlock()
-	out := []AgentSpace{}
-	for _, s := range k.Spaces() {
-		out = append(out, AgentSpace{Space: s.Space, Policy: s.Policy, State: state, Names: s.Secrets, PendingRequests: pend[s.Space]})
+		if m.EnvVar != "" {
+			a.EnvVars = append(a.EnvVars, m.EnvVar)
+		}
+		for _, p := range m.Parts {
+			a.Parts = append(a.Parts, p.Name)
+			if p.EnvVar != "" {
+				a.EnvVars = append(a.EnvVars, p.EnvVar)
+			}
+		}
+		for _, l := range m.Rule.Locations {
+			a.Headers = append(a.Headers, l.Name+":"+l.Scheme)
+		}
+		out = append(out, a)
 	}
 	return out
+}
+
+func callerOf(r *http.Request) engine.Caller {
+	p := peerOf(r)
+	return engine.Caller{UID: p.UID, OK: p.OK}
+}
+
+// spaceVisibility: how a caller sees a space. "open": names readable. "granted": approval space with an active grant
+// bound to the caller's UID. "request_required": approval space without one. "": invisible (deny, unknown).
+func (k *Core) spaceVisibility(space string, c engine.Caller) string {
+	switch k.settingsOf(space).EffectivePolicy() {
+	case model.PolicyOpen:
+		return "open"
+	case model.PolicyApproval:
+		now := time.Now()
+		k.sp.mu.Lock()
+		defer k.sp.mu.Unlock()
+		for _, g := range k.sp.grants {
+			if g.Space == space && g.Active(now) && g.UID != nil && c.OK && *g.UID == c.UID {
+				return "granted"
+			}
+		}
+		return "request_required"
+	}
+	return ""
+}
+
+// AgentSpaces: the spaces the caller may know about: open and approval ones (deny spaces are omitted, as if they did
+// not exist). With --agent-require-scope only the spaces the caller holds a grant for are listed.
+func (k *Core) AgentSpaces(c engine.Caller) []AgentSpace {
+	out := []AgentSpace{}
+	if !k.Unlocked() {
+		return out
+	}
+	for _, s := range k.Spaces() {
+		v := k.spaceVisibility(s.Space, c)
+		if v == "" || (k.AgentRequireScope && v != "granted") {
+			continue
+		}
+		a := AgentSpace{Space: s.Space, Policy: s.Policy, Access: v}
+		if v != "request_required" {
+			n := s.Secrets
+			a.Names = &n
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
+// AgentSpaceNames: the secrets of one space, only if the caller may see them (open space, or approval space with an
+// active grant bound to the caller's UID). ok is false, with no other signal, for unknown, denied, not-granted spaces
+// and when --agent-require-scope is set and the caller has no grant.
+func (k *Core) AgentSpaceNames(space string, c engine.Caller) ([]agentSecret, bool) {
+	if !model.ValidSpace(space) || !k.Unlocked() {
+		return nil, false
+	}
+	v := k.spaceVisibility(space, c)
+	if v == "" || v == "request_required" || (k.AgentRequireScope && v != "granted") {
+		return nil, false
+	}
+	out := k.agentSecrets([]string{space})
+	if len(out) == 0 {
+		return nil, false
+	}
+	return out, true
 }
 
 // limitBody bounds every request body (the router reads none itself).

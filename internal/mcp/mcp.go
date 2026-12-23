@@ -37,6 +37,12 @@ const (
 )
 
 // CodeLaneUnavailable: stable error code of a tool that has no right on the lane in use.
+// Bounds of the free-text fields: short enough that a field cannot carry a credential-sized payload unnoticed.
+const (
+	MaxReason = 200
+	MaxLabel  = 32
+)
+
 const CodeLaneUnavailable = "lane_unavailable"
 
 // spaceRe: a space as accepted by secrets_list: "legacy" or "project/env".
@@ -264,15 +270,15 @@ func obj(props map[string]any, required ...string) map[string]any {
 func toolDefs() []tool {
 	ro := map[string]any{"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
 	return []tool{
-		{"secrets_list", "List secrets", "Names, profiles, allowed origins, methods and paths of each secret. Never a value or a fake token. Optional spaces (project/env) restrict the list; required when the daemon runs with --agent-require-scope.", obj(map[string]any{"spaces": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "maxItems": 16, "description": "spaces (project/env or legacy) to list"}}), ro},
-		{"spaces_list", "List spaces", "Each space (project/env or legacy) with its policy (open, approval, deny), state (locked or available), number of names and pending access requests. Never a value or a fake token.", obj(map[string]any{}), ro},
-		{"space_names", "Names in a space", "Names, profiles, allowed origins, methods and paths of the secrets of one space. Never a value or a fake token.", obj(map[string]any{"space": map[string]any{"type": "string", "maxLength": 65, "description": "project/env or legacy"}}, "space"), ro},
+		{"secrets_list", "List secrets", "Names, profiles, allowed origins, methods and paths of each secret. Never a value or a fake token. Optional spaces (project/env) restrict the list; required when the daemon runs with --agent-require-scope.", obj(map[string]any{"spaces": map[string]any{"type": "array", "items": map[string]any{"type": "string", "maxLength": 65}, "maxItems": 16, "description": "spaces (project/env or legacy) to list"}}), ro},
+		{"spaces_list", "List spaces", "The spaces (project/env or legacy) you may know about, with their policy (open or approval), your access (open, granted or request_required) and, where you may see them, the number of names. Spaces denied by policy are not listed. Never a value or a fake token.", obj(map[string]any{}), ro},
+		{"space_names", "Names in a space", "Names, profiles, allowed origins, methods and paths of the secrets of one space you may see (open, or approval with an active grant for you). Any other space, including an unknown one, answers unknown space. Never a value or a fake token.", obj(map[string]any{"space": map[string]any{"type": "string", "maxLength": 65, "description": "project/env or legacy"}}, "space"), ro},
 		{"space_request_access", "Request access to a space", "Asks the human for time-limited access to one approval space. The request stays pending until the human decides (console or `consigne approve`). Returns the request id and status only; follow it with secrets_request_status.",
 			obj(map[string]any{
 				"space":    map[string]any{"type": "string", "maxLength": 65, "description": "project/env or legacy"},
-				"reason":   map[string]any{"type": "string", "maxLength": 500, "description": "why, for the human who decides"},
+				"reason":   map[string]any{"type": "string", "maxLength": MaxReason, "description": "why, for the human who decides"},
 				"duration": map[string]any{"type": "string", "enum": []string{"15m", "30m", "1h", "2h", "4h", "8h"}, "description": "requested duration (1h by default)"},
-				"label":    map[string]any{"type": "string", "maxLength": 64, "description": "label of your session (default mcp)"},
+				"label":    map[string]any{"type": "string", "maxLength": MaxLabel, "description": "label of your session (default mcp)"},
 			}, "space", "reason"),
 			map[string]any{"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}},
 		{"secrets_profiles", "Profile catalog", "Ready-to-use provider profiles (origins, methods, token location or signature).", obj(map[string]any{}), ro},
@@ -280,16 +286,16 @@ func toolDefs() []tool {
 		{"secrets_audit_tail", "Latest log entries", "Latest decisions of the chained log (without values).", obj(map[string]any{"n": map[string]any{"type": "integer", "minimum": 1, "maximum": 100, "description": "number of entries (20 by default)"}}), ro},
 		{"secrets_request_access", "Request more access", "Asks the human to add methods and/or path prefixes to an existing secret. The request stays pending until `consigne approve` or `deny`. Transmits no value.",
 			obj(map[string]any{
-				"secret":        map[string]any{"type": "string", "description": "secret name (see secrets_list)"},
-				"methods":       map[string]any{"type": "array", "items": map[string]any{"type": "string", "enum": []string{"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"}}, "description": "additional HTTP methods"},
-				"path_prefixes": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "additional path prefixes (start with /)"},
-				"reason":        map[string]any{"type": "string", "maxLength": 500, "description": "why, for the human who decides"},
-				"space":         map[string]any{"type": "string", "description": "instead of secret: ask for a time-limited grant of a whole approval space (project/env); requires label"},
-				"label":         map[string]any{"type": "string", "maxLength": 64, "description": "with space: the label your session will use (the grant is bound to it)"},
-				"ttl":           map[string]any{"type": "string", "description": "with space: requested duration, e.g. 30m or 1h (8h at most)"},
+				"secret":        map[string]any{"type": "string", "maxLength": 128, "description": "secret name (see secrets_list)"},
+				"methods":       map[string]any{"type": "array", "items": map[string]any{"type": "string", "enum": []string{"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"}}, "maxItems": 10, "description": "additional HTTP methods"},
+				"path_prefixes": map[string]any{"type": "array", "maxItems": 10, "items": map[string]any{"type": "string", "maxLength": 200}, "description": "additional path prefixes (start with /)"},
+				"reason":        map[string]any{"type": "string", "maxLength": MaxReason, "description": "why, for the human who decides"},
+				"space":         map[string]any{"type": "string", "maxLength": 65, "description": "instead of secret: ask for a time-limited grant of a whole approval space (project/env); requires label"},
+				"label":         map[string]any{"type": "string", "maxLength": MaxLabel, "description": "with space: the label your session will use (the grant is bound to it)"},
+				"ttl":           map[string]any{"type": "string", "maxLength": 8, "description": "with space: requested duration, e.g. 30m or 1h (8h at most)"},
 			}, "reason"),
 			map[string]any{"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}},
-		{"secrets_request_status", "Track a request", "Status (pending, approved, denied) of a request made with secrets_request_access.", obj(map[string]any{"id": map[string]any{"type": "string"}}, "id"), ro},
+		{"secrets_request_status", "Track a request", "Status (pending, approved, denied) of a request made with secrets_request_access.", obj(map[string]any{"id": map[string]any{"type": "string", "maxLength": 16}}, "id"), ro},
 	}
 }
 
@@ -397,14 +403,14 @@ func (s *Server) call(r rpcReq) any {
 		if !spaceRe.MatchString(sp) {
 			return errResp(r.ID, -32602, "space: project/env or legacy expected")
 		}
-		return s.fwd(r.ID, "GET", "/v1/secrets?space="+url.QueryEscape(sp), nil, "names")
+		return s.fwd(r.ID, "GET", "/v1/space-names?space="+url.QueryEscape(sp), nil, "names")
 	case "space_request_access":
 		sp, reason, dur, label := text("space"), text("reason"), text("duration"), text("label")
 		if !spaceRe.MatchString(sp) {
 			return errResp(r.ID, -32602, "space: project/env or legacy expected")
 		}
-		if n := len([]rune(strings.TrimSpace(reason))); n < 1 || n > 500 {
-			return errResp(r.ID, -32602, "reason: 1 to 500 characters")
+		if n := len([]rune(strings.TrimSpace(reason))); n < 1 || n > MaxReason {
+			return errResp(r.ID, -32602, "reason: 1 to 200 characters")
 		}
 		if dur == "" {
 			dur = "1h"
@@ -415,8 +421,8 @@ func (s *Server) call(r rpcReq) any {
 		if label == "" {
 			label = "mcp"
 		}
-		if len([]rune(label)) > 64 {
-			return errResp(r.ID, -32602, "label: 64 characters at most")
+		if len([]rune(label)) > MaxLabel {
+			return errResp(r.ID, -32602, "label: 32 characters at most")
 		}
 		if g := Guard(reason + " " + sp + " " + label); strings.Contains(g, "[REDACTED]") {
 			return okResp(r.ID, toolResult(map[string]any{"error": "refused: the request contains what looks like a secret value; never transmit a value"}, true))
@@ -427,7 +433,11 @@ func (s *Server) call(r rpcReq) any {
 		b, _ := json.Marshal(map[string]any{"space": sp, "label": label, "ttl": dur, "reason": reason, "client": client})
 		return s.fwdWith(r.ID, "POST", "/v1/requests", b, "", func(v any) any {
 			m, _ := v.(map[string]any) // only the id and the status go back to the agent
-			return map[string]any{"id": m["id"], "status": m["status"]}
+			out := map[string]any{"id": m["id"], "status": m["status"]}
+			if d, _ := m["deduped"].(bool); d {
+				out["deduped"] = true // an identical request was already pending; its reason, label and duration were refreshed
+			}
+			return out
 		})
 	case "secrets_status":
 		return s.fwd(r.ID, "GET", "/v1/status", nil, "")
