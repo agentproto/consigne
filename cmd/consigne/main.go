@@ -50,8 +50,17 @@ Getting started
            [--agent-sock-public [--agent-sock-dir DIR]]   agent.sock (0666, run/exec/fill routes only) in <state>.pub, a NEIGHBORING directory; the state stays 0700
            [--browser-sock PATH --browser-verify-key F --browser-uid UID]   signed browser access
            [--console-sock PATH --console-uid UID]   read-only console socket (metadata, log, status)
+           [--backup-dir DIR]   encrypted backup of the state in DIR after each vault write (debounced) and once a day (vault v2)
            [--agent-allow-host H,…] [--agent-max-ttl 1h] [--agent-uid N,…] [--agent-require-scope]   tunnel hosts, maximum session duration, admitted users (set by the human)
   doctor   [--state DIR] [--json]                  checks permissions, socket, vault, local authority, log, environment
+
+Vault format v2: per-space keys, key slots, recovery key, backups  (nothing takes a passphrase or key as an argument)
+  migrate-v2 [--state DIR] [--passphrase-file F]   v1 -> v2, same passphrase; the v1 file is kept under another name (daemon stopped)
+  passphrase change [--state DIR] [--recovery] [--passphrase-file F] [--new-passphrase-file F]
+                                                   new passphrase (daemon stopped); --recovery: the recovery key replaces the old passphrase
+  recovery-key create [--replace]                  prints a recovery key ONCE, on this terminal (daemon unlocked)
+  backup   --out DIR [--state DIR] [--passphrase-file F]   encrypted copy of vault, audit log, requests, profiles + SHA-256
+  restore  BACKUP --to NEW_DIR [--with-passphrase] opens a backup with the recovery key alone and writes it into NEW_DIR
 
 Secrets  (the value is read from standard input, no echo; never from arguments)
   profiles [--json]                                lists ready-to-use provider profiles
@@ -259,7 +268,17 @@ func main() {
 		fmt.Printf("Vault created in %s\n  local authority: %s\nNext:\n  consigne serve --state %s          (in another terminal)\n  consigne unlock --state %s\n  consigne add NAME --origin https://api.example.com --env NAME_API_KEY   (value on standard input)\n  consigne run --state %s -- your-command\n  consigne doctor --state %s\n",
 			p.dir(), filepath.Join(p.dir(), "ca.pem"), p.dir(), p.dir(), p.dir(), p.dir())
 	case "serve":
-		serve(parse(cmd, args, spec{strs: []string{"listen", "unknown", "auto-lock", "passphrase-file", "agent-sock-dir", "agent-allow-host", "agent-max-ttl", "agent-uid", "browser-sock", "browser-verify-key", "browser-uid", "console-sock", "console-uid"}, bools: []string{"agent-sock-public", "agent-require-scope"}}))
+		serve(parse(cmd, args, spec{strs: []string{"listen", "unknown", "auto-lock", "passphrase-file", "agent-sock-dir", "agent-allow-host", "agent-max-ttl", "agent-uid", "browser-sock", "browser-verify-key", "browser-uid", "console-sock", "console-uid", "backup-dir"}, bools: []string{"agent-sock-public", "agent-require-scope"}}))
+	case "migrate-v2":
+		migrateV2Cmd(args)
+	case "passphrase":
+		passphraseCmd(args)
+	case "recovery-key":
+		recoveryKeyCmd(args)
+	case "backup":
+		backupCmd(args)
+	case "restore":
+		restoreCmd(args)
 	case "profiles":
 		p := parse(cmd, args, spec{bools: []string{"json"}})
 		listProfiles(p.dir(), p.wantJSON())
@@ -433,6 +452,18 @@ func serve(p *parsed) {
 			die(fmt.Errorf("--auto-lock : %v", err))
 		}
 		core.AutoLock = d
+	}
+	if bd := p.s["backup-dir"]; bd != "" {
+		abs, err := filepath.Abs(bd)
+		if err != nil {
+			die(err)
+		}
+		if err := os.MkdirAll(abs, 0o700); err != nil {
+			die(err)
+		}
+		core.BackupDir = abs
+		core.StartBackups()
+		defer core.StopBackups()
 	}
 	if f := p.s["passphrase-file"]; f != "" {
 		b, err := os.ReadFile(f)

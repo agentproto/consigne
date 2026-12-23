@@ -8,6 +8,13 @@
 6. **The CA is not restricted to hosts by name constraint** (impossible dynamically): the core only issues a certificate for a host that has a rule.
 7. **Peer identity** (separate system user, session program signature): not provided by this version (isolated installation to come). Here, the local API is a Unix socket with mode 0600 in a 0700 directory; the proxy listens on loopback without process authentication (the session identifies the caller).
 8. **Passphrase**: no Touch ID/Secure Enclave in this version.
+9. **Vault v2, recovery key and backups** (details in `docs/vault-format.md`):
+   - The **master key never changes** (passphrase change and recovery-key replacement only rewrap it). Whoever obtained the master key (for example from an old file plus its old passphrase or recovery key) can read every later version of the vault. The previous files that `migrate-v2`, `passphrase change` and `recovery-key create --replace` keep are protected by the OLD secret: delete them once you are sure. Changing the master key is a human operation (new vault, re-import); it is not automated.
+   - The recovery key opens everything: vault, backups. It is printed once on a terminal and stored nowhere; losing both it and the passphrase loses the vault.
+   - A damaged space section is isolated and reported (`vault-space-damaged` in the audit log), but its content is lost until restored from a backup. Writing into a damaged space is refused, so the damaged section is never silently replaced. The core section (local authority keys, list of spaces) has no such isolation: if it is damaged, the vault does not open.
+   - Section names are opaque in the file, but the file size, the number of spaces and the number of writes (file date) are visible.
+   - Backups are not pruned; they accumulate in `--backup-dir` (one per burst of writes and one per day). A debounced backup can be delayed indefinitely by continuous writes; the daily one still runs. A backup needs the unlocked vault: nothing is written while it is locked. Backups of a v1 vault are refused.
+   - A backup is only as private as the recovery key and the passphrase: it contains the audit log and the access requests (encrypted, but openable by whoever holds either).
 
 ## Re-signing limits
 - AWS: only the "Authorization header" form is re-signed. Refused (403): pre-signed URLs (`X-Amz-Credential` in the query), `aws-chunked`/streaming bodies (`STREAMING-…`, including S3 uploads with a trailing checksum), SigV4A. The scope (date/region/service) is the one chosen by the client; only the host is bounded (`*.amazonaws.com`). A `+` in a query is treated as a literal `+` (encoded `%2B`). Clock skew (`X-Amz-Date`) is not checked.

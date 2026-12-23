@@ -59,6 +59,12 @@ type Core struct {
 	// AgentRequireScope: set by the human (serve --agent-require-scope). A session opened on the agent lane that
 	// names neither a space nor a secret receives nothing; the public name list is empty without a space.
 	AgentRequireScope bool
+	// BackupDir: if set (serve --backup-dir), an encrypted backup of the state is written there after each vault
+	// write (debounced by BackupDebounce, 30 s by default) and every BackupDaily (24 h by default).
+	BackupDir      string
+	BackupDebounce time.Duration
+	BackupDaily    time.Duration
+	bk             backupState
 }
 
 // AgentSockPath: the PRIVATE agent socket (MCP): <state>/agent.sock, 0600, in the 0700 state directory.
@@ -336,6 +342,13 @@ func (k *Core) Unlock(pass []byte) error {
 		return err
 	}
 	k.v, k.c = v, c
+	if k.BackupDir != "" {
+		v.OnSave = k.scheduleBackup
+	}
+	if len(c.Damaged) > 0 { // the other spaces stay usable; the human restores the damaged ones from a backup
+		sort.Strings(c.Damaged)
+		k.E.Audit.Record(audit.Event{Result: "vault-space-damaged", Reason: "section failed authentication: " + cleanText(strings.Join(c.Damaged, ", "), 400)})
+	}
 	if k.c.SealKey == nil { // vault created before sealing: add the key
 		sk, err := newSealKeyDER()
 		if err == nil {
@@ -1144,6 +1157,16 @@ func (k *Core) Handler() http.Handler {
 			return
 		}
 		writeJSON(w, 200, map[string]any{"locked": false})
+	})
+	mux.HandleFunc("POST /v1/recovery-key", func(w http.ResponseWriter, r *http.Request) {
+		// The key is in this response only: never stored, never logged (the audit event carries no key).
+		rk, err := k.RecoveryKeyCreate(r.URL.Query().Get("replace") == "1")
+		if err != nil {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		defer secmem.Zero(rk)
+		writeJSON(w, 200, map[string]string{"recovery_key": string(rk)})
 	})
 	mux.HandleFunc("POST /v1/lock", func(w http.ResponseWriter, r *http.Request) {
 		k.Lock()
