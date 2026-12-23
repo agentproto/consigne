@@ -103,7 +103,7 @@ Agent path (other system user, without administration power)
 
 MCP agents and access requests
   mcp      [--state DIR]                           MCP server (stdio): secrets_list, secrets_profiles, secrets_status, secrets_audit_tail,
-                                                   secrets_request_access, secrets_request_status. No value, no write.
+                                                   secrets_request_access, secrets_request_status. No value, no write. Public lane: lane_unavailable for audit_tail, profiles.
   requests [--all] [--json]                        agents' access requests (pending by default)
   approve ID [--note T] | deny ID [--note T]       human decision (extends the secret's rule / refuses)
 
@@ -684,9 +684,28 @@ func apiClient(dir string) *http.Client {
 // agentBackend: restricted agent API (agent.sock); the MCP server's only access to the daemon.
 type agentBackend struct{ dir string }
 
+// Lane: "agent" if the resolved socket is the private one next to the state (or none exists yet), "public" otherwise.
+func (b agentBackend) Lane() string {
+	p, err := resolveAgentSock(b.dir)
+	if err != nil {
+		if errors.Is(err, errNoSock) {
+			return mcp.LaneAgent // no daemon: tools report "broker unreachable"
+		}
+		return mcp.LanePublic // no trusted private socket
+	}
+	if filepath.Clean(filepath.Dir(p)) != filepath.Clean(b.dir) {
+		return mcp.LanePublic
+	}
+	return mcp.LaneAgent
+}
+
 func (b agentBackend) Do(method, path string, body []byte) (int, []byte, error) {
+	sock, err := resolveAgentSock(b.dir)
+	if err != nil {
+		return 0, nil, err // reported by the tool as "broker unreachable", never fatal
+	}
 	cl := &http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, "unix", agentSockFor(b.dir))
+		return (&net.Dialer{}).DialContext(ctx, "unix", sock)
 	}}}
 	req, _ := http.NewRequest(method, "http://consigne"+path, bytes.NewReader(body))
 	if body != nil {
