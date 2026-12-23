@@ -414,3 +414,52 @@ func TestNameTricksRefusedAtAddAndRename(t *testing.T) {
 		t.Fatalf("state changed: %+v", k.List())
 	}
 }
+
+func TestAgentSessionRefs(t *testing.T) {
+	k, canaries := twoSpaces(t)
+	ak := "AKIA0123456789ABCDEF"
+	sk := canaryValue(t)
+	r := ruleFor("prod.example.com")
+	if _, err := k.AddOpts("acme/prod/aws/AWS", []byte(ak+":"+sk), r, AddOpts{Profile: "aws"}); err != nil {
+		t.Fatal(err)
+	}
+	canaries = append(canaries, ak, sk)
+	prodFake := fakeOf(t, k, "acme/prod/api/STRIPE_KEY")
+	out := openSession(t, k, `{"refs":["acme/prod/api/STRIPE_KEY","acme/prod/aws/AWS.secret_access_key"]}`)
+	if len(out.Tokens) != 2 || out.Tokens[0].Fake != prodFake || out.Tokens[1].Fake == "" || out.Tokens[1].Fake == prodFake {
+		t.Fatalf("tokens: %+v", out.Tokens)
+	}
+	if len(out.Secrets) != 2 {
+		t.Fatalf("scope: %+v", out.Secrets)
+	}
+	// out of the requested spaces, unknown, malformed, composite without part: refused with the name, neutral wording
+	for _, body := range []string{
+		`{"spaces":["acme/prod"],"refs":["acme/staging/STRIPE_KEY"]}`,
+		`{"refs":["acme/prod/api/NOPE"]}`,
+		`{"refs":["acme/prod/aws/AWS.nope"]}`,
+		`{"refs":["acme/prod/aws/AWS"]}`,
+		`{"refs":["bad name"]}`,
+		`{"refs":[""]}`,
+	} {
+		rr := agentDo(k, "POST", "/v1/run/session", body)
+		if rr.Code != 400 {
+			t.Fatalf("%s accepted: %d", body, rr.Code)
+		}
+	}
+	rr := agentDo(k, "POST", "/v1/run/session", `{"spaces":["acme/prod"],"refs":["acme/staging/STRIPE_KEY"]}`)
+	if !strings.Contains(rr.Body.String(), "reference #1") || strings.Contains(rr.Body.String(), "acme/staging") {
+		t.Fatalf("refusal should give the position, not the text: %s", rr.Body)
+	}
+	// an out-of-scope composite is as neutral as a missing name
+	a := agentDo(k, "POST", "/v1/run/session", `{"spaces":["acme/staging"],"refs":["acme/prod/aws/AWS"]}`).Body.String()
+	b := agentDo(k, "POST", "/v1/run/session", `{"spaces":["acme/staging"],"refs":["acme/prod/aws/MISSING"]}`).Body.String()
+	if a != b {
+		t.Fatalf("out-of-scope composite distinguishable: %s / %s", a, b)
+	}
+	all := rr.Body.String() + logBuf.String()
+	for _, c := range canaries {
+		if strings.Contains(all, c) {
+			t.Fatal("value in a response or in the log")
+		}
+	}
+}

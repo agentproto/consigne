@@ -692,3 +692,19 @@ func TestGrantIDsAndWallClock(t *testing.T) {
 		seen[id] = true
 	}
 }
+
+func TestRefsObeySpacePolicy(t *testing.T) {
+	k, _ := policyCore(t)
+	setPolicy(t, k, "acme/prod", "approval")
+	body := `{"label":"ci","refs":["` + prodSecret + `"]}`
+	if rr := agentDo(k, "POST", "/v1/run/session", body); rr.Code != 400 || !strings.Contains(rr.Body.String(), "requires approval") {
+		t.Fatalf("reference into an approval space without a grant: %d %s", rr.Code, rr.Body)
+	}
+	if _, err := k.IssueGrant("acme/prod", "ci", time.Hour, nil); err != nil {
+		t.Fatal(err)
+	}
+	out := openSession(t, k, body)
+	if len(out.Tokens) != 1 || out.Tokens[0].Fake != fakeOf(t, k, prodSecret) {
+		t.Fatalf("granted reference: %+v", out.Tokens)
+	}
+}

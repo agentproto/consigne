@@ -13,7 +13,7 @@ consigne init  [--state DIR]           # AES-256-GCM vault, format v2 (PBKDF2-HM
 consigne serve [--listen 127.0.0.1:8899] [--unknown open|closed] [--auto-lock 30m] [--passphrase-file F]
 consigne unlock | lock | status | list | log [-n N] | verify-log
 consigne add NAME --origin https://api.example.com [--env VAR] [--location header:authorization:bearer] [--allow-write] < value
-consigne run [--label L] -- COMMAND…   # own session, fake tokens in variables, proxy + CA in 7 variables
+consigne run [--label L] [--env-template FILE] -- COMMAND…   # own session, fake tokens in variables, proxy + CA in 7 variables
 ```
 Read-only by default (`GET/HEAD/OPTIONS`); writing requires `--allow-write`. The value is read from standard input (no terminal echo), never from arguments.
 
@@ -65,6 +65,29 @@ Released binaries are cross-compiled on Linux; to match one byte for byte, cross
 - Composite secrets (aws: 2-3 lines on standard input; ovh: 3 lines): the agent receives fake AKID/key/token or AK/AS/CK and signs with them; the broker recomputes the signature with the real keys (HMAC-SHA256 / SHA-1 written on off-heap buffers, `internal/sign`).
 - `migrate-env FILE.env [--apply] [--out TEMPLATE]`: plan without values, template `$$SECRET[NAME]$$` / `$$SECRET[NAME.part]$$`.
 - Proof: `scripts/e2e-profiles.mjs` (real `aws` CLI against a server that verifies SigV4 with the real keys).
+
+## Env templates (`.env` without values)
+
+A template is a dotenv file whose secret values are replaced by references: `$$SECRET[NAME]$$`, or `$$SECRET[NAME.part]$$` for one part of a composite secret (this is what `migrate-env` writes). It holds no value, so it can be versioned instead of a plaintext `.env`.
+
+```
+# .env.template
+PORT=3000
+export STRIPE_API_KEY=$$SECRET[acme/dev/api/STRIPE_KEY]$$
+AWS_SECRET_ACCESS_KEY="$$SECRET[acme/dev/aws/AWS.secret_access_key]$$"
+```
+
+```
+consigne env-template check .env.template                       # lists the references and whether each exists (never values)
+consigne run --env-template .env.template -- node server.js     # child environment: STRIPE_API_KEY=<fake token>, PORT=3000
+consigne run --env-template .env.template --space acme/dev -- … # also limits the references to a space (repeatable)
+```
+
+Dotenv syntax is accepted (comments, blank lines, `export `, single and double quotes); lines without a reference pass through unchanged. Each reference becomes the session's **fake token**: the real value stays in the vault and reaches the allowed host only on the wire. The session covers the referenced secrets (and the given `--space`/`--secret`). A reference that is malformed, unknown, or outside the requested scope stops the launch and names the reference (never a value). Nothing is written to disk: no value, no fake token. Template lines never override the proxy or authority variables that `run` sets. `run --env-template` works on the administration side and through `agent.sock`; `env-template check` is administration only.
+
+Rules: the template is checked before anything starts. Keys that would change how the child loads code or reaches the network (`PATH`, `HOME`, `LD_*`, `DYLD_*`, `NODE_OPTIONS`, `PYTHONPATH`, `BASH_ENV`, `*_PROXY`, `SSL_*`, `CONSIGNE_*`, …) are refused, as are duplicate keys, a malformed reference, trailing text after a closing quote, a file over 256 KiB and more than 256 distinct references. A key that a secret of the session also declares is accepted only when it receives that secret's token. Errors give the line number and key, never the text of a reference (it may be a pasted value). There is no escape for the marker: every `$$SECRET[` is a reference. Compared with plain `run`, a template with references and no `--secret`/`--space` narrows the session to the referenced secrets instead of all of them. `env-template check` is administration only, because it needs the full secret list, which `agent.sock` deliberately does not expose; an agent lints by launching.
+
+Limit: the template only feeds processes started by `consigne run`. A deployed service (container, CI, server) still needs its own way to receive its secrets; the fake tokens are only meaningful behind the local broker.
 
 ## Short values, exec and fill (guided input)
 - `add … --allow-short`: allows, for THIS secret only, a value shorter than 8 bytes (1 minimum). The default remains 8. The option is in the rule (visible in `list`, "short value allowed") and the creation is recorded in the chained log. Remove: `update NAME --deny-short`.
