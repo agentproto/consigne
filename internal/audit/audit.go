@@ -8,8 +8,11 @@ import (
 	"encoding/json"
 	"github.com/agentproto/consigne/internal/model"
 	"io"
+	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // Event: one line per decision.
@@ -25,6 +28,9 @@ type Event struct {
 	Reason       string `json:"reason,omitempty"`
 	Via          string `json:"via,omitempty"`  // call path: "agent" (agent.sock); empty = administration
 	Peer         string `json:"peer,omitempty"` // socket peer (uid=N pid=N) when known
+	// Label: label the caller gave when opening the session (caller-supplied text, sanitized and bounded here).
+	// Optional: logs written before this field existed verify unchanged.
+	Label string `json:"label,omitempty"`
 }
 
 type Log struct {
@@ -32,6 +38,30 @@ type Log struct {
 	w     io.Writer
 	prev  string
 	Guard func(line []byte) bool // returns true if the line contains a forbidden value
+	// LabelGuard returns true if a label contains a secret value or fake token; the label is then replaced.
+	LabelGuard func(text string) bool
+	// Labeler returns the label of a session identifier ("" if unknown); used when an event names a session
+	// without carrying its label. Called before the identifier is hashed.
+	Labeler func(session string) string
+}
+
+// MaxLabel bounds the label field (runes).
+const MaxLabel = 64
+
+// CleanLabel strips control and format characters, collapses whitespace and bounds the length.
+func CleanLabel(s string) string {
+	var b strings.Builder
+	n := 0
+	for _, r := range s {
+		if r == utf8.RuneError || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || unicode.IsSpace(r) {
+			r = ' '
+		}
+		b.WriteRune(r)
+		if n++; n >= MaxLabel {
+			break
+		}
+	}
+	return strings.Join(strings.Fields(b.String()), " ")
 }
 
 func New(w io.Writer) *Log { return &Log{w: w, prev: hex.EncodeToString(make([]byte, 32))} }
@@ -51,6 +81,15 @@ func (l *Log) Record(e Event) {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if e.Label == "" && e.Session != "" && l.Labeler != nil {
+		e.Label = l.Labeler(e.Session)
+	}
+	if e.Label != "" {
+		e.Label = CleanLabel(e.Label)
+		if l.LabelGuard != nil && l.LabelGuard(e.Label) {
+			e.Label = "[redacted]"
+		}
+	}
 	if e.Session != "" { // the session identifier is a proxy credential: never in clear in the log
 		h := sha256.Sum256([]byte(e.Session))
 		e.Session = "h:" + hex.EncodeToString(h[:])[:12]

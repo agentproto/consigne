@@ -171,6 +171,9 @@ func (k *Core) agentSession(req RunReq, peer Peer) (RunResp, error) {
 		return out, fmt.Errorf("too many agent sessions open (%d at most): close one", maxAgentSessions)
 	}
 	label := cleanText(req.Label, 64)
+	if k.E.LabelLeaks(label) { // the label goes to the audit log and to grant matching: never a value or fake token
+		label = "[redacted]"
+	}
 	caller := engine.Caller{UID: peer.UID, OK: peer.OK} // attested by the kernel, not chosen by the caller
 	metas := k.List()
 	byName := map[string]int{}
@@ -233,7 +236,7 @@ func (k *Core) agentSession(req RunReq, peer Peer) (RunResp, error) {
 			names = append(names, m.Name)
 		}
 		if held > 0 {
-			k.logAgent(true, audit.Event{Peer: peer.String(), Result: "space-denied", Reason: fmt.Sprintf("session (label %q): %d secret(s) left out by space policy", label, held)})
+			k.logAgent(true, audit.Event{Peer: peer.String(), Label: label, Result: "space-denied", Reason: fmt.Sprintf("session (label %q): %d secret(s) left out by space policy", label, held)})
 		}
 	}
 	seen := map[string]bool{}
@@ -285,7 +288,7 @@ func (k *Core) agentSession(req RunReq, peer Peer) (RunResp, error) {
 	if noScope && k.AgentRequireScope {
 		reason += " (no space or secret named, --agent-require-scope: nothing granted)"
 	}
-	k.E.Audit.Record(audit.Event{Via: viaAgent, Peer: peer.String(), Session: s.ID, Result: "session", Space: model.SpacesOfList(strings.Join(uniq, ",")), Reason: reason})
+	k.E.Audit.Record(audit.Event{Via: viaAgent, Peer: peer.String(), Session: s.ID, Label: label, Result: "session", Space: model.SpacesOfList(strings.Join(uniq, ",")), Reason: reason})
 	return out, nil
 }
 
@@ -304,7 +307,7 @@ func (k *Core) agentEnd(id string, peer Peer) bool {
 	k.as.mu.Unlock()
 	if ok {
 		k.E.Revoke(id)
-		k.E.Audit.Record(audit.Event{Via: viaAgent, Session: id, Result: "session", Reason: "session revoked"})
+		k.E.Audit.Record(audit.Event{Via: viaAgent, Peer: peer.String(), Session: id, Result: "session", Reason: "session revoked"})
 	}
 	return ok
 }

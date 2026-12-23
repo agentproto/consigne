@@ -115,7 +115,7 @@ func (k *Core) spaceAccess(label string, c engine.Caller, space string, claim bo
 	claimed := ""
 	defer func() {
 		if claimed != "" {
-			k.E.Audit.Record(audit.Event{Result: "grant-claimed", Space: space, Reason: claimed})
+			k.E.Audit.Record(audit.Event{Result: "grant-claimed", Label: label, Space: space, Reason: claimed})
 		}
 	}()
 	k.sp.mu.Lock()
@@ -375,7 +375,7 @@ func (k *Core) issueGrant(d grantDecision) (Grant, error) {
 	if d.Note != "" {
 		reason += " " + d.Note
 	}
-	k.E.Audit.Record(audit.Event{Result: "grant", Space: g.Space, Reason: reason})
+	k.E.Audit.Record(audit.Event{Result: "grant", Label: g.Label, Space: g.Space, Reason: reason})
 	return *g, nil
 }
 
@@ -430,7 +430,7 @@ func (k *Core) RevokeGrant(id, space, label string) (int, error) {
 		return 0, errors.New("no active grant matches")
 	}
 	for _, g := range revoked {
-		k.E.Audit.Record(audit.Event{Result: "grant-revoked", Space: g.Space, Reason: g.ID + ": label " + fmt.Sprintf("%q", g.Label) + " revoked"})
+		k.E.Audit.Record(audit.Event{Result: "grant-revoked", Label: g.Label, Space: g.Space, Reason: g.ID + ": label " + fmt.Sprintf("%q", g.Label) + " revoked"})
 	}
 	return len(revoked), nil
 }
@@ -455,7 +455,7 @@ func (k *Core) revokeSpaceGrants(space, why string) {
 
 // refuseSpace audits a refusal (no value) and returns the error given to the agent.
 func (k *Core) refuseSpace(op, label, space, why string, peer Peer) error {
-	k.logAgent(true, audit.Event{Peer: peer.String(), Result: "space-denied", Space: space, Reason: op + " (label " + fmt.Sprintf("%q", label) + "): " + why})
+	k.logAgent(true, audit.Event{Peer: peer.String(), Label: label, Result: "space-denied", Space: space, Reason: op + " (label " + fmt.Sprintf("%q", label) + "): " + why})
 	return errors.New(why)
 }
 

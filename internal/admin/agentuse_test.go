@@ -541,3 +541,37 @@ func TestPublicRequestsPerUID(t *testing.T) {
 		t.Fatalf("closing by the owner: %d", r3.Code)
 	}
 }
+
+func TestAgentAuditCarriesLabelNeverValue(t *testing.T) {
+	k := newCore(t)
+	k.Listen = "127.0.0.1:1"
+	const val = "canaryvalue0123456789"
+	if _, err := k.AddOpts("svc/a/test", []byte(val), rule0, AddOpts{Env: "SVC_A"}); err != nil {
+		t.Fatal(err)
+	}
+	// a label made of the real value is replaced; a normal one is kept (and sanitized)
+	rr := agentDo(k, "POST", "/v1/run/session", `{"label":"job\n42","secrets":["svc/a/test"]}`)
+	if rr.Code != 200 {
+		t.Fatalf("%d %s", rr.Code, rr.Body)
+	}
+	var resp RunResp
+	json.Unmarshal(rr.Body.Bytes(), &resp)
+	if rr := agentDo(k, "DELETE", "/v1/run/session/"+resp.SessionID, ""); rr.Code != 200 {
+		t.Fatalf("%d", rr.Code)
+	}
+	fake := ""
+	for _, e := range resp.Env {
+		fake = e.Value
+	}
+	agentDo(k, "POST", "/v1/run/session", `{"label":"x `+val+` y","secrets":["svc/a/test"]}`)
+	if fake != "" {
+		agentDo(k, "POST", "/v1/run/session", `{"label":"`+fake+`","secrets":["svc/a/test"]}`)
+	}
+	log := logBuf.String()
+	if n := strings.Count(log, `"label":"job 42"`); n < 2 {
+		t.Fatalf("open and close lines should carry the label (%d): %s", n, log)
+	}
+	if strings.Contains(log, val) || (fake != "" && strings.Contains(log, fake)) {
+		t.Fatalf("value or fake token in the log: %s", log)
+	}
+}

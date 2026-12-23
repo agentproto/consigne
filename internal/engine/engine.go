@@ -78,6 +78,8 @@ func New(a *audit.Log) *Engine {
 	e := &Engine{locked: true, secrets: map[string]*model.Secret{}, routes: map[string]Route{}, overrides: map[string]string{}, sessions: map[string]*Session{}, Audit: a, Unknown: "open"}
 	if a != nil {
 		a.Guard = e.containsSecret
+		a.LabelGuard = e.LabelLeaks
+		a.Labeler = e.SessionLabel
 	}
 	return e
 }
@@ -416,6 +418,36 @@ func (e *Engine) Patterns() [][]byte {
 		}
 	}
 	return out
+}
+
+// SessionLabel returns the label a session was opened with ("" if unknown).
+func (e *Engine) SessionLabel(id string) string {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if s := e.sessions[id]; s != nil {
+		return s.Label
+	}
+	return ""
+}
+
+// LabelLeaks: the text contains a secret value (any masked form, whatever its length) or a fake token.
+func (e *Engine) LabelLeaks(text string) bool {
+	if e.containsSecret([]byte(text)) {
+		return true
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	for _, s := range e.secrets {
+		if s.Fake != "" && strings.Contains(text, s.Fake) {
+			return true
+		}
+		for _, pt := range s.Parts {
+			if pt.Fake != "" && strings.Contains(text, pt.Fake) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (e *Engine) containsSecret(line []byte) bool {
