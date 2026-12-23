@@ -10,8 +10,10 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/agentproto/consigne/internal/audit"
 )
@@ -50,6 +52,146 @@ func consoleHTTP(t *testing.T, sock string, method, path string) (int, map[strin
 		}
 	}
 	return resp.StatusCode, h, b
+}
+
+func TestConsoleSocketMode(t *testing.T) {
+	k := newCore(t)
+	sock := filepath.Join(t.TempDir(), "console.sock")
+	ln, err := k.ServeConsoleSocket(sock, os.Getuid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	st, err := os.Stat(sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Mode()&os.ModeSocket == 0 || st.Mode().Perm() != 0o666 {
+		t.Fatalf("console socket mode = %v, want socket 0666", st.Mode())
+	}
+}
+
+func TestConsoleSocketRefusesNonAllowedUID(t *testing.T) {
+	k := newCore(t)
+	uid := os.Getuid()
+	peerUID := uid + 1
+	pid := 4242
+	oldPeerCred := consolePeerCred
+	consolePeerCred = func(net.Conn) (int, int, bool) { return peerUID, pid, true }
+	defer func() { consolePeerCred = oldPeerCred }()
+
+	logBuf.Reset()
+	sock := filepath.Join(t.TempDir(), "console.sock")
+	ln, err := k.ServeConsoleSocket(sock, uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	code, _, body := consoleHTTP(t, sock, http.MethodGet, "/v1/console/status")
+	if code != http.StatusForbidden {
+		t.Fatalf("expected 403, got %d: %s", code, string(body))
+	}
+	if strings.Contains(string(body), "version") || strings.Contains(string(body), "locked") {
+		t.Fatalf("refused peer received route output: %s", string(body))
+	}
+	logged := logBuf.String()
+	if !strings.Contains(logged, "console-denied") || !strings.Contains(logged, "uid refused") {
+		t.Fatalf("uid refusal not logged: %s", logged)
+	}
+	if !strings.Contains(logged, "uid="+strconv.Itoa(peerUID)) || !strings.Contains(logged, "pid="+strconv.Itoa(pid)) {
+		t.Fatalf("refused peer not logged: %s", logged)
+	}
+}
+
+func TestConsoleSocketRefusesCredentialFailure(t *testing.T) {
+	k := newCore(t)
+	oldPeerCred := consolePeerCred
+	consolePeerCred = func(net.Conn) (int, int, bool) { return os.Getuid(), 1, false }
+	defer func() { consolePeerCred = oldPeerCred }()
+
+	logBuf.Reset()
+	sock := filepath.Join(t.TempDir(), "console.sock")
+	ln, err := k.ServeConsoleSocket(sock, os.Getuid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	code, _, body := consoleHTTP(t, sock, http.MethodGet, "/v1/console/status")
+	if code != http.StatusForbidden {
+		t.Fatalf("expected 403, got %d: %s", code, string(body))
+	}
+	if strings.Contains(string(body), "version") || strings.Contains(string(body), "locked") {
+		t.Fatalf("refused peer received route output: %s", string(body))
+	}
+	logged := logBuf.String()
+	if !strings.Contains(logged, "console-denied") || !strings.Contains(logged, "uid=? pid=?") {
+		t.Fatalf("credential failure not logged: %s", logged)
+	}
+}
+
+func TestConsoleSocketRefusalsAreCoalesced(t *testing.T) {
+	k := newCore(t)
+	oldPeerCred := consolePeerCred
+	consolePeerCred = func(net.Conn) (int, int, bool) { return os.Getuid() + 1, 7, true }
+	defer func() { consolePeerCred = oldPeerCred }()
+
+	logBuf.Reset()
+	sock := filepath.Join(t.TempDir(), "console.sock")
+	ln, err := k.ServeConsoleSocket(sock, os.Getuid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	for i := 0; i < 5; i++ {
+		if code, _, _ := consoleHTTP(t, sock, http.MethodGet, "/v1/console/status"); code != http.StatusForbidden {
+			t.Fatalf("expected 403, got %d", code)
+		}
+	}
+	if n := strings.Count(logBuf.String(), "console-denied"); n != 1 {
+		t.Fatalf("expected 1 coalesced refusal line, got %d: %s", n, logBuf.String())
+	}
+}
+
+func TestDenialLimiter(t *testing.T) {
+	d := newDenialLimiter(10*time.Second, 2)
+	t0 := time.Unix(1000, 0)
+	if ok, n := d.allow(1, t0); !ok || n != 0 {
+		t.Fatalf("first refusal must log, got %v %d", ok, n)
+	}
+	for i := 0; i < 3; i++ {
+		if ok, _ := d.allow(1, t0.Add(time.Second)); ok {
+			t.Fatal("refusal inside the window must be suppressed")
+		}
+	}
+	if ok, n := d.allow(2, t0); !ok || n != 0 {
+		t.Fatal("another UID has its own window")
+	}
+	if ok, _ := d.allow(3, t0.Add(time.Second)); ok {
+		t.Fatal("full table of active peers must not grow")
+	}
+	if ok, n := d.allow(1, t0.Add(11*time.Second)); !ok || n != 3 {
+		t.Fatalf("after the window expected a line with 3 suppressed, got %v %d", ok, n)
+	}
+	if ok, _ := d.allow(3, t0.Add(30*time.Second)); !ok {
+		t.Fatal("expired entries must be evicted to admit new peers")
+	}
+}
+
+func TestConsoleSocketRefusesLiveSocket(t *testing.T) {
+	k := newCore(t)
+	sock := filepath.Join(t.TempDir(), "console.sock")
+	ln, err := k.ServeConsoleSocket(sock, os.Getuid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	if ln2, err := k.ServeConsoleSocket(sock, os.Getuid()); err == nil {
+		ln2.Close()
+		t.Fatal("second listener must not steal a live socket")
+	}
+	if code, _, _ := consoleHTTP(t, sock, http.MethodGet, "/v1/console/status"); code != 200 {
+		t.Fatalf("first listener broken, code %d", code)
+	}
 }
 
 func TestConsoleSocketReadOnlyAndUID(t *testing.T) {

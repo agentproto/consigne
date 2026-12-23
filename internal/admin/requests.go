@@ -507,6 +507,7 @@ func (k *Core) publicRequests(mux *http.ServeMux) {
 			Methods      []string `json:"methods"`
 			PathPrefixes []string `json:"path_prefixes"`
 			Reason       string   `json:"reason"`
+			Client       string   `json:"client"` // accepted (the MCP server sends it) but ignored: the label is the peer's UID
 			Space        string   `json:"space"`
 			Label        string   `json:"label"`
 			TTL          string   `json:"ttl"`

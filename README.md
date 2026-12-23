@@ -28,6 +28,25 @@ Read-only by default (`GET/HEAD/OPTIONS`); writing requires `--allow-write`. The
 ## Checks
 `go test ./...` · `scripts/e2e.mjs <binary>` (production, end to end) · `scripts/memcheck.mjs <testadapter binary>` · `scripts/leakcheck.sh <testadapter binary> <attack-suite.mjs> <directory>`.
 
+## Release binaries and reproducible builds
+A version tag (`v*`) builds `consigne-darwin-arm64`, `consigne-linux-amd64` and `consigne-linux-arm64`, publishes them with `SHA256SUMS` as workflow artifacts and attaches them to the GitHub release. Builds use `CGO_ENABLED=0`, `-trimpath` and `-buildvcs=false`. CI verifies reproducibility by building each target twice in separate clean worktrees and comparing the bytes with `cmp`: the Linux binary and the darwin/arm64 cross-build on a Linux runner, and darwin/arm64 again on a `macos-latest` runner. CI does not compare the native macOS build with the Linux cross-build.
+
+Verify a downloaded binary from the directory containing the binary and `SHA256SUMS`:
+```
+# Linux
+sha256sum -c SHA256SUMS --ignore-missing consigne-linux-amd64
+# macOS
+grep ' consigne-darwin-arm64$' SHA256SUMS | shasum -a 256 -c -
+```
+Reproduce the build locally with the Go version from `go.mod`:
+```
+CGO_ENABLED=0 GOOS=darwin  GOARCH=arm64 go build -trimpath -buildvcs=false -o consigne-darwin-arm64  ./cmd/consigne
+CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -trimpath -buildvcs=false -o consigne-linux-amd64   ./cmd/consigne
+CGO_ENABLED=0 GOOS=linux   GOARCH=arm64 go build -trimpath -buildvcs=false -o consigne-linux-arm64   ./cmd/consigne
+sha256sum consigne-* && grep -E ' consigne-' SHA256SUMS
+```
+Released binaries are cross-compiled on Linux; to match one byte for byte, cross-compile on Linux with the same Go toolchain version.
+
 ## CLI, sealing, doctor, closed sessions
 - `consigne help`: all commands; unknown options are an error.
 - `run --`: session **closed by default** (hosts without a rule are refused, blind tunnels included); `--allow-host H` for exceptions, `--open` for the old behavior.
@@ -75,12 +94,12 @@ Isolated installation: the daemon runs under a dedicated user, the state is 0700
 - Proof: `scripts/e2e-agent.mjs BINARY` (30 checks: socket and directory permissions, filtered exec, refusal outside the allowlist and of free arguments, limited session, administration paths and `/v1/log` refused, "agent" log without session identifier).
 
 ## MCP server and access requests
-- `consigne mcp`: MCP (JSON-RPC 2.0, stdio); tools `secrets_list`, `secrets_profiles`, `secrets_status`, `secrets_audit_tail`, `secrets_request_access`, `secrets_request_status`. Never a value, fake token or passphrase; closed schemas; it only talks to `agent.sock` (minimal API, 0600).
+- `consigne mcp`: MCP (JSON-RPC 2.0, stdio); tools `secrets_list`, `secrets_profiles`, `secrets_status`, `secrets_audit_tail`, `secrets_request_access`, `secrets_request_status`. Never a value, fake token or passphrase; closed schemas; it only talks to an agent socket, never to `admin.sock`. **Lanes**: on the private `<state>/agent.sock` (0600) every tool works; on the public `agent.sock` of a system service (`<state>.pub/`, used when the private socket is absent **or fails the trust check**; a trust failure is also logged on stderr and reported in the tool error) only `secrets_list` (names and env vars), `secrets_status` (locked flag), `secrets_request_access` and `secrets_request_status` work. `secrets_audit_tail` and `secrets_profiles` answer a tool-level error `{"code":"lane_unavailable","lane":"public","tool":…}` (`isError: true`, no daemon call, no crash). The tool list and schemas are the same on both lanes.
 - `requests [--all] [--json]`, `approve ID`, `deny ID`: the human decides; `approve` extends the secret's rule (methods / path prefixes), logged.
 - Proof: `scripts/e2e-mcp.mjs BINARY`. Contract: AIP-19 v2 (`secrets/v2` manifest and `Broker` interface, package `@agentproto/secrets`).
 
 ## Console socket (read-only)
-- `serve --console-sock PATH --console-uid UID` exposes a separate Unix socket (0600) for a local read-only console.
+- `serve --console-sock PATH --console-uid UID` exposes a separate Unix socket (0666, allowed UID checked per connection) for a local read-only console. Put it in a dedicated directory such as `/var/db/consigne.console` (0711, owned by the service user).
 - Routes (allowlist): `/v1/console/secrets` (metadata, no value or fake token), `/v1/console/log` (filtered/paginated log + chain status), `/v1/console/status` (locked, version, passkeys, UI fingerprint).
 - The peer is identified (UID/PID); another UID or a route outside the list is refused and logged.
 - CLI: `consigne console list|log|status --console-sock PATH --json` (or `CONSIGNE_CONSOLE_SOCK`). No option accepts a secret value.
