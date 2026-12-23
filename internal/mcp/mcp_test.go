@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"regexp"
+	"sort"
 	"strings"
 	"testing"
 )
@@ -219,16 +220,41 @@ func TestEveryToolHasLanes(t *testing.T) {
 
 // Structure test: no tool schema may accept (or be named after) a secret value, passphrase, token or fake token.
 func TestSchemasAcceptNoValue(t *testing.T) {
+	// the exact allowed property set per tool: adding any property (whatever its name) must be a conscious change here
+	wantProps := map[string][]string{
+		"secrets_list": {}, "secrets_profiles": {}, "secrets_status": {},
+		"secrets_audit_tail":     {"n"},
+		"secrets_request_access": {"methods", "path_prefixes", "reason", "secret"},
+		"secrets_request_status": {"id"},
+	}
 	bad := regexp.MustCompile(`(?i)value|passphrase|password|token|fake|key|credential|secret_value|plaintext`)
 	for _, d := range toolDefs() {
 		if d.InputSchema["additionalProperties"] != false {
 			t.Errorf("%s: schema must be closed", d.Name)
 		}
 		props, _ := d.InputSchema["properties"].(map[string]any)
-		for k := range props {
+		var got []string
+		for k, v := range props {
+			got = append(got, k)
 			if bad.MatchString(k) {
 				t.Errorf("%s: property %q could carry a value", d.Name, k)
 			}
+			// no nested object, no free-form schema: only scalars and flat lists
+			pm, _ := v.(map[string]any)
+			switch pm["type"] {
+			case "string", "integer":
+			case "array":
+				it, _ := pm["items"].(map[string]any)
+				if it["type"] != "string" {
+					t.Errorf("%s.%s: array items must be strings: %v", d.Name, k, it)
+				}
+			default:
+				t.Errorf("%s.%s: unexpected schema type %v", d.Name, k, pm["type"])
+			}
+		}
+		sort.Strings(got)
+		if want := wantProps[d.Name]; strings.Join(got, ",") != strings.Join(want, ",") {
+			t.Errorf("%s: properties %v, expected exactly %v", d.Name, got, want)
 		}
 		if bad.MatchString(d.Name) {
 			t.Errorf("tool name %q suggests a value", d.Name)

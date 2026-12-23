@@ -7,6 +7,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/agentproto/consigne/internal/profiles"
 	"io"
@@ -35,6 +36,9 @@ const (
 
 // CodeLaneUnavailable: stable error code of a tool that has no right on the lane in use.
 const CodeLaneUnavailable = "lane_unavailable"
+
+// ErrSocketUntrusted: a backend error meaning an agent socket exists but failed the trust check (details on stderr).
+var ErrSocketUntrusted = errors.New("agent socket failed the trust check")
 
 // LaneBackend: optional Backend extension telling which lane the backend reaches.
 type LaneBackend interface {
@@ -389,6 +393,9 @@ func (s *Server) call(r rpcReq) any {
 // fwd calls the daemon's restricted API and wraps the response (wraps an array in {wrap: [...]}).
 func (s *Server) fwd(id json.RawMessage, method, path string, body []byte, wrap string) any {
 	st, resp, err := s.Backend.Do(method, path, body)
+	if errors.Is(err, ErrSocketUntrusted) {
+		return okResp(id, toolResult(map[string]any{"error": "broker unreachable: an agent socket exists but failed the trust check (owner or directory permissions); see the consigne mcp log on stderr"}, true))
+	}
 	if err != nil {
 		return okResp(id, toolResult(map[string]any{"error": "broker unreachable (is consigne serve running?)"}, true))
 	}

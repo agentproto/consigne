@@ -69,7 +69,7 @@ const adminRoutes = [['POST', '/v1/unlock'], ['POST', '/v1/lock'], ['POST', '/v1
 const codes = []; for (const [mth, p, b] of adminRoutes) codes.push((await sock(mth, p, b)).code);
 ok('agent socket: no administration route (unlock, lock, add, rm, seal-key, import, ca, request list/approval, sessions)', codes.every((c) => c === 403 || c === 404 || c === 405), codes.join());
 const adminSock = (method, p, body) => new Promise((res) => { const q = http.request({ socketPath: path.join(STATE, 'admin.sock'), path: p, method }, (r) => { let b = ''; r.on('data', (d) => (b += d)); r.on('end', () => res({ code: r.statusCode, body: b })); }); q.on('error', () => res({ code: 0 })); q.end(body); });
-ok('permissions : agent.sock en 0600', (fs.statSync(path.join(STATE, 'agent.sock')).mode & 0o777) === 0o600);
+ok('permissions: agent.sock is 0600', (fs.statSync(path.join(STATE, 'agent.sock')).mode & 0o777) === 0o600);
 
 // ---------- access requests ----------
 const PY_POST = `/usr/bin/curl -sS -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $GITHUB_TOKEN" ${ORIGIN}/repos/o/r/issues`;
