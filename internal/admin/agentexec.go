@@ -36,9 +36,9 @@ const agentExecOffReason = "agent-lane exec and fill are disabled (serve --agent
 
 // refuseAgentLane records an audit event (no value, no argument) and returns the refusal error. Only the secret
 // names are logged.
-func (k *Core) refuseAgentLane(op string, names []string) error {
+func (k *Core) refuseAgentLane(op string, names []string, peer, session string) error {
 	// Same cap as every other agent-lane refusal (30 per minute, then one summary line): a client cannot flood the log.
-	k.logAgent(true, audit.Event{Result: op + "-denied", Secret: cleanText(strings.Join(names, ","), 300), Reason: agentExecOffReason})
+	k.logAgent(true, audit.Event{Peer: peer, Session: session, Result: op + "-denied", Secret: cleanText(strings.Join(names, ","), 300), Reason: agentExecOffReason})
 	return errors.New(op + " refused: " + agentExecOffReason)
 }
 

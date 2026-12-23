@@ -541,3 +541,150 @@ func TestPublicRequestsPerUID(t *testing.T) {
 		t.Fatalf("closing by the owner: %d", r3.Code)
 	}
 }
+
+func TestAgentAuditCarriesLabelNeverValue(t *testing.T) {
+	k := newCore(t)
+	k.Listen = "127.0.0.1:1"
+	const val = "canaryvalue0123456789"
+	if _, err := k.AddOpts("svc/a/test", []byte(val), rule0, AddOpts{Env: "SVC_A"}); err != nil {
+		t.Fatal(err)
+	}
+	// a label made of the real value is replaced; a normal one is kept (and sanitized)
+	rr := agentDo(k, "POST", "/v1/run/session", `{"label":"job\n42","secrets":["svc/a/test"]}`)
+	if rr.Code != 200 {
+		t.Fatalf("%d %s", rr.Code, rr.Body)
+	}
+	var resp RunResp
+	json.Unmarshal(rr.Body.Bytes(), &resp)
+	if rr := agentDo(k, "DELETE", "/v1/run/session/"+resp.SessionID, ""); rr.Code != 200 {
+		t.Fatalf("%d", rr.Code)
+	}
+	fake := ""
+	for _, e := range resp.Env {
+		fake = e.Value
+	}
+	agentDo(k, "POST", "/v1/run/session", `{"label":"x `+val+` y","secrets":["svc/a/test"]}`)
+	if fake != "" {
+		agentDo(k, "POST", "/v1/run/session", `{"label":"`+fake+`","secrets":["svc/a/test"]}`)
+	}
+	log := logBuf.String()
+	if n := strings.Count(log, `"label":"job 42"`); n < 2 {
+		t.Fatalf("open and close lines should carry the label (%d): %s", n, log)
+	}
+	if strings.Contains(log, val) || (fake != "" && strings.Contains(log, fake)) {
+		t.Fatalf("value or fake token in the log: %s", log)
+	}
+}
+
+func agentDoSess(k *Core, method, path, body, sess string) *httptest.ResponseRecorder {
+	rr := httptest.NewRecorder()
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	if sess != "" {
+		req.Header.Set(laneSessionHeader, sess)
+	}
+	req = req.WithContext(context.WithValue(req.Context(), peerKey{}, Peer{UID: 501, PID: 1, OK: true}))
+	k.AgentHandler().ServeHTTP(rr, req)
+	return rr
+}
+
+// auditLines returns the audit lines recorded since mark, as maps.
+func auditLinesSince(t *testing.T, mark int) []map[string]any {
+	var out []map[string]any
+	for _, ln := range strings.Split(strings.TrimSpace(logBuf.String()), "\n")[mark:] {
+		var m map[string]any
+		if err := json.Unmarshal([]byte(ln), &m); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+func logLineCount() int { return len(strings.Split(strings.TrimSpace(logBuf.String()), "\n")) }
+
+func TestAgentLaneCallsCarrySessionLabel(t *testing.T) {
+	k := newCore(t)
+	k.Listen = "127.0.0.1:1"
+	if _, err := k.AddOpts("svc/a/test", []byte("0123456789abcdef"), rule0, AddOpts{Env: "SVC_A"}); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := k.agentSession(RunReq{Label: "job-7", Secrets: []string{"svc/a/test"}}, Peer{UID: 501, PID: 1, OK: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// a session whose opener had no identified peer is never attributed from a header
+	anon, err := k.agentSession(RunReq{Label: "anon", Secrets: []string{"svc/a/test"}}, Peer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	execBody := `{"secrets":["svc/a/test"],"argv":["rel"]}`
+	probe := func(sess string) []map[string]any {
+		mark := logLineCount()
+		agentDoSess(k, "POST", "/v1/exec", execBody, sess)
+		agentDoSess(k, "POST", "/v1/fill", `{"secret":"svc/a/test","cdp":"http://127.0.0.1:1","selector":"x"}`, sess)
+		agentDoSess(k, "GET", "/nope", "", sess)
+		agentDoSess(k, "POST", "/v1/secrets/x", "", sess)
+		return auditLinesSince(t, mark)
+	}
+	// with a valid session: every line of the calls carries the label and the (hashed) session
+	lines := probe(resp.SessionID)
+	if len(lines) < 4 {
+		t.Fatalf("expected lines: %v", lines)
+	}
+	for _, m := range lines {
+		if m["label"] != "job-7" || m["session"] == nil {
+			t.Fatalf("session-bound line without label/session: %v", m)
+		}
+		if strings.Contains(fmt.Sprint(m), resp.SessionID) {
+			t.Fatal("session id in clear")
+		}
+	}
+	// session-less, unknown id, or the label offered by the caller: explicitly no label and no session
+	for _, sess := range []string{"", "sess_unknown", "job-7", anon.SessionID} {
+		for _, m := range probe(sess) {
+			if _, has := m["label"]; has {
+				t.Fatalf("label on a session-less line (header %q): %v", sess, m)
+			}
+			if _, has := m["session"]; has {
+				t.Fatalf("session on a session-less line (header %q): %v", sess, m)
+			}
+		}
+	}
+	// a revoked session no longer attributes
+	agentDoSess(k, "DELETE", "/v1/run/session/"+resp.SessionID, "", "")
+	for _, m := range probe(resp.SessionID) {
+		if _, has := m["label"]; has {
+			t.Fatalf("label after revoke: %v", m)
+		}
+	}
+}
+
+// A value or fake token longer than the label bound must not leave a truncated prefix in the log; a short value
+// (4 to 7 bytes) present in the vault is caught too.
+func TestAgentLabelLeakCheckedBeforeTruncation(t *testing.T) {
+	k := newCore(t)
+	k.Listen = "127.0.0.1:1"
+	long := strings.Repeat("LongCanaryValue", 8) // 120 bytes
+	if _, err := k.AddOpts("svc/a/test", []byte(long), rule0, AddOpts{Env: "SVC_A"}); err != nil {
+		t.Fatal(err)
+	}
+	shortRule := rule0
+	shortRule.AllowShort = true
+	if _, err := k.AddOpts("svc/a/short", []byte("tiny42"), shortRule, AddOpts{Env: "SVC_B"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, lbl := range []string{long, "pad " + strings.Repeat("x", 70) + " " + long, "id-tiny42-x"} {
+		if _, err := k.agentSession(RunReq{Label: lbl, Secrets: []string{"svc/a/test"}}, Peer{UID: 501, PID: 1, OK: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	log := logBuf.String()
+	for _, bad := range []string{"LongCanary", "tiny42"} {
+		if strings.Contains(log, bad) {
+			t.Fatalf("%q in the log: %s", bad, log)
+		}
+	}
+	if strings.Count(log, `"label":"[redacted]"`) < 3 {
+		t.Fatalf("labels not redacted: %s", log)
+	}
+}
