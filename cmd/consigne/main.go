@@ -51,7 +51,7 @@ Getting started
            [--agent-sock-public [--agent-sock-dir DIR]]   agent.sock (0666, run/exec/fill routes only) in <state>.pub, a NEIGHBORING directory; the state stays 0700
            [--browser-sock PATH --browser-verify-key F --browser-uid UID]   signed browser access
            [--console-sock PATH --console-uid UID]   read-only console socket (metadata, log, status)
-           [--agent-allow-host H,…] [--agent-max-ttl 1h] [--agent-uid N,…] [--agent-require-scope]   tunnel hosts, maximum session duration, admitted users (set by the human)
+           [--agent-allow-host H,…] [--agent-max-ttl 1h] [--agent-uid N,…] [--agent-require-scope] [--agent-exec off|on]   tunnel hosts, maximum session duration, admitted users, agent-lane exec/fill (default off when an --agent-uid differs from the daemon's UID)
   doctor   [--state DIR] [--json]                  checks permissions, socket, vault, local authority, log, environment
 
 Secrets  (the value is read from standard input, no echo; never from arguments)
@@ -260,7 +260,7 @@ func main() {
 		fmt.Printf("Vault created in %s\n  local authority: %s\nNext:\n  consigne serve --state %s          (in another terminal)\n  consigne unlock --state %s\n  consigne add NAME --origin https://api.example.com --env NAME_API_KEY   (value on standard input)\n  consigne run --state %s -- your-command\n  consigne doctor --state %s\n",
 			p.dir(), filepath.Join(p.dir(), "ca.pem"), p.dir(), p.dir(), p.dir(), p.dir())
 	case "serve":
-		serve(parse(cmd, args, spec{strs: []string{"listen", "unknown", "auto-lock", "passphrase-file", "agent-sock-dir", "agent-allow-host", "agent-max-ttl", "agent-uid", "browser-sock", "browser-verify-key", "browser-uid", "console-sock", "console-uid"}, bools: []string{"agent-sock-public", "agent-require-scope"}}))
+		serve(parse(cmd, args, spec{strs: []string{"listen", "unknown", "auto-lock", "passphrase-file", "agent-sock-dir", "agent-allow-host", "agent-max-ttl", "agent-uid", "agent-exec", "browser-sock", "browser-verify-key", "browser-uid", "console-sock", "console-uid"}, bools: []string{"agent-sock-public", "agent-require-scope"}}))
 	case "profiles":
 		p := parse(cmd, args, spec{bools: []string{"json"}})
 		listProfiles(p.dir(), p.wantJSON())
@@ -428,6 +428,12 @@ func serve(p *parsed) {
 			core.AgentUIDs = append(core.AgentUIDs, n)
 		}
 	}
+	execOff, execWhy, err := agentExecMode(p.s["agent-exec"], os.Getuid(), core.AgentUIDs, agentDir != "")
+	if err != nil {
+		die(err)
+	}
+	core.AgentExecOff = execOff
+	fmt.Fprintf(os.Stderr, "consigne: agent-lane exec/fill %s (%s)\n", map[bool]string{true: "OFF", false: "ON"}[execOff], execWhy)
 	if al := p.s["auto-lock"]; al != "" {
 		d, err := time.ParseDuration(al)
 		if err != nil {
@@ -496,6 +502,23 @@ func serve(p *parsed) {
 	os.Remove(core.SockPath())
 	os.Remove(core.AgentSockPath())
 	os.Remove(filepath.Join(dir, "serve.json"))
+}
+
+// agentExecMode computes the effective serve --agent-exec mode (true = off) and the reason to print at startup.
+// flag is the raw option value ("", "on" or "off"); publicSocket is true when the 0666 public socket is enabled.
+func agentExecMode(flag string, daemonUID int, agentUIDs []int, publicSocket bool) (bool, string, error) {
+	switch flag {
+	case "off":
+		return true, "--agent-exec off", nil
+	case "on":
+		return false, "--agent-exec on", nil
+	case "":
+		if admin.DefaultAgentExecOff(daemonUID, agentUIDs, publicSocket) {
+			return true, "default: public socket without --agent-uid, or an --agent-uid differs from the daemon's UID", nil
+		}
+		return false, "default: single-user setup", nil
+	}
+	return false, "", errors.New("--agent-exec: off or on")
 }
 
 func serveBrowser(core *admin.Core, p *parsed) (net.Listener, error) {
