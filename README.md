@@ -125,7 +125,15 @@ Isolated installation: the daemon runs under a dedicated user, the state is 0700
 
 ## Console socket (read-only)
 - `serve --console-sock PATH --console-uid UID` exposes a separate Unix socket (0666, allowed UID checked per connection) for a local read-only console. Put it in a dedicated directory such as `/var/db/consigne.console` (0711, owned by the service user).
-- Routes (allowlist): `/v1/console/secrets` (metadata, no value or fake token), `/v1/console/log` (filtered/paginated log + chain status), `/v1/console/status` (locked, version, passkeys, UI fingerprint).
+- Routes (allowlist, all `GET`, never a value or fake token):
+  - `/v1/console/secrets` (metadata; `last_used` = last successful use: proxy allow, exec, fill; `last_attempt` = last event of any kind, including refusals and access requests), `/v1/console/spaces`.
+  - `/v1/console/log` (filtered/paginated log + chain status). A refusal about a known secret carries its `space`, so per-space history includes it.
+  - `/v1/console/status`: `locked`, `version`, `counts` (`secrets`, `spaces`, `pending_requests`, `active_sessions`, `active_grants`; absent while locked), UI fingerprint. There is no passkey support, so no `passkeys` field.
+  - `/v1/console/requests[?status=pending|approved|denied|all]` (default `pending`): `id`, `kind`, `space`, `secret` (name, secret requests), `requester` (attested `uid=N` when known), `reason`, `created`, `ttl` (requested grant lifetime), `status`, and for decided ones `decided` and `cooldown_until` (a denied space request blocks the same requester for that space until then). A pending request is the same record the agent lane dedupes and caps per UID. Requests do not expire, so there is no expiry field.
+  - `/v1/console/grants`: active grants (`id`, `space`, `label`, `peer_uid` or null, `created`, `expires`, `via`).
+  - `/v1/console/space?space=acme/prod`: policy, secret count, active grants and pending requests of one space.
+- While the vault is locked, `secrets`, `spaces`, `grants` and `space` answer `423` with `{"code":"vault_locked"}`, not an empty list.
+- Audit: accepted reads are coalesced only for `/v1/console/status` (the route a UI polls): the first read logs, later reads in the minute are counted and a summary line with the skipped count is written when the window closes or the daemon shuts down. Every other route logs each read; refusals are never coalesced this way.
 - The peer is identified (UID/PID); another UID or a route outside the list is refused and logged.
 - CLI: `consigne console list|log|status --console-sock PATH --json` (or `CONSIGNE_CONSOLE_SOCK`). No option accepts a secret value.
 - Details: `docs/console.md`.

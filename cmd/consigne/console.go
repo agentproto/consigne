@@ -82,9 +82,15 @@ func consoleCmd(args []string) {
 	switch sub {
 	case "status":
 		var st struct {
-			Locked   bool     `json:"locked"`
-			Version  string   `json:"version"`
-			Passkeys []string `json:"passkeys"`
+			Locked  bool   `json:"locked"`
+			Version string `json:"version"`
+			Counts  *struct {
+				Secrets         int `json:"secrets"`
+				Spaces          int `json:"spaces"`
+				PendingRequests int `json:"pending_requests"`
+				ActiveSessions  int `json:"active_sessions"`
+				ActiveGrants    int `json:"active_grants"`
+			} `json:"counts"`
 		}
 		if json.Unmarshal(b, &st) != nil {
 			fmt.Println(string(b))
@@ -94,7 +100,10 @@ func consoleCmd(args []string) {
 		if st.Locked {
 			state = "LOCKED"
 		}
-		fmt.Printf("vault: %s\nversion: %s\npasskeys: %d\n", state, st.Version, len(st.Passkeys))
+		fmt.Printf("vault: %s\nversion: %s\n", state, st.Version)
+		if c := st.Counts; c != nil {
+			fmt.Printf("secrets: %d\nspaces: %d\npending requests: %d\nactive sessions: %d\nactive grants: %d\n", c.Secrets, c.Spaces, c.PendingRequests, c.ActiveSessions, c.ActiveGrants)
+		}
 	case "list":
 		var items []map[string]any
 		if json.Unmarshal(b, &items) != nil {

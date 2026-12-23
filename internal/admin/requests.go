@@ -401,6 +401,9 @@ func (k *Core) agentMux(public bool) http.Handler {
 		out = k.agentSecrets(sp)
 		k.guarded(w, 200, out)
 	})
+	// NOTE: owner-UID only (this handler is not served on the public agent socket). The log may carry secret
+	// names and spaces beyond the caller's own (cross-space refusals, proxy allows); there is no space filter
+	// here. Add one before exposing this route to any other peer.
 	mux.HandleFunc("GET /v1/log", func(w http.ResponseWriter, r *http.Request) {
 		n := 20
 		if v := r.URL.Query().Get("n"); v != "" {

@@ -291,7 +291,20 @@ func (e *Engine) SessionOK(id string) bool {
 }
 
 func (e *Engine) SessionCount() int { e.mu.RLock(); defer e.mu.RUnlock(); return len(e.sessions) }
-func (e *Engine) SecretCount() int  { e.mu.RLock(); defer e.mu.RUnlock(); return len(e.secrets) }
+
+// ActiveSessionCount: sessions neither revoked nor expired.
+func (e *Engine) ActiveSessionCount() int {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	n := 0
+	for _, s := range e.sessions {
+		if !s.Revoked && time.Now().Before(s.Expires) {
+			n++
+		}
+	}
+	return n
+}
+func (e *Engine) SecretCount() int { e.mu.RLock(); defer e.mu.RUnlock(); return len(e.secrets) }
 
 // SessionID extracts the session: X-Broker-Session header, otherwise Proxy-Authorization Basic (name "session").
 func SessionID(h http.Header) string {

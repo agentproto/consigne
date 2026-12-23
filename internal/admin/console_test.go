@@ -210,14 +210,14 @@ func TestConsoleSocketReadOnlyAndUID(t *testing.T) {
 		t.Fatalf("status code=%d body=%s", code, string(body))
 	}
 	var st struct {
-		Locked   bool     `json:"locked"`
-		Version  string   `json:"version"`
-		Passkeys []string `json:"passkeys"`
+		Locked  bool           `json:"locked"`
+		Version string         `json:"version"`
+		Counts  *consoleCounts `json:"counts"`
 	}
 	if err := json.Unmarshal(body, &st); err != nil {
 		t.Fatalf("json: %v body=%s", err, string(body))
 	}
-	if st.Locked || st.Passkeys == nil || len(st.Passkeys) != 0 {
+	if st.Locked || st.Counts == nil || strings.Contains(string(body), "passkeys") {
 		t.Fatalf("unexpected status: %+v", st)
 	}
 

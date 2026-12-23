@@ -113,6 +113,11 @@ func newPlaceholder() string {
 
 func deny(status int, reason string) *Decision { return &Decision{Status: status, Reason: reason} }
 
+// denySecret: a refusal concerning one secret; the audit line keeps its name and space (never a value).
+func denySecret(s *model.Secret, status int, reason string) *Decision {
+	return &Decision{Status: status, Reason: reason, Secrets: []string{s.Name}, Space: model.SpaceOf(s.Name)}
+}
+
 // Evaluate decides on a request. It never touches the real value, except to validate it (CR/LF/NUL).
 func (e *Engine) Evaluate(r *Req) *Decision {
 	d := e.evaluate(r)
@@ -120,10 +125,16 @@ func (e *Engine) Evaluate(r *Req) *Decision {
 	if d.Allow {
 		ev.Result = "allow"
 	}
-	if d.Space != "" { // cross-space refusal: keep the targeted secret and space in the audit only
+	// NOTE: these lines carry secret names and spaces, possibly of spaces other than the session's (cross-space
+	// refusals). That is accepted: the audit log is readable only by the owner UID (admin socket, console socket,
+	// private agent socket); the public agent lane has no log route. Do not add a reader that is not owner-only
+	// without filtering by space first.
+	if d.Space != "" { // refusal about known secrets: keep the targeted secret and space in the audit only
 		ev.Secret = strings.Join(d.Secrets, ",")
 		ev.Space = d.Space
 		ev.SessionSpace = d.From
+	} else if d.Allow && len(d.Secrets) > 0 { // successful use: names only, never a value
+		ev.Secret = strings.Join(d.Secrets, ",")
 	}
 	e.audit(ev)
 	return d
@@ -208,36 +219,39 @@ func (e *Engine) evaluate(r *Req) *Decision {
 	for _, u := range used {
 		s := u.s
 		if u.undecl > 0 {
-			return deny(403, "fake token outside the declared location ("+s.Name+")")
+			return denySecret(s, 403, "fake token outside the declared location ("+s.Name+")")
 		}
 		max := s.Rule.MaxOccurrences
 		if max <= 0 {
 			max = 1
 		}
 		if s.Sign == "" && len(u.declared) > max {
-			return deny(403, "fake token repeated ("+s.Name+")")
+			return denySecret(s, 403, "fake token repeated ("+s.Name+")")
 		}
 		if u.gate != "" {
 			return &Decision{Status: 403, Reason: u.gate + " (" + s.Name + ")", Secrets: []string{s.Name}, Space: model.SpaceOf(s.Name)}
 		}
 		if !originAllowed(s, r.Authority) {
-			return deny(403, "secret not allowed for this host ("+s.Name+")")
+			return denySecret(s, 403, "secret not allowed for this host ("+s.Name+")")
 		}
 		if e.HostOK != nil && !e.HostOK(s.Name, r.Authority) {
 			return &Decision{Status: 403, Reason: "host not in the allowed hosts of the space (" + s.Name + ")", Secrets: []string{s.Name}, Space: model.SpaceOf(s.Name)}
 		}
 		if len(s.Rule.Methods) > 0 && !contains(s.Rule.Methods, r.Method) {
-			return deny(403, "method not allowed for this secret ("+s.Name+")")
+			return denySecret(s, 403, "method not allowed for this secret ("+s.Name+")")
 		}
 		if len(s.Rule.PathPrefixes) > 0 && !hasPrefixAny(strings.SplitN(decoded, "?", 2)[0], s.Rule.PathPrefixes) {
-			return deny(403, "path not allowed for this secret ("+s.Name+")")
+			return denySecret(s, 403, "path not allowed for this secret ("+s.Name+")")
 		}
 		if v := s.Value.Bytes(); bytes.ContainsAny(v, "\r\n\x00") {
-			return deny(500, "invalid secret value ("+s.Name+")")
+			return denySecret(s, 500, "invalid secret value ("+s.Name+")")
 		}
 		if s.Sign != "" {
 			injs, d := e.resign(s, r, h)
 			if d != nil {
+				if d.Space == "" {
+					d.Secrets, d.Space = []string{s.Name}, model.SpaceOf(s.Name)
+				}
 				return d
 			}
 			inj = append(inj, injs...)
