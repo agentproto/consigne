@@ -270,7 +270,10 @@ func toolDefs() []tool {
 				"methods":       map[string]any{"type": "array", "items": map[string]any{"type": "string", "enum": []string{"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"}}, "description": "additional HTTP methods"},
 				"path_prefixes": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "additional path prefixes (start with /)"},
 				"reason":        map[string]any{"type": "string", "maxLength": 500, "description": "why, for the human who decides"},
-			}, "secret", "reason"),
+				"space":         map[string]any{"type": "string", "description": "instead of secret: ask for a time-limited grant of a whole approval space (project/env); requires label"},
+				"label":         map[string]any{"type": "string", "maxLength": 64, "description": "with space: the label your session will use (the grant is bound to it)"},
+				"ttl":           map[string]any{"type": "string", "description": "with space: requested duration, e.g. 30m or 1h (8h at most)"},
+			}, "reason"),
 			map[string]any{"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}},
 		{"secrets_request_status", "Track a request", "Status (pending, approved, denied) of a request made with secrets_request_access.", obj(map[string]any{"id": map[string]any{"type": "string"}}, "id"), ro},
 	}
@@ -391,6 +394,14 @@ func (s *Server) call(r rpcReq) any {
 		return s.fwd(r.ID, "GET", "/v1/requests/"+id, nil, "")
 	case "secrets_request_access":
 		in := map[string]any{"secret": text("secret"), "reason": text("reason")}
+		if sp := text("space"); sp != "" {
+			if text("secret") != "" {
+				return errResp(r.ID, -32602, "space and secret exclude each other")
+			}
+			in = map[string]any{"space": sp, "label": text("label"), "ttl": text("ttl"), "reason": text("reason")}
+		} else if text("secret") == "" {
+			return errResp(r.ID, -32602, "secret or space required")
+		}
 		for _, k := range []string{"methods", "path_prefixes"} {
 			if raw, ok := args[k]; ok {
 				var l []string
@@ -403,7 +414,7 @@ func (s *Server) call(r rpcReq) any {
 		s.mu.Lock()
 		in["client"] = s.client
 		s.mu.Unlock()
-		if g := Guard(text("reason") + " " + text("secret")); strings.Contains(g, "[REDACTED]") {
+		if g := Guard(text("reason") + " " + text("secret") + " " + text("space") + " " + text("label")); strings.Contains(g, "[REDACTED]") {
 			return okResp(r.ID, toolResult(map[string]any{"error": "refused: the request contains what looks like a secret value; never transmit a value"}, true))
 		}
 		b, _ := json.Marshal(in)

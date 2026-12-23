@@ -52,7 +52,7 @@ Getting started
            [--browser-sock PATH --browser-verify-key F --browser-uid UID]   signed browser access
            [--console-sock PATH --console-uid UID]   read-only console socket (metadata, log, status)
            [--backup-dir DIR [--backup-keep N]]   encrypted backup of the state in DIR (0700) after each vault write (debounced) and once a day (vault v2); keeps the newest 30 (0 = all)
-           [--agent-allow-host H,…] [--agent-max-ttl 1h] [--agent-uid N,…] [--agent-require-scope]   tunnel hosts, maximum session duration, admitted users (set by the human)
+           [--agent-allow-host H,…] [--agent-max-ttl 1h] [--agent-uid N,…] [--agent-require-scope] [--agent-exec off|on]   tunnel hosts, maximum session duration, admitted users, agent-lane exec/fill (default off when an --agent-uid differs from the daemon's UID)
   doctor   [--state DIR] [--json]                  checks permissions, socket, vault, local authority, log, environment
 
 Vault format v2: per-space keys, key slots, recovery key, backups  (nothing takes a passphrase or key as an argument)
@@ -82,12 +82,16 @@ Secrets  (the value is read from standard input, no echo; never from arguments)
   add ... --allow-short                            allows a value shorter than 8 bytes (explicit per secret, visible in list, logged)
   add/update ... --exec-allow CMD[:ARGS|:ARGS {SECRET}] [--exec-pin] [--exec-argv] --fill-allow-host H… [--fill-field-types T…] [--fill-cdp URL | --fill-cdp-any]
                                                    exec and fill guardrails (see below); an update that WIDENS the rule requires --widen (logged)
-  rotate   NAME                                     new value on standard input; rule and variable unchanged
+  rotate   NAME                                     new value on standard input; rule and variable unchanged (the only way to replace a value: add refuses an existing NAME)
   rename   OLD NEW                                  same value, rule and fake token; refuses if NEW exists; logged
   Names follow project/env/[service/]NAME (acme/prod/api/STRIPE_KEY): project, env and service in [a-z0-9_-], NAME in
   [A-Za-z0-9_.@+-]; 128 characters at most. The space of a secret is project/env. Old flat names (one or two segments)
   stay valid and belong to the "legacy" space. Relay: /relay/acme~prod~api~stripe_key/…
-  spaces   [--json]                                 lists the spaces with their number of secrets
+  spaces   [--json]                                 lists the spaces with their number of secrets and policy
+  space set S [--policy open|approval|deny] [--allowed-host H…] [--clear-allowed-hosts]    per-space policy (default open) and allowed hosts
+  space show S [--json]                             policy, allowed hosts, secrets and active grants of a space
+  grant S --label L [--ttl 1h] [--uid N]            time-limited grant of the approval space S to sessions labelled L and run by user N (without --uid: the first session under L binds its user; 8h at most; lost on lock)
+  grants [--json] | revoke-grant ID | revoke-grant --space S [--label L]     active grants / revocation (cuts open sessions)
   list     --space S [--json]                       only the secrets of space S (repeatable)
 
 User provider profiles  (<state>/profiles.d/NAME.json, 0600; override the built-in catalog entry of the same name)
@@ -119,6 +123,7 @@ Agent path (other system user, without administration power)
 MCP agents and access requests
   mcp      [--state DIR]                           MCP server (stdio): secrets_list, secrets_profiles, secrets_status, secrets_audit_tail,
                                                    secrets_request_access, secrets_request_status. No value, no write. Public lane: lane_unavailable for audit_tail, profiles.
+  request-access --space S --label L --reason TEXT [--ttl 1h] [--agent]   asks for a grant of a whole space (also through agent.sock)
   requests [--all] [--json]                        agents' access requests (pending by default)
   approve ID [--note T] | deny ID [--note T]       human decision (extends the secret's rule / refuses)
 
@@ -271,7 +276,7 @@ func main() {
 		fmt.Printf("Vault created in %s\n  local authority: %s\nNext:\n  consigne serve --state %s          (in another terminal)\n  consigne unlock --state %s\n  consigne add NAME --origin https://api.example.com --env NAME_API_KEY   (value on standard input)\n  consigne run --state %s -- your-command\n  consigne doctor --state %s\n",
 			p.dir(), filepath.Join(p.dir(), "ca.pem"), p.dir(), p.dir(), p.dir(), p.dir())
 	case "serve":
-		serve(parse(cmd, args, spec{strs: []string{"listen", "unknown", "auto-lock", "passphrase-file", "agent-sock-dir", "agent-allow-host", "agent-max-ttl", "agent-uid", "browser-sock", "browser-verify-key", "browser-uid", "console-sock", "console-uid", "backup-dir", "backup-keep"}, bools: []string{"agent-sock-public", "agent-require-scope"}}))
+		serve(parse(cmd, args, spec{strs: []string{"listen", "unknown", "auto-lock", "passphrase-file", "agent-sock-dir", "agent-allow-host", "agent-max-ttl", "agent-uid", "agent-exec", "browser-sock", "browser-verify-key", "browser-uid", "console-sock", "console-uid", "backup-dir", "backup-keep"}, bools: []string{"agent-sock-public", "agent-require-scope"}}))
 	case "migrate-v2":
 		migrateV2Cmd(args)
 	case "passphrase":
@@ -302,7 +307,7 @@ func main() {
 		if err := srv.Serve(os.Stdin, os.Stdout); err != nil {
 			die(err)
 		}
-	case "status", "list", "spaces", "lock", "unlock", "log", "verify-log", "rm", "add", "import", "update", "rotate", "rename", "exec", "fill", "seal-key", "requests", "approve", "deny":
+	case "status", "list", "spaces", "lock", "unlock", "log", "verify-log", "rm", "add", "import", "update", "rotate", "rename", "exec", "fill", "seal-key", "requests", "approve", "deny", "space", "grant", "grants", "revoke-grant", "request-access":
 		client(cmd, args)
 	case "console":
 		consoleCmd(args)
@@ -458,6 +463,12 @@ func serve(p *parsed) {
 			core.AgentUIDs = append(core.AgentUIDs, n)
 		}
 	}
+	execOff, execWhy, err := agentExecMode(p.s["agent-exec"], os.Getuid(), core.AgentUIDs, agentDir != "")
+	if err != nil {
+		die(err)
+	}
+	core.AgentExecOff = execOff
+	fmt.Fprintf(os.Stderr, "consigne: agent-lane exec/fill %s (%s)\n", map[bool]string{true: "OFF", false: "ON"}[execOff], execWhy)
 	if al := p.s["auto-lock"]; al != "" {
 		d, err := time.ParseDuration(al)
 		if err != nil {
@@ -550,6 +561,23 @@ func serve(p *parsed) {
 	os.Remove(core.SockPath())
 	os.Remove(core.AgentSockPath())
 	os.Remove(filepath.Join(dir, "serve.json"))
+}
+
+// agentExecMode computes the effective serve --agent-exec mode (true = off) and the reason to print at startup.
+// flag is the raw option value ("", "on" or "off"); publicSocket is true when the 0666 public socket is enabled.
+func agentExecMode(flag string, daemonUID int, agentUIDs []int, publicSocket bool) (bool, string, error) {
+	switch flag {
+	case "off":
+		return true, "--agent-exec off", nil
+	case "on":
+		return false, "--agent-exec on", nil
+	case "":
+		if admin.DefaultAgentExecOff(daemonUID, agentUIDs, publicSocket) {
+			return true, "default: public socket without --agent-uid, or an --agent-uid differs from the daemon's UID", nil
+		}
+		return false, "default: single-user setup", nil
+	}
+	return false, "", errors.New("--agent-exec: off or on")
 }
 
 func serveBrowser(core *admin.Core, p *parsed) (net.Listener, error) {
@@ -707,7 +735,7 @@ func pickTransport(p *parsed, cmd string) {
 		return
 	}
 	dir := p.dir()
-	want := p.b["agent"] || os.Getenv("CONSIGNE_AGENT_SOCK") != ""
+	want := p.b["agent"] || cmd == "request-access" || os.Getenv("CONSIGNE_AGENT_SOCK") != "" // requests are made on the agent lane
 	if !want {
 		c, err := net.DialTimeout("unix", filepath.Join(dir, "admin.sock"), 2*time.Second)
 		if err == nil {
@@ -723,8 +751,8 @@ func pickTransport(p *parsed, cmd string) {
 	if !want {
 		return
 	}
-	if cmd != "run" && cmd != "exec" && cmd != "fill" {
-		die(fmt.Errorf("%s: administration command, unavailable through agent.sock (the agent path only allows run, exec and fill)", cmd))
+	if cmd != "run" && cmd != "exec" && cmd != "fill" && cmd != "request-access" {
+		die(fmt.Errorf("%s: administration command, unavailable through agent.sock (the agent path only allows run, exec, fill and request-access)", cmd))
 	}
 	agentMode, agentSockPath = true, agentSockFor(dir)
 	if os.Getenv("CONSIGNE_AGENT_SOCK") == "" {
@@ -1018,6 +1046,14 @@ func client(cmd string, args []string) {
 		p = parse(cmd, args, spec{bools: []string{"all", "json"}, strs: []string{"status"}})
 	case "approve", "deny":
 		p = parse(cmd, args, spec{strs: []string{"note"}, bools: []string{"json"}})
+	case "space":
+		p = parse(cmd, args, spec{strs: []string{"policy"}, multis: []string{"allowed-host"}, bools: []string{"clear-allowed-hosts", "json"}})
+	case "grant":
+		p = parse(cmd, args, spec{strs: []string{"label", "ttl", "uid"}, bools: []string{"json"}})
+	case "revoke-grant":
+		p = parse(cmd, args, spec{strs: []string{"space", "label"}, bools: []string{"json"}})
+	case "request-access":
+		p = parse(cmd, args, spec{strs: []string{"space", "label", "reason", "ttl"}, bools: []string{"json"}})
 	default:
 		p = parse(cmd, args, spec{bools: []string{"json", "system"}})
 	}
@@ -1120,11 +1156,12 @@ func client(cmd string, args []string) {
 		var sp []struct {
 			Space   string `json:"space"`
 			Secrets int    `json:"secrets"`
+			Policy  string `json:"policy"`
 		}
 		json.Unmarshal(b, &sp)
-		rows := [][]string{{"SPACE", "SECRETS"}}
+		rows := [][]string{{"SPACE", "SECRETS", "POLICY"}}
 		for _, x := range sp {
-			rows = append(rows, []string{x.Space, strconv.Itoa(x.Secrets)})
+			rows = append(rows, []string{x.Space, strconv.Itoa(x.Secrets), x.Policy})
 		}
 		table(rows)
 	case "requests":
@@ -1143,8 +1180,8 @@ func client(cmd string, args []string) {
 			return
 		}
 		var rs []struct {
-			ID, Secret, Reason, Status, Created, Client string
-			Methods, PathPrefixes                       []string `json:"-"`
+			ID, Secret, Space, Label, TTL, Reason, Status, Created, Client string
+			Methods, PathPrefixes                                          []string `json:"-"`
 		}
 		json.Unmarshal(b, &rs)
 		var full []map[string]any
@@ -1153,7 +1190,7 @@ func client(cmd string, args []string) {
 			fmt.Println("no request", map[string]string{"pending": "pending", "all": ""}[st])
 			return
 		}
-		rows := [][]string{{"ID", "SECRET", "REQUEST", "STATUS", "REASON (agent text, untrusted)"}}
+		rows := [][]string{{"ID", "SECRET/SPACE", "REQUEST", "STATUS", "REASON (agent text, untrusted)"}}
 		for i, r := range rs {
 			var what []string
 			for _, k := range []string{"methods", "path_prefixes"} {
@@ -1167,7 +1204,11 @@ func client(cmd string, args []string) {
 			if len([]rune(reason)) > 70 {
 				reason = string([]rune(reason)[:70]) + "…"
 			}
-			rows = append(rows, []string{r.ID, r.Secret, "+" + strings.Join(what, " +"), r.Status, reason})
+			target, want := r.Secret, "+"+strings.Join(what, " +")
+			if r.Space != "" {
+				target, want = r.Space+" (space)", "grant for label "+strconv.Quote(r.Label)+", "+r.TTL
+			}
+			rows = append(rows, []string{r.ID, target, want, r.Status, reason})
 		}
 		table(rows)
 		fmt.Println("\nconsigne approve ID  |  consigne deny ID")
@@ -1183,8 +1224,97 @@ func client(cmd string, args []string) {
 			fmt.Print(string(b))
 			return
 		}
-		verb := map[string]string{"approve": "approved: the secret's rule is extended", "deny": "refused"}[cmd]
+		verb := map[string]string{"approve": "approved: the secret's rule is extended, or the space grant issued", "deny": "refused"}[cmd]
 		fmt.Printf("request %s %s\n", p.pos[0], verb)
+	case "space":
+		spaceCmd(p, dir)
+	case "grant":
+		if len(p.pos) != 1 || p.s["label"] == "" {
+			die(errors.New("grant S --label L [--ttl 1h]"))
+		}
+		ttl := p.s["ttl"]
+		if ttl == "" {
+			ttl = "1h"
+		}
+		gb := map[string]any{"space": p.pos[0], "label": p.s["label"], "ttl": ttl}
+		if u := p.s["uid"]; u != "" {
+			n, err := strconv.Atoi(u)
+			if err != nil || n < 0 {
+				die(errors.New("--uid: numeric user ID"))
+			}
+			gb["uid"] = n
+		}
+		body, _ := json.Marshal(gb)
+		c, b := call(dir, "POST", "/v1/grants", map[string]string{"Content-Type": "application/json"}, body)
+		if c != 200 {
+			apiErr(c, b)
+		}
+		if p.wantJSON() {
+			fmt.Print(string(b))
+			return
+		}
+		var g struct{ ID, Space, Label, Expires string }
+		json.Unmarshal(b, &g)
+		fmt.Printf("grant %s: space %s, label %q, until %s\n", g.ID, g.Space, g.Label, g.Expires)
+	case "grants":
+		c, b := call(dir, "GET", "/v1/grants", nil, nil)
+		if c != 200 {
+			apiErr(c, b)
+		}
+		if p.wantJSON() {
+			fmt.Print(string(b))
+			return
+		}
+		var gs []struct{ ID, Space, Label, Expires, Via string }
+		json.Unmarshal(b, &gs)
+		if len(gs) == 0 {
+			fmt.Println("no active grant")
+			return
+		}
+		rows := [][]string{{"ID", "SPACE", "LABEL", "EXPIRES", "VIA"}}
+		for _, g := range gs {
+			rows = append(rows, []string{g.ID, g.Space, g.Label, g.Expires, g.Via})
+		}
+		table(rows)
+	case "revoke-grant":
+		body := map[string]string{"space": p.s["space"], "label": p.s["label"]}
+		if len(p.pos) == 1 {
+			body["id"] = p.pos[0]
+		} else if len(p.pos) > 1 || p.s["space"] == "" {
+			die(errors.New("revoke-grant ID  |  revoke-grant --space S [--label L]"))
+		}
+		raw, _ := json.Marshal(body)
+		c, b := call(dir, "POST", "/v1/grants/revoke", map[string]string{"Content-Type": "application/json"}, raw)
+		if c != 200 {
+			apiErr(c, b)
+		}
+		if p.wantJSON() {
+			fmt.Print(string(b))
+			return
+		}
+		var r struct{ Revoked int }
+		json.Unmarshal(b, &r)
+		fmt.Printf("%d grant(s) revoked: sessions already open lose access at their next request\n", r.Revoked)
+	case "request-access":
+		if p.s["space"] == "" || p.s["label"] == "" || p.s["reason"] == "" {
+			die(errors.New("request-access --space S --label L --reason TEXT [--ttl 1h]   (L: the label your session will use)"))
+		}
+		in := map[string]string{"space": p.s["space"], "label": p.s["label"], "reason": p.s["reason"], "ttl": p.s["ttl"], "client": "cli"}
+		if agentMode { // the public socket refuses unknown fields; the peer is recorded by the daemon
+			delete(in, "client")
+		}
+		raw, _ := json.Marshal(in)
+		c, b := call(dir, "POST", "/v1/requests", map[string]string{"Content-Type": "application/json"}, raw)
+		if c != 200 {
+			apiErr(c, b)
+		}
+		if p.wantJSON() {
+			fmt.Print(string(b))
+			return
+		}
+		var r struct{ ID, Space, Label, TTL string }
+		json.Unmarshal(b, &r)
+		fmt.Printf("request %s pending: grant of %s for label %q during %s; the user decides with: consigne approve %s\n", r.ID, r.Space, r.Label, r.TTL, r.ID)
 	case "lock":
 		c, b := call(dir, "POST", "/v1/lock", nil, nil)
 		if c != 200 {
@@ -1510,5 +1640,55 @@ func run(p *parsed) {
 			os.RemoveAll(filepath.Dir(bundle)) // os.Exit does not run defers; temporary directory created above
 		}
 		os.Exit(ee.ExitCode())
+	}
+}
+
+// spaceCmd: space set|show.
+func spaceCmd(p *parsed, dir string) {
+	if len(p.pos) != 2 || (p.pos[0] != "set" && p.pos[0] != "show") {
+		die(errors.New("space set S [--policy open|approval|deny] [--allowed-host H…] [--clear-allowed-hosts]  |  space show S"))
+	}
+	name := url.QueryEscape(p.pos[1])
+	var c int
+	var b []byte
+	if p.pos[0] == "show" {
+		c, b = call(dir, "GET", "/v1/space?name="+name, nil, nil)
+	} else {
+		in := map[string]any{}
+		if v, ok := p.s["policy"]; ok {
+			in["policy"] = v
+		}
+		if hs := p.m["allowed-host"]; len(hs) > 0 {
+			if p.b["clear-allowed-hosts"] {
+				die(errors.New("--allowed-host and --clear-allowed-hosts exclude each other"))
+			}
+			in["allowed_hosts"] = hs
+		} else if p.b["clear-allowed-hosts"] {
+			in["allowed_hosts"] = []string{}
+		}
+		raw, _ := json.Marshal(in)
+		c, b = call(dir, "PUT", "/v1/space?name="+name, map[string]string{"Content-Type": "application/json"}, raw)
+	}
+	if c != 200 {
+		apiErr(c, b)
+	}
+	if p.wantJSON() {
+		fmt.Print(string(b))
+		return
+	}
+	var v struct {
+		Space        string
+		Policy       string
+		AllowedHosts []string `json:"allowed_hosts"`
+		Secrets      int
+		Grants       []struct{ ID, Label, Expires string }
+	}
+	json.Unmarshal(b, &v)
+	fmt.Printf("space         : %s\npolicy        : %s\nallowed hosts : %s\nsecrets       : %d\n", v.Space, v.Policy, orDash(strings.Join(v.AllowedHosts, ", ")), v.Secrets)
+	for _, g := range v.Grants {
+		fmt.Printf("grant         : %s label %q until %s\n", g.ID, g.Label, g.Expires)
+	}
+	if len(v.Grants) == 0 {
+		fmt.Println("grants        : -")
 	}
 }

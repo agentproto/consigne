@@ -47,6 +47,7 @@ type Core struct {
 	// AutoLock: duration after which the vault locks itself again (0 = never).
 	AutoLock time.Duration
 	rs       reqStore
+	sp       spaceState
 	as       agentState
 	// AgentSockDir: if non-empty, agent.sock is created in this directory (0711 by default under the state), with mode 0666, so
 	// that another system user can reach it; nothing else is placed there. Empty = <state>/agent.sock with mode 0600.
@@ -66,6 +67,9 @@ type Core struct {
 	BackupDaily    time.Duration
 	BackupKeep     int // newest backups kept (0 = all)
 	bk             backupState
+	// AgentExecOff: set by the human (serve --agent-exec off). exec and fill received on the agent lane (private and
+	// public sockets) are refused and logged; the admin socket is unaffected. Zero value = open.
+	AgentExecOff bool
 }
 
 // AgentSockPath: the PRIVATE agent socket (MCP): <state>/agent.sock, 0600, in the 0700 state directory.
@@ -350,6 +354,13 @@ func (k *Core) Unlock(pass []byte) error {
 		sort.Strings(c.Damaged)
 		k.E.Audit.Record(audit.Event{Result: "vault-space-damaged", Reason: "section failed authentication: " + cleanText(strings.Join(c.Damaged, ", "), 400)})
 	}
+	k.setSpaceSnapshotLocked()
+	k.installSpaceHooks()
+	if !k.AgentExecOff && k.approvalPresentLocked() {
+		k.lockLocked()
+		k.E.Audit.Record(audit.Event{Result: "unlock-refused", Reason: approvalWithExecOn})
+		return errors.New("unlock refused: the vault holds rules that require approval, but " + approvalWithExecOn)
+	}
 	if k.c.SealKey == nil { // vault created before sealing: add the key
 		sk, err := newSealKeyDER()
 		if err == nil {
@@ -466,7 +477,8 @@ func (k *Core) lockLocked() {
 	k.as.mu.Lock()
 	k.as.sessions = nil // locking also revokes the agent path sessions
 	k.as.mu.Unlock()
-	k.E.Lock() // wipes values, patterns and CA from memory (audited)
+	k.dropGrantsLocked() // grants never outlive the unlocked vault
+	k.E.Lock()           // wipes values, patterns and CA from memory (audited)
 	if k.c != nil {
 		k.c.Wipe()
 		k.c = nil
@@ -510,7 +522,7 @@ func checkNewName(name string) error {
 	return model.CheckNewName(name)
 }
 
-// Add adds or replaces a simple secret. value is wiped by the caller.
+// Add adds a new simple secret; an existing name is refused (use Rotate to replace a value). value is wiped by the caller.
 func (k *Core) Add(name string, value []byte, rule model.Rule, env string) (string, error) {
 	m, err := k.AddOpts(name, value, rule, AddOpts{Env: env})
 	return m.Fake, err
@@ -563,7 +575,7 @@ func checkValue(value []byte, allowShort bool) error {
 	return nil
 }
 
-// AddOpts adds or replaces a secret, simple or composite (signing profile: value "part1:part2[:part3]").
+// AddOpts adds a new secret, never replaces one (Rotate is the only replace path), simple or composite (signing profile: value "part1:part2[:part3]").
 func (k *Core) AddOpts(name string, value []byte, rule model.Rule, o AddOpts) (model.SecretMeta, error) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
@@ -577,6 +589,10 @@ func (k *Core) AddOpts(name string, value []byte, rule model.Rule, o AddOpts) (m
 	if err := checkValue(value, rule.AllowShort); err != nil {
 		return none, err
 	}
+	if k.secretExistsLocked(name) {
+		k.E.Audit.Record(audit.Event{Result: "admin", Secret: name, Reason: "add refused: name already exists (use rotate)"})
+		return none, errSecretExists
+	}
 	var prof *profiles.Profile
 	if o.Profile != "" {
 		p, ok := profiles.GetIn(k.Dir, o.Profile)
@@ -586,6 +602,18 @@ func (k *Core) AddOpts(name string, value []byte, rule model.Rule, o AddOpts) (m
 		prof = &p
 	}
 	return k.putLocked(name, value, rule, o, prof, "secret added")
+}
+
+var errSecretExists = errors.New("secret already exists: add never replaces a value; use rotate NAME to replace it")
+
+// secretExistsLocked: a secret (simple or composite) already uses this name (k.mu held).
+func (k *Core) secretExistsLocked(name string) bool {
+	for _, m := range k.c.Meta.Secrets {
+		if m.Name == name {
+			return true
+		}
+	}
+	return k.c.Values[name] != nil
 }
 
 // putLocked: creates or replaces the secret (k.mu held, vault unlocked, name and value already checked).
@@ -600,6 +628,9 @@ func (k *Core) putLocked(name string, value []byte, rule model.Rule, o AddOpts, 
 	}
 	signed := prof != nil && prof.Sign != ""
 	if err := checkRule(rule, signed); err != nil {
+		return none, err
+	}
+	if err := k.checkApprovalWriteLocked(name, rule); err != nil {
 		return none, err
 	}
 	if rule.MaxOccurrences == 0 {
@@ -848,6 +879,9 @@ func (k *Core) UpdateRule(name string, rule model.Rule, widen bool) (model.Secre
 		if err := checkRule(rule, m.Sign != ""); err != nil {
 			return none, err
 		}
+		if err := k.checkApprovalWriteLocked(name, rule); err != nil {
+			return none, err
+		}
 		if rule.MaxOccurrences == 0 {
 			rule.MaxOccurrences = 1
 		}
@@ -1082,6 +1116,7 @@ func (k *Core) ListSpaces(spaces []string) []model.SecretMeta {
 type SpaceInfo struct {
 	Space   string `json:"space"`
 	Secrets int    `json:"secrets"`
+	Policy  string `json:"policy"` // open | approval | deny
 }
 
 // Spaces lists the spaces that hold at least one secret, sorted.
@@ -1092,7 +1127,7 @@ func (k *Core) Spaces() []SpaceInfo {
 	}
 	out := []SpaceInfo{}
 	for sp, n := range cnt {
-		out = append(out, SpaceInfo{sp, n})
+		out = append(out, SpaceInfo{sp, n, k.settingsOf(sp).EffectivePolicy()})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Space < out[j].Space })
 	return out
@@ -1199,6 +1234,7 @@ func (k *Core) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/spaces", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, k.Spaces())
 	})
+	k.registerSpacePolicy(mux)
 	mux.HandleFunc("PUT /v1/secrets/{name}/rule", func(w http.ResponseWriter, r *http.Request) {
 		var rule model.Rule
 		raw, _ := base64.StdEncoding.DecodeString(r.Header.Get("X-Rule"))
