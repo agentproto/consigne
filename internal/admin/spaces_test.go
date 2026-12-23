@@ -1,16 +1,20 @@
 package admin
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/agentproto/consigne/internal/engine"
 	"github.com/agentproto/consigne/internal/model"
@@ -461,5 +465,186 @@ func TestAgentSessionRefs(t *testing.T) {
 		if strings.Contains(all, c) {
 			t.Fatal("value in a response or in the log")
 		}
+	}
+}
+
+// agentDoUID: a request on the agent handler as the peer with this UID.
+func agentDoUID(k *Core, uid int, method, path, body string) *httptest.ResponseRecorder {
+	rr := httptest.NewRecorder()
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	req = req.WithContext(context.WithValue(req.Context(), peerKey{}, Peer{UID: uid, PID: 1, OK: true}))
+	k.AgentHandler().ServeHTTP(rr, req)
+	return rr
+}
+
+func spaceNamesAs(k *Core, uid int, space string) *httptest.ResponseRecorder {
+	return agentDoUID(k, uid, "GET", "/v1/space-names?space="+url.QueryEscape(space), "")
+}
+
+func listedAs(t *testing.T, k *Core, uid int) map[string]AgentSpace {
+	t.Helper()
+	rr := agentDoUID(k, uid, "GET", "/v1/spaces", "")
+	if rr.Code != 200 {
+		t.Fatalf("spaces: %d %s", rr.Code, rr.Body)
+	}
+	var l []AgentSpace
+	if err := json.Unmarshal(rr.Body.Bytes(), &l); err != nil {
+		t.Fatal(err)
+	}
+	m := map[string]AgentSpace{}
+	for _, s := range l {
+		m[s.Space] = s
+	}
+	return m
+}
+
+func TestAgentSpacesAndNamesFollowPolicyAndGrants(t *testing.T) {
+	k, canaries := policyCore(t)
+	setPolicy(t, k, "acme/prod", "approval")
+	setPolicy(t, k, "acme/staging", "deny")
+	const me, other = 501, 502
+
+	// deny: not listed; names answer exactly like an unknown space
+	l := listedAs(t, k, me)
+	if _, ok := l["acme/staging"]; ok {
+		t.Error("deny space listed")
+	}
+	if l["legacy"].Access != "open" || l["legacy"].Names == nil {
+		t.Errorf("legacy: %+v", l["legacy"])
+	}
+	// approval without grant: listed as request_required, no name count, names refused
+	if l["acme/prod"].Access != "request_required" || l["acme/prod"].Names != nil || l["acme/prod"].Policy != "approval" {
+		t.Errorf("acme/prod: %+v", l["acme/prod"])
+	}
+	unknown := spaceNamesAs(k, me, "nope/none")
+	for _, sp := range []string{"acme/staging", "acme/prod"} {
+		rr := spaceNamesAs(k, me, sp)
+		if rr.Code != unknown.Code || rr.Body.String() != unknown.Body.String() || rr.Code != 404 {
+			t.Errorf("%s: %d %s differs from unknown: %d %s", sp, rr.Code, rr.Body, unknown.Code, unknown.Body)
+		}
+	}
+	// approval with a grant bound to my UID: names readable, by me only
+	uid := me
+	if _, err := k.IssueGrant("acme/prod", "mcp", time.Hour, &uid); err != nil {
+		t.Fatal(err)
+	}
+	rr := spaceNamesAs(k, me, "acme/prod")
+	if rr.Code != 200 || !strings.Contains(rr.Body.String(), "acme/prod/api/STRIPE_KEY") {
+		t.Fatalf("granted: %d %s", rr.Code, rr.Body)
+	}
+	if l = listedAs(t, k, me); l["acme/prod"].Access != "granted" || l["acme/prod"].Names == nil || *l["acme/prod"].Names != 1 {
+		t.Errorf("granted listing: %+v", l["acme/prod"])
+	}
+	if rr := spaceNamesAs(k, other, "acme/prod"); rr.Code != 404 || rr.Body.String() != unknown.Body.String() {
+		t.Errorf("other uid: %d %s", rr.Code, rr.Body)
+	}
+	if l = listedAs(t, k, other); l["acme/prod"].Access != "request_required" {
+		t.Errorf("other uid listing: %+v", l["acme/prod"])
+	}
+	// an open space and its names
+	if rr := spaceNamesAs(k, me, "legacy"); rr.Code != 200 || !strings.Contains(rr.Body.String(), "oldflat") {
+		t.Errorf("open: %d %s", rr.Code, rr.Body)
+	}
+	// no peer credentials: no grant can match
+	if rr := agentDo(k, "GET", "/v1/space-names?space=acme%2Fprod", ""); rr.Code != 404 {
+		t.Errorf("no peer: %d", rr.Code)
+	}
+	// --agent-require-scope: only granted spaces are listed or readable
+	k.AgentRequireScope = true
+	l = listedAs(t, k, me)
+	if len(l) != 1 || l["acme/prod"].Access != "granted" {
+		t.Errorf("require-scope listing: %+v", l)
+	}
+	if rr := spaceNamesAs(k, me, "legacy"); rr.Code != 404 {
+		t.Errorf("require-scope open space: %d", rr.Code)
+	}
+	if rr := spaceNamesAs(k, me, "acme/prod"); rr.Code != 200 {
+		t.Errorf("require-scope granted space: %d", rr.Code)
+	}
+	for _, c := range canaries {
+		for _, body := range []string{listedBody(k, me), spaceNamesAs(k, me, "acme/prod").Body.String()} {
+			if strings.Contains(body, c) {
+				t.Fatal("canary in a space route")
+			}
+		}
+	}
+}
+
+func listedBody(k *Core, uid int) string {
+	return agentDoUID(k, uid, "GET", "/v1/spaces", "").Body.String()
+}
+
+func TestPublicLaneHasNoSpaceRoutes(t *testing.T) {
+	k, _ := policyCore(t)
+	for _, p := range []string{"/v1/spaces", "/v1/space-names?space=legacy"} {
+		pub := httptest.NewRecorder()
+		k.PublicAgentHandler().ServeHTTP(pub, httptest.NewRequest("GET", p, nil))
+		if pub.Code == 200 {
+			t.Fatalf("public lane served %s", p)
+		}
+	}
+}
+
+func TestSpaceRequestCapDedupeAndCooldown(t *testing.T) {
+	k, _ := policyCore(t)
+	for i := 1; i <= 6; i++ {
+		name := fmt.Sprintf("p%d/prod/KEY", i)
+		if _, err := k.AddOpts(name, []byte(canaryValue(t)), ruleFor("x.example.com"), AddOpts{Env: fmt.Sprintf("K%d", i)}); err != nil {
+			t.Fatal(err)
+		}
+		setPolicy(t, k, fmt.Sprintf("p%d/prod", i), "approval")
+	}
+	setPolicy(t, k, "acme/prod", "approval")
+	ask := func(uid int, space, label, reason string) (*httptest.ResponseRecorder, Request) {
+		rr := agentDoUID(k, uid, "POST", "/v1/requests", fmt.Sprintf(`{"space":%q,"label":%q,"ttl":"30m","reason":%q}`, space, label, reason))
+		var r Request
+		json.Unmarshal(rr.Body.Bytes(), &r)
+		return rr, r
+	}
+	// distinct labels do not multiply requests: one pending request, same id, reason refreshed, dedupe flagged
+	_, first := ask(501, "acme/prod", "l0", "first reason")
+	if first.ID == "" || first.Deduped {
+		t.Fatalf("first: %+v", first)
+	}
+	for i := 1; i <= 6; i++ {
+		rr, r := ask(501, "acme/prod", fmt.Sprintf("label-%d", i), fmt.Sprintf("reason %d", i))
+		if rr.Code != 200 || r.ID != first.ID || !r.Deduped {
+			t.Fatalf("label %d: %d %s", i, rr.Code, rr.Body)
+		}
+	}
+	if got, _ := k.GetRequest(first.ID); got.Reason != "reason 6" || got.Label != "label-6" || got.Deduped {
+		t.Errorf("stored request: %+v", got)
+	}
+	if n := k.PendingCount(); n != 1 {
+		t.Errorf("pending %d, want 1", n)
+	}
+	// per-UID cap on the private lane: 5 spaces fit (acme/prod + 4), the 6th is refused
+	for i := 1; i <= 4; i++ {
+		if rr, _ := ask(501, fmt.Sprintf("p%d/prod", i), "x", "r"); rr.Code != 200 {
+			t.Fatalf("p%d: %d %s", i, rr.Code, rr.Body)
+		}
+	}
+	if rr, _ := ask(501, "p5/prod", "x", "r"); rr.Code != 400 || !strings.Contains(rr.Body.String(), "at most") {
+		t.Errorf("6th request: %d %s", rr.Code, rr.Body)
+	}
+	// another user is not affected
+	if rr, _ := ask(502, "p5/prod", "x", "r"); rr.Code != 200 {
+		t.Errorf("other uid: %d %s", rr.Code, rr.Body)
+	}
+	// cooldown after a denial, per UID and space
+	if _, err := k.Decide(first.ID, false, "no"); err != nil {
+		t.Fatal(err)
+	}
+	if rr, _ := ask(501, "acme/prod", "x", "again"); rr.Code != 400 || !strings.Contains(rr.Body.String(), "denied recently") {
+		t.Errorf("re-ask after deny: %d %s", rr.Code, rr.Body)
+	}
+	if rr, _ := ask(502, "acme/prod", "x", "other user"); rr.Code != 200 {
+		t.Errorf("other uid after someone else's deny: %d %s", rr.Code, rr.Body)
+	}
+	old := denyCooldown
+	denyCooldown = 0
+	defer func() { denyCooldown = old }()
+	if rr, _ := ask(501, "acme/prod", "x", "after cooldown"); rr.Code != 200 {
+		t.Errorf("after cooldown: %d %s", rr.Code, rr.Body)
 	}
 }
