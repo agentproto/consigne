@@ -63,6 +63,10 @@ type consoleRequest struct {
 	Created   string `json:"created"`
 	TTL       string `json:"ttl,omitempty"` // requested grant lifetime (space requests); requests themselves do not expire
 	Status    string `json:"status"`
+	Decided   string `json:"decided,omitempty"`
+	// CooldownUntil: a denied space request blocks the same requester from asking for that space again until then
+	// (the same rule that refuses new requests on the agent lane); present only while it applies.
+	CooldownUntil string `json:"cooldown_until,omitempty"`
 }
 
 type consoleGrant struct {
@@ -92,6 +96,12 @@ func toConsoleRequest(r Request) consoleRequest {
 	}
 	if r.UID != nil {
 		c.Requester = "uid=" + strconv.Itoa(*r.UID)
+	}
+	c.Decided = r.Decided
+	if r.Status == "denied" && r.Space != "" {
+		if t, err := time.Parse(time.RFC3339, r.Decided); err == nil && time.Now().Before(t.Add(denyCooldown)) {
+			c.CooldownUntil = t.Add(denyCooldown).UTC().Format(time.RFC3339)
+		}
 	}
 	return c
 }

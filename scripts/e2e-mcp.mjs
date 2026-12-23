@@ -45,8 +45,8 @@ ok('initialize: negotiated version, serverInfo, tools capability', m.result?.pro
 mcp.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
 m = await mcp.req('tools/list');
 const tools = m.result?.tools || []; const names = tools.map((t) => t.name).sort();
-ok('tools/list: 6 read/request tools, closed schemas', names.join() === 'secrets_audit_tail,secrets_list,secrets_profiles,secrets_request_access,secrets_request_status,secrets_status' && tools.every((t) => t.inputSchema.additionalProperties === false), names.join());
-ok('tools/list: annotations (read-only except request_access, never destructive)', tools.every((t) => t.annotations.destructiveHint === false) && tools.filter((t) => t.annotations.readOnlyHint).length === 5);
+ok('tools/list: 9 read/request tools, closed schemas', names.join() === 'secrets_audit_tail,secrets_list,secrets_profiles,secrets_request_access,secrets_request_status,secrets_status,space_names,space_request_access,spaces_list' && tools.every((t) => t.inputSchema.additionalProperties === false), names.join());
+ok('tools/list: annotations (read-only except request_access, never destructive)', tools.every((t) => t.annotations.destructiveHint === false) && tools.filter((t) => t.annotations.readOnlyHint).length === 7);
 ok('tools/list: no write/unlock/approval/value tool', !names.some((n) => /add|unlock|lock|approve|deny|reveal|value|rm|delete|import/.test(n)));
 m = await mcp.tool('secrets_status'); let j = mcp.json(m);
 ok('secrets_status: unlocked, 3 secrets, log chain intact, no passphrase', j?.locked === false && j.secrets === 3 && j.audit_chain.ok === true && j.pending_requests === 0 && !mcp.text(m).includes('phrase-de-passe'), mcp.text(m).replace(/\s+/g, ' '));
@@ -112,6 +112,38 @@ m = await mcp.tool('secrets_audit_tail', { n: 0 }); ok('secrets_audit_tail: n ou
 // protocol robustness
 mcp.p.stdin.write('{"jsonrpc":"2.0","id":777,"method":"tools/call","params":{"name":"secrets_list"\n'); mcp.p.stdin.write('x'.repeat(1.2 * 1024 * 1024) + '\n');
 m = await mcp.req('ping'); ok('truncated JSON and giant line: the server stays alive', m.result && !m.timeout);
+// ---------- spaces: policy, listing and requests (own daemon: approval policy needs --agent-exec off) ----------
+{
+  const STATE3 = path.join(ROOT, 'state3'); const B3 = (a, o) => run(BIN, a.concat(['--state', STATE3]), o);
+  await run(BIN, ['init', '--state', STATE3, '--passphrase-file', path.join(ROOT, 'pass')]);
+  const d3 = spawn(BIN, ['serve', '--state', STATE3, '--listen', '127.0.0.1:0', '--agent-exec', 'off', '--passphrase-file', path.join(ROOT, 'pass')], { env: { ...process.env, SSL_CERT_FILE: path.join(ROOT, 'up.pem') }, stdio: ['ignore', 'pipe', 'pipe'] });
+  for (let i = 0; i < 50 && !fs.existsSync(path.join(STATE3, 'agent.sock')); i++) await new Promise((r) => setTimeout(r, 100));
+  for (const n of ['L1', 'L2', 'L3']) await B3(['add', n, '--profile', 'github', '--origin', ORIGIN, '--allow-private', '--json'], { input: REAL.gh + n + '\n' });
+  NEEDLES.push(REAL.gh + 'L1', REAL.gh + 'L2', REAL.gh + 'L3');
+  const sm = new Mcp(STATE3); allMcp.push(sm); let m, j;
+  await sm.req('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'e2e-spaces', version: '1.0' } });
+  sm.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+  await B3(['add', 'acme/prod/CANARY_KEY', '--profile', 'github', '--origin', ORIGIN, '--allow-private', '--json'], { input: REAL.gh + 'S\n' });
+  NEEDLES.push(REAL.gh + 'S');
+  const r0 = await B3(['space', 'set', 'acme/prod', '--policy', 'approval']); ok('space set acme/prod --policy approval', r0.code === 0, r0.out + r0.err);
+  m = await sm.tool('spaces_list'); j = sm.json(m); let tsp = sm.text(m);
+  const sp = (n) => j?.spaces?.find((x) => x.space === n);
+  ok('spaces_list: legacy open (3 names); acme/prod approval, request_required, no name count; no state or pending count', sp('legacy')?.policy === 'open' && sp('legacy').access === 'open' && sp('legacy').names === 3 && sp('acme/prod')?.policy === 'approval' && sp('acme/prod').access === 'request_required' && sp('acme/prod').names === undefined && !/pending_requests|"state"/.test(tsp), tsp.replace(/\s+/g, ' ').slice(0, 200));
+  m = await sm.tool('space_names', { space: 'acme/prod' }); const mUnk = await sm.tool('space_names', { space: 'nope/none' }); ok('space_names: approval space without grant answers exactly like an unknown space', m.result?.isError === true && /unknown space/.test(sm.text(m)) && sm.text(m) === sm.text(mUnk), sm.text(m).slice(0, 100));
+  ok('space_names: open space gives names and metadata, no value', (j = sm.json(await sm.tool('space_names', { space: 'legacy' })))?.names?.length === 3 && j.names[0].origins[0] === ORIGIN);
+  m = await sm.tool('space_names', { space: '../etc' }); ok('space_names: invalid space refused', m.error?.code === -32602);
+  m = await sm.tool('space_request_access', { space: 'legacy', reason: 'x' }); ok('space_request_access: open space → neutral refusal, no request', m.result?.isError === true && /no access request is possible/.test(sm.text(m)));
+  m = await sm.tool('space_request_access', { space: 'acme/prod', reason: 'deploy the fix', duration: '30m', label: 'e2e' }); j = sm.json(m); const SPREQ = j?.id;
+  ok('space_request_access: pending request, id and status only', /^req_[0-9a-f]{10}$/.test(SPREQ || '') && j.status === 'pending' && Object.keys(j).length === 2, sm.text(m).replace(/\s+/g, ' '));
+  m = await sm.tool('space_request_access', { space: 'acme/prod', reason: 'x', duration: '99h' }); ok('space_request_access: duration out of bounds refused', m.error?.code === -32602);
+  m = await sm.tool('space_request_access', { space: 'acme/prod', reason: 'again, other label', label: 'e2e2' }); ok('space_request_access: same space again is deduped (same id, flagged)', sm.json(m)?.id === SPREQ && sm.json(m).deduped === true, sm.text(m).replace(/\s+/g, ' '));
+  const r1 = await B3(['requests', '--json']); ok('human side: the space request is listed as pending', JSON.parse(r1.out).some((x) => x.id === SPREQ && x.space === 'acme/prod' && x.status === 'pending'), r1.out.slice(0, 120));
+  const r2 = await B3(['approve', SPREQ, '--note', 'e2e']); ok('human side: approve', r2.code === 0, r2.out + r2.err);
+  m = await sm.tool('space_names', { space: 'acme/prod' }); j = sm.json(m); ok('space_names: readable once the grant for this user exists', j?.names?.length === 1 && j.names[0].name === 'acme/prod/CANARY_KEY' && !/"fake"/.test(sm.text(m)), sm.text(m).slice(0, 120));
+  for (const meth of [['space_names', { space: 'acme/prod' }], ['spaces_list', {}]]) { const t2 = sm.text(await sm.tool(meth[0], meth[1])); ok('canary and fake tokens absent from ' + meth[0], !NEEDLES.some((n) => t2.includes(n)) && !FAKES.some((f) => t2.includes(f))); }
+  d3.kill();
+}
+
 // ---------- no leak ----------
 const all = mcp.raw + '\n' + mcp.err; ok('0 leaks: no real value or fake token in ALL MCP responses (stdout) or stderr', !NEEDLES.some((n) => all.includes(n)) && !FAKES.some((f) => all.includes(f)), NEEDLES.filter((n) => all.includes(n)).map((n) => n.slice(0, 14)).join());
 ok('MCP stdout: JSON-RPC only (one line = one object)', !mcp.bad);
@@ -141,7 +173,7 @@ mcp.p.stdin.end(); const mexit = await new Promise((res) => { mcp.p.on('exit', (
   const pm = new Mcp(STATE2); allMcp.push(pm);
   await pm.req('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'e2e-public', version: '1.0' } });
   pm.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
-  let q = await pm.req('tools/list'); ok('public lane: tools/list unchanged (6 tools, closed schemas)', q.result?.tools?.length === 6 && q.result.tools.every((x) => x.inputSchema.additionalProperties === false));
+  let q = await pm.req('tools/list'); ok('public lane: tools/list unchanged (9 tools, closed schemas)', q.result?.tools?.length === 9 && q.result.tools.every((x) => x.inputSchema.additionalProperties === false));
   q = await pm.tool('secrets_list'); let pj = pm.json(q);
   ok('public lane: secrets_list works (names and env vars, no rule details)', pj?.secrets?.[0]?.name === 'GITHUB' && !!pj.secrets[0].env_vars && !('origins' in pj.secrets[0]), pm.text(q).replace(/\s+/g, ' ').slice(0, 140));
   q = await pm.tool('secrets_status'); ok('public lane: secrets_status works (locked flag)', pm.json(q)?.locked === false);

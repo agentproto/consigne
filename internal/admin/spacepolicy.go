@@ -115,7 +115,7 @@ func (k *Core) spaceAccess(label string, c engine.Caller, space string, claim bo
 	claimed := ""
 	defer func() {
 		if claimed != "" {
-			k.E.Audit.Record(audit.Event{Result: "grant-claimed", Space: space, Reason: claimed})
+			k.E.Audit.Record(audit.Event{Result: "grant-claimed", Label: label, Space: space, Reason: claimed})
 		}
 	}()
 	k.sp.mu.Lock()
@@ -375,7 +375,7 @@ func (k *Core) issueGrant(d grantDecision) (Grant, error) {
 	if d.Note != "" {
 		reason += " " + d.Note
 	}
-	k.E.Audit.Record(audit.Event{Result: "grant", Space: g.Space, Reason: reason})
+	k.E.Audit.Record(audit.Event{Result: "grant", Label: g.Label, Space: g.Space, Reason: reason})
 	return *g, nil
 }
 
@@ -430,7 +430,7 @@ func (k *Core) RevokeGrant(id, space, label string) (int, error) {
 		return 0, errors.New("no active grant matches")
 	}
 	for _, g := range revoked {
-		k.E.Audit.Record(audit.Event{Result: "grant-revoked", Space: g.Space, Reason: g.ID + ": label " + fmt.Sprintf("%q", g.Label) + " revoked"})
+		k.E.Audit.Record(audit.Event{Result: "grant-revoked", Label: g.Label, Space: g.Space, Reason: g.ID + ": label " + fmt.Sprintf("%q", g.Label) + " revoked"})
 	}
 	return len(revoked), nil
 }
@@ -455,17 +455,17 @@ func (k *Core) revokeSpaceGrants(space, why string) {
 
 // refuseSpace audits a refusal (no value) and returns the error given to the agent.
 func (k *Core) refuseSpace(op, label, space, why string, peer Peer) error {
-	k.logAgent(true, audit.Event{Peer: peer.String(), Result: "space-denied", Space: space, Reason: op + " (label " + fmt.Sprintf("%q", label) + "): " + why})
+	k.logAgent(true, audit.Event{Peer: peer.String(), Label: label, Result: "space-denied", Space: space, Reason: op + " (label " + fmt.Sprintf("%q", label) + "): " + why})
 	return errors.New(why)
 }
 
 // agentSpaceBlocked: for exec and fill on the agent lane. These calls carry no session label, so no grant can
 // cover them: any secret of a space that is not open is refused.
-func (k *Core) agentSpaceBlocked(op string, names []string) error {
+func (k *Core) agentSpaceBlocked(op string, names []string, peer, session string) error {
 	for _, n := range names {
 		sp := model.SpaceOf(n)
 		if p := k.settingsOf(sp).EffectivePolicy(); p != model.PolicyOpen {
-			k.E.Audit.Record(audit.Event{Via: viaAgent, Result: op + "-denied", Secret: n, Space: sp, Reason: "space " + sp + " has policy " + p + ": not available to exec or fill on the agent lane"})
+			k.E.Audit.Record(audit.Event{Via: viaAgent, Peer: peer, Session: session, Result: op + "-denied", Secret: n, Space: sp, Reason: "space " + sp + " has policy " + p + ": not available to exec or fill on the agent lane"})
 			return errors.New(op + " refused: space " + sp + " has policy " + p)
 		}
 	}
@@ -473,6 +473,9 @@ func (k *Core) agentSpaceBlocked(op string, names []string) error {
 }
 
 // ---------- space access requests ----------
+
+// denyCooldown: after the human denies a space request, the same user cannot ask for that space again for this long.
+var denyCooldown = 10 * time.Minute
 
 // CreateSpaceRequest records a pending request for a whole space: a grant for the session label during ttl.
 // uid is the requester's attested peer UID (nil when the socket gives none); the grant will be bound to it.
@@ -520,15 +523,35 @@ func (k *Core) CreateSpaceRequest(space, label, ttl, reason, client string, uid 
 	k.rs.mu.Lock()
 	defer k.rs.mu.Unlock()
 	k.loadReqs()
-	pending := 0
+	pending, mine := 0, 0
+	now := time.Now()
 	for _, r := range k.rs.list {
+		if r.Space != "" && r.Space == space && r.Status == "denied" && sameUID(r.UID, uid) {
+			if t, err := time.Parse(time.RFC3339, r.Decided); err == nil && now.Sub(t) < denyCooldown {
+				k.E.Audit.Record(audit.Event{Result: "request-refused", Space: space, Reason: "space request refused: cooldown after a denial"})
+				return nil, fmt.Errorf("a request for this space was denied recently: wait %s before asking again", denyCooldown)
+			}
+		}
 		if r.Status != "pending" {
 			continue
 		}
 		pending++
-		if r.Space == space && r.Label == label && r.TTL == d.String() && sameUID(r.UID, uid) {
-			return r, nil
+		if r.Space != "" && sameUID(r.UID, uid) {
+			mine++
 		}
+		// dedupe on (space, requester): the caller-chosen label and duration cannot multiply requests
+		if r.Space == space && sameUID(r.UID, uid) {
+			r.Label, r.TTL, r.Reason, r.Client = label, d.String(), reason, client
+			if err := k.saveReqs(); err != nil {
+				return nil, err
+			}
+			cp := *r
+			cp.Deduped = true
+			return &cp, nil
+		}
+	}
+	if mine >= maxAgentReqUID {
+		return nil, fmt.Errorf("at most %d pending space requests per user", maxAgentReqUID)
 	}
 	if pending >= maxPending {
 		return nil, errors.New("too many pending requests (50): the user must process some")

@@ -2,6 +2,7 @@ package admin
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -391,4 +392,67 @@ func TestLastUseCache(t *testing.T) {
 	if lastUseScans-before != 2 || used["oldflat"] == "" {
 		t.Fatalf("scans=%d used=%v", lastUseScans-before, used)
 	}
+}
+
+// The console shows the same queue the agent lane caps: deduped requests appear once with their latest fields,
+// at most maxAgentReqUID pending per UID, and a denial shows its cooldown.
+func TestConsoleRequestsMatchCapsAndCooldown(t *testing.T) {
+	k, canaries := policyCore(t)
+	for i := 1; i <= 6; i++ {
+		name := fmt.Sprintf("p%d/prod/KEY", i)
+		if _, err := k.AddOpts(name, []byte(canaryValue(t)), ruleFor("x.example.com"), AddOpts{Env: fmt.Sprintf("K%d", i)}); err != nil {
+			t.Fatal(err)
+		}
+		setPolicy(t, k, fmt.Sprintf("p%d/prod", i), "approval")
+	}
+	setPolicy(t, k, "acme/prod", "approval")
+	ask := func(uid int, space, label, reason string) int {
+		rr := agentDoUID(k, uid, "POST", "/v1/requests", fmt.Sprintf(`{"space":%q,"label":%q,"ttl":"30m","reason":%q}`, space, label, reason))
+		return rr.Code
+	}
+	for i := 0; i < 3; i++ {
+		ask(501, "acme/prod", fmt.Sprintf("l%d", i), fmt.Sprintf("reason %d", i)) // deduped
+	}
+	for i := 1; i <= 5; i++ { // the cap stops the 5th space
+		ask(501, fmt.Sprintf("p%d/prod", i), "x", "r")
+	}
+	ask(502, "p5/prod", "x", "r")
+	sock := consoleUp(t, k)
+	var reqs []consoleRequest
+	consoleGet(t, sock, "/v1/console/requests", &reqs)
+	mine, prod := 0, 0
+	for _, r := range reqs {
+		if r.Requester == "uid=501" {
+			mine++
+		}
+		if r.Space == "acme/prod" {
+			prod++
+			if r.Reason != "reason 2" {
+				t.Fatalf("deduped request must show the latest reason: %+v", r)
+			}
+		}
+	}
+	if mine != maxAgentReqUID || prod != 1 || len(reqs) != maxAgentReqUID+1 || k.PendingCount() != len(reqs) {
+		t.Fatalf("mine=%d prod=%d total=%d pending=%d", mine, prod, len(reqs), k.PendingCount())
+	}
+	id := ""
+	for _, r := range reqs {
+		if r.Space == "acme/prod" {
+			id = r.ID
+		}
+	}
+	if _, err := k.Decide(id, false, "no"); err != nil {
+		t.Fatal(err)
+	}
+	consoleGet(t, sock, "/v1/console/requests", &reqs)
+	if len(reqs) != maxAgentReqUID {
+		t.Fatalf("denied request must leave the pending list: %d", len(reqs))
+	}
+	consoleGet(t, sock, "/v1/console/requests?status=denied", &reqs)
+	if len(reqs) != 1 || reqs[0].Decided == "" || reqs[0].CooldownUntil == "" {
+		t.Fatalf("%+v", reqs)
+	}
+	var raw []byte
+	_, _, raw = consoleHTTP(t, sock, http.MethodGet, "/v1/console/requests?status=all")
+	noCanary(t, k, canaries, string(raw))
 }
