@@ -9,6 +9,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 
 	"github.com/agentproto/consigne/internal/secmem"
@@ -188,8 +189,8 @@ func (v *Vault) AddRecoveryKey(c *Content, replace bool, pass []byte) ([]byte, e
 func ChangePassphrase(path string, cred []byte, recovery bool, newPass []byte) (kept string, recoveryDropped bool, err error) {
 	if n, err := FileVersion(path); err != nil {
 		return "", false, err
-	} else if n != 2 {
-		return "", false, errors.New("vault: format v1: run consigne migrate-v2 first")
+	} else if n != FormatKeySlots {
+		return "", false, errors.New("vault: older single-blob format: run consigne migrate-v2 first")
 	}
 	v, c, err := open(path, cred, recovery)
 	if err != nil {
@@ -242,8 +243,8 @@ func hook(step string) error {
 func MigrateV2(path string, pass []byte) (v1Copy string, err error) {
 	if n, err := FileVersion(path); err != nil {
 		return "", err
-	} else if n != 1 {
-		return "", errors.New("vault: already in format v2")
+	} else if n == FormatKeySlots {
+		return "", errors.New("vault: already in format v2 (key slots)")
 	}
 	v1, c, err := Open(path, pass)
 	if err != nil {
@@ -299,7 +300,7 @@ func MigrateV2(path string, pass []byte) (v1Copy string, err error) {
 func dirOf(p string) string { return filepath.Dir(p) }
 
 func sameContent(a, b *Content) bool {
-	if len(a.Values) != len(b.Values) || len(a.Meta.Secrets) != len(b.Meta.Secrets) || a.Meta.CACertPEM != b.Meta.CACertPEM || a.Meta.FakeKey != b.Meta.FakeKey {
+	if !reflect.DeepEqual(a.Meta.Spaces, b.Meta.Spaces) || len(a.Values) != len(b.Values) || len(a.Meta.Secrets) != len(b.Meta.Secrets) || a.Meta.CACertPEM != b.Meta.CACertPEM || a.Meta.FakeKey != b.Meta.FakeKey {
 		return false
 	}
 	for n, v := range a.Values {

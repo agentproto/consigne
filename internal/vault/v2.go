@@ -67,9 +67,9 @@ type fileV2 struct {
 
 type coreMeta struct {
 	Meta
-	Spaces []string `json:"spaces"`          // manifest: every space that must have a section
-	Order  []string `json:"order,omitempty"` // secret names, in the order of the list
-	Gen    uint64   `json:"gen"`             // write generation: bound into every section (older sections do not authenticate)
+	Sections []string `json:"sections"`        // manifest: every space that must have a section
+	Order    []string `json:"order,omitempty"` // secret names, in the order of the list
+	Gen      uint64   `json:"gen"`             // write generation: bound into every section (older sections do not authenticate)
 }
 
 // sectionID: opaque key of a space section in the file, so that project/environment names are not readable
@@ -177,7 +177,7 @@ func newV2(path string, pass []byte) (*Vault, error) {
 
 func openV2(path string, raw []byte, cred []byte, recovery bool) (*Vault, *Content, error) {
 	var f fileV2
-	if err := json.Unmarshal(raw, &f); err != nil || f.V != 2 {
+	if err := json.Unmarshal(raw, &f); err != nil || f.V != FormatKeySlots {
 		return nil, nil, errors.New("vault: unknown format")
 	}
 	master, err := unwrapMaster(f.Slots, cred, recovery)
@@ -198,8 +198,8 @@ func openV2(path string, raw []byte, cred []byte, recovery bool) (*Vault, *Conte
 		return fail(errCorruptCore)
 	}
 	v.gen = cm.Gen
-	c := &Content{Meta: Meta{CACertPEM: cm.CACertPEM, FakeKey: cm.FakeKey}, Values: map[string]*secmem.Buf{}, CAKey: core.CAKey, SealKey: core.SealKey}
-	for _, name := range cm.Spaces {
+	c := &Content{Meta: metaNoSecrets(cm.Meta), Values: map[string]*secmem.Buf{}, CAKey: core.CAKey, SealKey: core.SealKey}
+	for _, name := range cm.Sections {
 		sec, ok := f.Spaces[sectionID(master.Bytes(), name)]
 		if !ok {
 			c.Damaged = append(c.Damaged, name)
@@ -255,6 +255,13 @@ func openSection(master []byte, name string, gen uint64, raw json.RawMessage) (*
 	return c, dk, nil
 }
 
+// metaNoSecrets: everything of Meta that lives in the core (CA certificate, fake-token key, per-space settings and
+// any later non-secret field); the secrets' metadata live in their space section.
+func metaNoSecrets(m Meta) Meta {
+	m.Secrets = nil
+	return m
+}
+
 func spaceAAD(name string, gen uint64) string {
 	return "consigne-v2|space|" + name + "|" + strconv.FormatUint(gen, 10)
 }
@@ -286,7 +293,7 @@ func (v *Vault) encodeV2(c *Content) ([]byte, error) {
 			return nil, fmt.Errorf("vault: space %q is damaged (restore it from a backup before writing to it)", sp)
 		}
 	}
-	f := fileV2{V: 2, Slots: v.slots, Spaces: map[string]json.RawMessage{}}
+	f := fileV2{V: FormatKeySlots, Slots: v.slots, Spaces: map[string]json.RawMessage{}}
 	var names []string
 	for sp, g := range groups {
 		dk := v.dks[sp]
@@ -328,7 +335,7 @@ func (v *Vault) encodeV2(c *Content) ([]byte, error) {
 	}
 	sort.Strings(names)
 	cc := &Content{CAKey: c.CAKey, SealKey: c.SealKey, Values: map[string]*secmem.Buf{}}
-	cp, err := encodePlainMeta(coreMeta{Meta: Meta{CACertPEM: c.Meta.CACertPEM, FakeKey: c.Meta.FakeKey}, Spaces: names, Order: order, Gen: gen}, cc)
+	cp, err := encodePlainMeta(coreMeta{Meta: metaNoSecrets(c.Meta), Sections: names, Order: order, Gen: gen}, cc)
 	if err != nil {
 		return nil, err
 	}
@@ -343,13 +350,14 @@ func (v *Vault) encodeV2(c *Content) ([]byte, error) {
 // slotsOf reads the key slots of a v2 vault file (backups carry a copy of them).
 func slotsOf(raw []byte) ([]slot, error) {
 	var f fileV2
-	if err := json.Unmarshal(raw, &f); err != nil || f.V != 2 {
+	if err := json.Unmarshal(raw, &f); err != nil || f.V != FormatKeySlots {
 		return nil, errors.New("vault: not a v2 file")
 	}
 	return f.Slots, nil
 }
 
-// FileVersion reports the format version of a vault file without any key.
+// FileVersion reports the header version of a vault file without any key: 1 or FormatSpaces (single-blob layout),
+// or FormatKeySlots (key slots). Any other version is refused.
 func FileVersion(path string) (int, error) {
 	raw, err := readFile(path)
 	if err != nil {
@@ -358,7 +366,7 @@ func FileVersion(path string) (int, error) {
 	var h struct {
 		V int `json:"v"`
 	}
-	if json.Unmarshal(raw, &h) != nil || (h.V != 1 && h.V != 2) {
+	if json.Unmarshal(raw, &h) != nil || (h.V != 1 && h.V != FormatSpaces && h.V != FormatKeySlots) {
 		return 0, errors.New("vault: unknown format")
 	}
 	return h.V, nil

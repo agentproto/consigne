@@ -98,7 +98,7 @@ func TestMigrateSameContentAndKeepsV1(t *testing.T) {
 	if b, _ := os.ReadFile(kept); !bytes.Equal(b, orig) || kept == p {
 		t.Fatal("the v1 file was not kept intact under another name")
 	}
-	if n, _ := FileVersion(p); n != 2 {
+	if n, _ := FileVersion(p); n != FormatKeySlots {
 		t.Fatalf("vault is v%d", n)
 	}
 	v, c, err := Open(p, []byte(testPass))
@@ -846,5 +846,104 @@ func TestBackupDirModePruneAndStagedRestore(t *testing.T) {
 	}
 	if _, err := RestoreBackup(last, []byte(testPass), false, dest); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func headerVersion(t *testing.T, p string) int {
+	t.Helper()
+	n, err := FileVersion(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// A FormatSpaces (header version 2) vault carries per-space settings: migrate-v2 and every later save keep them.
+func TestMigrateFromFormatSpacesKeepsPolicies(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "vault.sbv")
+	v, err := createV1(p, []byte(testPass), Meta{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := fixtureContent()
+	c.Meta.Spaces = map[string]model.SpaceSettings{
+		"acme/prod": {Policy: model.PolicyApproval, AllowedHosts: []string{"api.example.com", "*.example.org"}},
+		"beta/prod": {Policy: model.PolicyDeny},
+	}
+	if err := v.Save(c); err != nil {
+		t.Fatal(err)
+	}
+	v.Lock()
+	if n := headerVersion(t, p); n != FormatSpaces {
+		t.Fatalf("fixture header version %d, want %d", n, FormatSpaces)
+	}
+	if _, c0, err := Open(p, []byte(testPass)); err != nil || c0.Meta.Spaces["acme/prod"].Policy != model.PolicyApproval {
+		t.Fatalf("FormatSpaces vault unreadable: %v", err)
+	}
+	kept, err := MigrateV2(p, []byte(testPass))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := headerVersion(t, p); n != FormatKeySlots {
+		t.Fatalf("migrated header version %d, want %d", n, FormatKeySlots)
+	}
+	if n := headerVersion(t, kept); n != FormatSpaces {
+		t.Fatalf("kept copy changed: version %d", n)
+	}
+	check := func(c *Content) {
+		t.Helper()
+		ac := c.Meta.Spaces["acme/prod"]
+		if ac.EffectivePolicy() != model.PolicyApproval || len(ac.AllowedHosts) != 2 || ac.AllowedHosts[1] != "*.example.org" || c.Meta.Spaces["beta/prod"].Policy != model.PolicyDeny {
+			t.Fatalf("settings lost or changed: %+v", c.Meta.Spaces)
+		}
+	}
+	v2, c2, err := Open(p, []byte(testPass))
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(c2)
+	// a later save (value change) keeps them, and so does a save after rotation and after a recovery key
+	c2.Values["old_flat_name"] = secmem.FromBytes([]byte("changed"))
+	if err := v2.Save(c2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v2.AddRecoveryKey(c2, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	v2.Lock()
+	if _, _, err := ChangePassphrase(p, []byte(testPass), false, []byte("another passphrase here")); err != nil {
+		t.Fatal(err)
+	}
+	_, c3, err := Open(p, []byte("another passphrase here"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(c3)
+	if string(c3.Values["old_flat_name"].Bytes()) != "changed" {
+		t.Fatal("value lost")
+	}
+	// the settings are encrypted like the rest
+	if raw, _ := os.ReadFile(p); bytes.Contains(raw, []byte("approval")) || bytes.Contains(raw, []byte("api.example.com")) {
+		t.Fatal("settings in clear in the vault file")
+	}
+}
+
+func TestUnknownHeaderVersionRefused(t *testing.T) {
+	p, v, _ := newV2Fixture(t)
+	v.Lock()
+	for _, n := range []int{0, 4, 9} {
+		f := readFileV2(t, p)
+		f.V = n
+		writeFileV2(t, p, f)
+		if _, _, err := Open(p, []byte(testPass)); err == nil {
+			t.Fatalf("version %d opened", n)
+		}
+		if _, err := FileVersion(p); err == nil {
+			t.Fatalf("FileVersion accepts %d", n)
+		}
+		if _, err := MigrateV2(p, []byte(testPass)); err == nil {
+			t.Fatalf("migrate accepts %d", n)
+		}
 	}
 }

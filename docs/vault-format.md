@@ -13,7 +13,21 @@ Format v1 encrypts the whole vault as one blob under a key derived from the pass
 New vaults (`consigne init`) are v2. A v1 vault keeps working unchanged (read and write, same file format) until
 you run `consigne migrate-v2`.
 
-## File layout (v2)
+## Header versions
+
+"Format v2" is the product name of the key-slot layout; the `v` field of its header is **3** (`FormatKeySlots`).
+
+| `v` | Layout | Written by |
+|---|---|---|
+| 1 | single blob under the passphrase key | vaults without per-space settings, until migrated |
+| 2 (`FormatSpaces`) | the same single blob, with per-space settings (policy, allowed hosts) in its metadata | vaults that hold such settings, until migrated; older binaries refuse it |
+| 3 (`FormatKeySlots`) | key slots, core and one section per space (below) | `init`, `migrate-v2` |
+
+Versions 1 and 2 are read and written unchanged until `migrate-v2`; any other version is refused (never guessed).
+`migrate-v2` accepts both and **carries the per-space settings over**: they live in the encrypted core section of a
+version 3 file and every later save, rotation or passphrase change keeps them.
+
+## File layout (header version 3)
 
 One JSON file, `vault.sbv`, mode 0600, always replaced atomically (temporary file, `fsync`, rename, `fsync` of the
 directory).

@@ -49,7 +49,7 @@ func TestRecoveryKeyThroughCore(t *testing.T) {
 	if _, err := k.AddOpts("acme/prod/api/K2", []byte("TEST_CANARY_SECRET_after_rotation"), rule0, AddOpts{}); err != nil { // the daemon keeps working on the new keys
 		t.Fatal(err)
 	}
-	if n, _ := vault.FileVersion(k.VaultPath()); n != 2 {
+	if n, _ := vault.FileVersion(k.VaultPath()); n != vault.FormatKeySlots {
 		t.Fatalf("a new vault is v%d", n)
 	}
 }

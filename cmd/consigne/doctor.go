@@ -84,9 +84,9 @@ func runDoctor(dir string, asJSON bool) int {
 		}
 		b, _ := os.ReadFile(filepath.Join(dir, "vault.sbv"))
 		switch {
-		case json.Unmarshal(b, &h) != nil || (h.V != 1 && h.V != 2):
+		case json.Unmarshal(b, &h) != nil || (h.V != 1 && h.V != 2 && h.V != 3):
 			d.fail("vault: format", "header unreadable or unknown version")
-		case h.V == 2:
+		case h.V == 3:
 			pass, rec, weak := 0, 0, false
 			for _, sl := range h.Slots {
 				switch sl.Type {
@@ -107,7 +107,7 @@ func runDoctor(dir string, asJSON bool) int {
 		case h.Iter < 600_000:
 			d.warn("vault: key derivation", fmt.Sprintf("%s, %d rounds (< 600,000 recommended)", h.KDF, h.Iter))
 		default:
-			d.ok("vault: key derivation", fmt.Sprintf("%s, %d rounds; %d encrypted bytes; format v1 (consigne migrate-v2)", h.KDF, h.Iter, len(b)))
+			d.ok("vault: key derivation", fmt.Sprintf("%s, %d rounds; %d encrypted bytes; older single-blob format (consigne migrate-v2)", h.KDF, h.Iter, len(b)))
 		}
 	}
 	if kept := keptFiles(dir); len(kept) > 0 {
