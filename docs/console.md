@@ -19,7 +19,7 @@ consigne serve --state /path/to/state \
 - `--console-sock`: absolute path of the Unix socket.
 - `--console-uid`: system UID allowed to connect. The peer is identified through the Unix socket credentials; any other UID is refused.
 
-Both options must be provided together. The socket is created with mode `0666`: the allowed-UID peer check is the access gate, and connections from any other UID are refused with `403` and logged.
+Both options must be provided together. The socket is created with mode `0666`: the allowed-UID peer check is the access gate, and connections from any other UID are refused with `403` and audited as `console-denied`. Refusal records are coalesced to at most one line per peer UID per 10 seconds, with a count of the suppressed ones, so a local user cannot flood the audit log. What protects the socket path is the directory: it must be owned by the service user and never group- or world-writable (`0711` or stricter); the daemon rejects any other mode at startup. A second daemon refuses to start while another one is still listening on the same path.
 
 ## API
 

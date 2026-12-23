@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -191,12 +192,22 @@ func (k *Core) ServeConsoleSocket(path string, uid int) (net.Listener, error) {
 		if st.Mode()&os.ModeSocket == 0 {
 			return nil, errors.New("the socket path already contains a file")
 		}
+		// Same probe as the browser socket: never unlink a live socket, so a
+		// second daemon refuses to steal the path from the first.
+		if dialed, dialErr := net.DialTimeout("unix", path, 100*time.Millisecond); dialErr == nil {
+			dialed.Close()
+			return nil, errors.New("console socket already active")
+		}
 		if err := os.Remove(path); err != nil {
 			return nil, err
 		}
 	} else if !os.IsNotExist(err) {
 		return nil, err
 	}
+	// syscall.Umask is process-wide: any file another goroutine creates while
+	// it is set is created stricter (0600) than usual. That is acceptable here:
+	// it is only ever more restrictive, the window covers one bind call at
+	// startup, and the socket is widened explicitly with Chmod below.
 	old := syscall.Umask(0o177)
 	l, err := net.Listen("unix", path)
 	syscall.Umask(old)
@@ -214,6 +225,7 @@ func (k *Core) ServeConsoleSocket(path string, uid int) (net.Listener, error) {
 	}
 	limited := &limitListener{Listener: l, sem: make(chan struct{}, 16)}
 	handler := k.ConsoleHandler()
+	denials := newDenialLimiter(consoleDenyWindow, consoleDenyMaxPeers)
 	go func() {
 		for {
 			c, err := limited.Accept()
@@ -225,7 +237,17 @@ func (k *Core) ServeConsoleSocket(path string, uid int) (net.Listener, error) {
 				defer c.Close()
 				peerUID, peerPID, ok := consolePeerCred(conn)
 				if !ok || peerUID != uid {
-					k.E.Audit.Record(audit.Event{Result: "console-denied", Reason: "uid refused", Peer: peerString(peerUID, peerPID, ok)})
+					key := peerUID
+					if !ok {
+						key = -1
+					}
+					if log, suppressed := denials.allow(key, time.Now()); log {
+						reason := "uid refused"
+						if suppressed > 0 {
+							reason += " (" + strconv.Itoa(suppressed) + " similar refusals suppressed)"
+						}
+						k.E.Audit.Record(audit.Event{Result: "console-denied", Reason: reason, Peer: peerString(peerUID, peerPID, ok)})
+					}
 					writeConsoleHTTPError(conn, http.StatusForbidden, "peer not authorized")
 					return
 				}
@@ -234,6 +256,61 @@ func (k *Core) ServeConsoleSocket(path string, uid int) (net.Listener, error) {
 		}
 	}()
 	return l, nil
+}
+
+const (
+	consoleDenyWindow   = 10 * time.Second
+	consoleDenyMaxPeers = 256
+)
+
+// denialLimiter coalesces refusal audit records: at most one line per peer
+// UID per window, carrying the number of refusals suppressed since the
+// previous line. State is bounded by maxPeers.
+type denialLimiter struct {
+	mu       sync.Mutex
+	window   time.Duration
+	maxPeers int
+	peers    map[int]*denialState
+}
+
+type denialState struct {
+	last       time.Time
+	suppressed int
+}
+
+func newDenialLimiter(window time.Duration, maxPeers int) *denialLimiter {
+	return &denialLimiter{window: window, maxPeers: maxPeers, peers: map[int]*denialState{}}
+}
+
+// allow reports whether this refusal should be written to the audit log and
+// how many refusals from the same peer were dropped since the last written one.
+func (d *denialLimiter) allow(key int, now time.Time) (bool, int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	st, ok := d.peers[key]
+	if !ok {
+		if len(d.peers) >= d.maxPeers {
+			for k, v := range d.peers {
+				if now.Sub(v.last) >= d.window {
+					delete(d.peers, k)
+				}
+			}
+		}
+		if len(d.peers) >= d.maxPeers {
+			// Table full of active peers: drop the line rather than grow.
+			return false, 0
+		}
+		d.peers[key] = &denialState{last: now}
+		return true, 0
+	}
+	if now.Sub(st.last) < d.window {
+		st.suppressed++
+		return false, 0
+	}
+	n := st.suppressed
+	st.suppressed = 0
+	st.last = now
+	return true, n
 }
 
 func peerString(uid, pid int, ok bool) string {
