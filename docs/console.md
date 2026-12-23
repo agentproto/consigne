@@ -4,16 +4,22 @@ The daemon can expose a **separate** Unix socket for a local, read-only console.
 
 ## Starting
 
+The socket must be placed in a dedicated directory outside the state directory (which stays `0700`) so the allowed user can traverse it. The directory must be owned by the service user and not writable by the group or everyone; mode `0711` is sufficient.
+
 ```sh
+mkdir -p /var/db/consigne.console
+chown consigne:staff /var/db/consigne.console
+chmod 0711 /var/db/consigne.console
+
 consigne serve --state /path/to/state \
-  --console-sock /path/to/state/console.sock \
+  --console-sock /var/db/consigne.console/console.sock \
   --console-uid 501
 ```
 
 - `--console-sock`: absolute path of the Unix socket.
 - `--console-uid`: system UID allowed to connect. The peer is identified through the Unix socket credentials; any other UID is refused.
 
-Both options must be provided together. The socket is created with mode `0600`.
+Both options must be provided together. The socket is created with mode `0666`: the allowed-UID peer check is the access gate, and connections from any other UID are refused with `403` and logged.
 
 ## API
 
@@ -28,9 +34,9 @@ Any other route is refused with `404` and logged. Every accepted call is logged 
 ## CLI
 
 ```sh
-consigne console status --console-sock /path/to/state/console.sock
-consigne console list --console-sock /path/to/state/console.sock --json
-consigne console log --console-sock /path/to/state/console.sock --secret svc/prod --n 20 --json
+consigne console status --console-sock /var/db/consigne.console/console.sock
+consigne console list --console-sock /var/db/consigne.console/console.sock --json
+consigne console log --console-sock /var/db/consigne.console/console.sock --secret svc/prod --n 20 --json
 ```
 
 The socket path can also come from `CONSIGNE_CONSOLE_SOCK`. The CLI accepts no option that would let you supply a secret value.

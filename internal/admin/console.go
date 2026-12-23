@@ -167,8 +167,13 @@ func (k *Core) ConsoleHandler() http.Handler {
 	return mux
 }
 
+// consolePeerCred is the peer-credential lookup used by the console socket;
+// tests can replace it to exercise a non-allowed UID.
+var consolePeerCred = peerCred
+
 // ServeConsoleSocket exposes a read-only console API on a separate Unix socket.
-// The socket is mode 0600 and every request is allowed only from the expected UID.
+// The socket is mode 0666 so the allowed UID can connect across users; every
+// request is allowed only from the expected UID.
 func (k *Core) ServeConsoleSocket(path string, uid int) (net.Listener, error) {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path || uid < 0 {
 		return nil, errors.New("invalid console socket configuration")
@@ -203,7 +208,7 @@ func (k *Core) ServeConsoleSocket(path string, uid int) (net.Listener, error) {
 		l.Close()
 		return nil, errors.New("console socket directory replaced")
 	}
-	if err := os.Chmod(path, 0o600); err != nil {
+	if err := os.Chmod(path, 0o666); err != nil {
 		l.Close()
 		return nil, err
 	}
@@ -218,7 +223,7 @@ func (k *Core) ServeConsoleSocket(path string, uid int) (net.Listener, error) {
 			conn := c.(*limitConn).Conn
 			go func() {
 				defer c.Close()
-				peerUID, peerPID, ok := peerCred(conn)
+				peerUID, peerPID, ok := consolePeerCred(conn)
 				if !ok || peerUID != uid {
 					k.E.Audit.Record(audit.Event{Result: "console-denied", Reason: "uid refused", Peer: peerString(peerUID, peerPID, ok)})
 					writeConsoleHTTPError(conn, http.StatusForbidden, "peer not authorized")

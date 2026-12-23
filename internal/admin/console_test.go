@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -50,6 +51,52 @@ func consoleHTTP(t *testing.T, sock string, method, path string) (int, map[strin
 		}
 	}
 	return resp.StatusCode, h, b
+}
+
+func TestConsoleSocketMode(t *testing.T) {
+	k := newCore(t)
+	sock := filepath.Join(t.TempDir(), "console.sock")
+	ln, err := k.ServeConsoleSocket(sock, os.Getuid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	st, err := os.Stat(sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Mode()&os.ModeSocket == 0 || st.Mode().Perm() != 0o666 {
+		t.Fatalf("console socket mode = %v, want socket 0666", st.Mode())
+	}
+}
+
+func TestConsoleSocketRefusesNonAllowedUID(t *testing.T) {
+	k := newCore(t)
+	uid := os.Getuid()
+	allowed := uid + 1
+	pid := 4242
+	oldPeerCred := consolePeerCred
+	consolePeerCred = func(net.Conn) (int, int, bool) { return allowed, pid, true }
+	defer func() { consolePeerCred = oldPeerCred }()
+
+	logBuf.Reset()
+	sock := filepath.Join(t.TempDir(), "console.sock")
+	ln, err := k.ServeConsoleSocket(sock, uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	code, _, body := consoleHTTP(t, sock, http.MethodGet, "/v1/console/status")
+	if code != http.StatusForbidden {
+		t.Fatalf("expected 403, got %d: %s", code, string(body))
+	}
+	logged := logBuf.String()
+	if !strings.Contains(logged, "console-denied") || !strings.Contains(logged, "uid refused") {
+		t.Fatalf("uid refusal not logged: %s", logged)
+	}
+	if !strings.Contains(logged, "uid="+strconv.Itoa(allowed)) || !strings.Contains(logged, "pid="+strconv.Itoa(pid)) {
+		t.Fatalf("refused peer not logged: %s", logged)
+	}
 }
 
 func TestConsoleSocketReadOnlyAndUID(t *testing.T) {
