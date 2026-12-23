@@ -29,7 +29,7 @@ Read-only by default (`GET/HEAD/OPTIONS`); writing requires `--allow-write`. The
 `go test ./...` · `scripts/e2e.mjs <binary>` (production, end to end) · `scripts/memcheck.mjs <testadapter binary>` · `scripts/leakcheck.sh <testadapter binary> <attack-suite.mjs> <directory>`.
 
 ## Release binaries and reproducible builds
-A version tag (`v*`) builds `consigne-darwin-arm64`, `consigne-linux-amd64` and `consigne-linux-arm64`, publishes them with `SHA256SUMS` as workflow artifacts and attaches them to the GitHub release. Builds use `CGO_ENABLED=0`, `-trimpath` and `-buildvcs=false`. CI verifies reproducibility by building each target twice in separate clean worktrees, and checks macOS arm64 both natively on macOS and cross-compiled on Linux, comparing the bytes with `cmp`.
+A version tag (`v*`) builds `consigne-darwin-arm64`, `consigne-linux-amd64` and `consigne-linux-arm64`, publishes them with `SHA256SUMS` as workflow artifacts and attaches them to the GitHub release. Builds use `CGO_ENABLED=0`, `-trimpath` and `-buildvcs=false`. CI verifies reproducibility by building each target twice in separate clean worktrees and comparing the bytes with `cmp`: the Linux binary and the darwin/arm64 cross-build on a Linux runner, and darwin/arm64 again on a `macos-latest` runner. CI does not compare the native macOS build with the Linux cross-build.
 
 Verify a downloaded binary from the directory containing the binary and `SHA256SUMS`:
 ```
