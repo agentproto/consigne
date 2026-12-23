@@ -1,4 +1,8 @@
-// Package vault: encrypted vault on disk (AES-256-GCM, key derived from the passphrase by PBKDF2-HMAC-SHA256).
+// Package vault: encrypted vault on disk (AES-256-GCM). Two formats:
+//   - v1: one blob, key derived from the passphrase by PBKDF2-HMAC-SHA256 (still readable and writable as is);
+//   - v2: a random master key wrapped by key slots (passphrase, recovery key), one data key per space wrapped by the
+//     master key, one encrypted section per space (see docs/vault-format.md).
+//
 // The plaintext (metadata + values) only lives in secmem buffers, wiped after use.
 package vault
 
@@ -15,12 +19,18 @@ import (
 	"github.com/agentproto/consigne/internal/model"
 	"github.com/agentproto/consigne/internal/secmem"
 	"os"
-	"path/filepath"
 )
 
 const (
 	Iterations = 600_000
 	magic      = "SBV1"
+	// FormatSpaces: file version written when the metadata holds per-space settings (policies, allowed hosts).
+	// Binaries that predate them accept only version 1 and refuse to open the file, so they can neither ignore
+	// the policies nor save over them. A vault without settings stays at version 1.
+	FormatSpaces = 2
+	// FormatKeySlots: header version of the key-slot layout (master key, key slots, one section per space; the
+	// "format v2" of docs/vault-format.md). Versions 1 and FormatSpaces are the older single-blob layout.
+	FormatKeySlots = 3
 )
 
 var ErrBadPassphrase = errors.New("vault: wrong passphrase or altered file")
@@ -38,11 +48,16 @@ type header struct {
 type Meta struct {
 	Secrets   []model.SecretMeta `json:"secrets"`
 	CACertPEM string             `json:"ca_cert_pem,omitempty"`
-	FakeKey   string             `json:"fake_key,omitempty"` // HMAC key for deriving fake tokens (not secret for the agent: it does not reveal the real values)
+	// Spaces: optional per-space settings (policy, allowed hosts), keyed by "project/env" or "legacy". Absent = open.
+	Spaces  map[string]model.SpaceSettings `json:"spaces,omitempty"`
+	FakeKey string                         `json:"fake_key,omitempty"` // HMAC key for deriving fake tokens (not secret for the agent: it does not reveal the real values)
 }
 
 // Content: decrypted content. Values are in secmem buffers.
 type Content struct {
+	// Damaged lists the spaces of a v2 vault whose section failed authentication (tampered, truncated or missing).
+	// The other spaces are opened normally; a damaged section is kept byte for byte on write.
+	Damaged []string
 	Meta    Meta
 	Values  map[string]*secmem.Buf // name -> value
 	CAKey   *secmem.Buf            // CA private key (PKCS#8)
@@ -61,15 +76,33 @@ func (c *Content) Wipe() {
 // Vault: file + master key (in protected memory while unlocked).
 type Vault struct {
 	Path string
-	key  *secmem.Buf
-	salt []byte
-	iter int
+	key  *secmem.Buf // v1: key derived from the passphrase; v2: master key
+	salt []byte      // v1 only
+	iter int         // v1 only
+	// OnSave, if set, is called after every successful write of the vault file (must not block).
+	OnSave func()
+
+	ver     int                        // 1 or 2
+	gen     uint64                     // v2: write generation
+	slots   []slot                     // v2
+	dks     map[string]*secmem.Buf     // v2: data key per healthy space
+	damaged map[string]json.RawMessage // v2: sections kept as found (nil value: section missing)
 }
+
+// Version returns the on-disk format of this vault (1 or 2).
+func (v *Vault) Version() int { return v.ver }
 
 func (v *Vault) Unlocked() bool { return v.key != nil }
 
 // Lock wipes the master key.
-func (v *Vault) Lock() { v.key.Wipe(); v.key = nil }
+func (v *Vault) Lock() {
+	v.key.Wipe()
+	v.key = nil
+	for _, k := range v.dks {
+		k.Wipe()
+	}
+	v.dks = nil
+}
 
 func derive(pass []byte, salt []byte, iter int) (*secmem.Buf, error) {
 	k, err := pbkdf2.Key(sha256.New, string(pass), salt, iter, 32) // the passphrase is copied into a string by the standard API
@@ -81,8 +114,24 @@ func derive(pass []byte, salt []byte, iter int) (*secmem.Buf, error) {
 	return b, nil
 }
 
-// Create initializes a new empty vault.
+// Create initializes a new empty vault (format v2).
 func Create(path string, pass []byte, meta Meta) (*Vault, error) {
+	if _, err := os.Stat(path); err == nil {
+		return nil, errors.New("the vault already exists: " + path)
+	}
+	v, err := newV2(path, pass)
+	if err != nil {
+		return nil, err
+	}
+	if err := v.Save(&Content{Meta: meta, Values: map[string]*secmem.Buf{}}); err != nil {
+		v.Lock()
+		return nil, err
+	}
+	return v, nil
+}
+
+// createV1 initializes a new empty v1 vault (reference format, kept for tests of the migration).
+func createV1(path string, pass []byte, meta Meta) (*Vault, error) {
 	if _, err := os.Stat(path); err == nil {
 		return nil, errors.New("the vault already exists: " + path)
 	}
@@ -92,7 +141,7 @@ func Create(path string, pass []byte, meta Meta) (*Vault, error) {
 	if err != nil {
 		return nil, err
 	}
-	v := &Vault{Path: path, key: key, salt: salt, iter: Iterations}
+	v := &Vault{Path: path, key: key, salt: salt, iter: Iterations, ver: 1}
 	c := &Content{Meta: meta, Values: map[string]*secmem.Buf{}}
 	if err := v.Save(c); err != nil {
 		v.Lock()
@@ -101,16 +150,35 @@ func Create(path string, pass []byte, meta Meta) (*Vault, error) {
 	return v, nil
 }
 
-// Open decrypts the vault with the passphrase.
+// Open decrypts the vault (v1 or v2) with the passphrase.
 func Open(path string, pass []byte) (*Vault, *Content, error) {
+	return open(path, pass, false)
+}
+
+// OpenRecovery decrypts a v2 vault with its recovery key alone (the text printed by recovery-key create).
+func OpenRecovery(path string, recoveryKey []byte) (*Vault, *Content, error) {
+	return open(path, recoveryKey, true)
+}
+
+func open(path string, cred []byte, recovery bool) (*Vault, *Content, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, nil, err
 	}
 	var h header
-	if err := json.Unmarshal(raw, &h); err != nil || h.V != 1 {
+	if err := json.Unmarshal(raw, &h); err != nil {
 		return nil, nil, errors.New("vault: unknown format")
 	}
+	if h.V == FormatKeySlots {
+		return openV2(path, raw, cred, recovery)
+	}
+	if (h.V != 1 && h.V != FormatSpaces) || h.Iter < 1 || h.Iter > maxIter {
+		return nil, nil, errors.New("vault: unknown format")
+	}
+	if recovery {
+		return nil, nil, errors.New("vault: format v1 has no recovery key (consigne migrate-v2)")
+	}
+	pass := cred
 	salt, _ := base64.StdEncoding.DecodeString(h.Salt)
 	nonce, _ := base64.StdEncoding.DecodeString(h.Nonce)
 	ct, _ := base64.StdEncoding.DecodeString(h.CT)
@@ -137,7 +205,7 @@ func Open(path string, pass []byte) (*Vault, *Content, error) {
 		key.Wipe()
 		return nil, nil, err
 	}
-	return &Vault{Path: path, key: key, salt: salt, iter: h.Iter}, c, nil
+	return &Vault{Path: path, key: key, salt: salt, iter: h.Iter, ver: 1}, c, nil
 }
 
 func newGCM(k []byte) (cipher.AEAD, error) {
@@ -150,8 +218,11 @@ func newGCM(k []byte) (cipher.AEAD, error) {
 func aad(h header) []byte { return []byte(magic + "|" + h.KDF + "|" + h.Salt) }
 
 // Plaintext: [4 B meta length][JSON meta][4 B blob count]{[2 B name length][name][4 B length][bytes]}
-func encodePlain(c *Content) (*secmem.Buf, error) {
-	meta, err := json.Marshal(c.Meta)
+func encodePlain(c *Content) (*secmem.Buf, error) { return encodePlainMeta(c.Meta, c) }
+
+// encodePlainMeta: like encodePlain, with an explicit metadata value (v2 sections carry their own).
+func encodePlainMeta(metaVal any, c *Content) (*secmem.Buf, error) {
+	meta, err := json.Marshal(metaVal)
 	if err != nil {
 		return nil, err
 	}
@@ -189,6 +260,12 @@ func encodePlain(c *Content) (*secmem.Buf, error) {
 }
 
 func decodePlain(p []byte) (*Content, error) {
+	c, err := decodePlainMeta(p, nil)
+	return c, err
+}
+
+// decodePlainMeta: metaOut receives the metadata (default: Content.Meta).
+func decodePlainMeta(p []byte, metaOut any) (*Content, error) {
 	bad := errors.New("vault: corrupted content")
 	if len(p) < 8 {
 		return nil, bad
@@ -198,7 +275,10 @@ func decodePlain(p []byte) (*Content, error) {
 		return nil, bad
 	}
 	c := &Content{Values: map[string]*secmem.Buf{}}
-	if err := json.Unmarshal(p[4:4+ml], &c.Meta); err != nil {
+	if metaOut == nil {
+		metaOut = &c.Meta
+	}
+	if err := json.Unmarshal(p[4:4+ml], metaOut); err != nil {
 		return nil, bad
 	}
 	n := 4 + ml
@@ -233,32 +313,51 @@ func decodePlain(p []byte) (*Content, error) {
 	return c, nil
 }
 
-// Save re-encrypts the whole content (fresh nonce on every write) and replaces the file atomically (0600).
+// Save re-encrypts the whole content (fresh nonce on every write) and replaces the file atomically (0600, fsync).
 func (v *Vault) Save(c *Content) error {
 	if v.key == nil {
 		return errors.New("vault locked")
 	}
+	var out []byte
+	var err error
+	prevGen := v.gen
+	if v.ver == 2 {
+		out, err = v.encodeV2(c)
+	} else {
+		out, err = v.encodeV1(c)
+	}
+	if err != nil {
+		v.gen = prevGen
+		return err
+	}
+	if err := writeFileAtomic(v.Path, out); err != nil {
+		v.gen = prevGen
+		return err
+	}
+	if v.OnSave != nil {
+		v.OnSave()
+	}
+	return nil
+}
+
+func (v *Vault) encodeV1(c *Content) ([]byte, error) {
 	plain, err := encodePlain(c)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer plain.Wipe()
 	g, err := newGCM(v.key.Bytes())
 	if err != nil {
-		return err
+		return nil, err
 	}
 	nonce := make([]byte, g.NonceSize())
 	rand.Read(nonce)
-	h := header{V: 1, KDF: "pbkdf2-hmac-sha256", Iter: v.iter, Salt: base64.StdEncoding.EncodeToString(v.salt), Nonce: base64.StdEncoding.EncodeToString(nonce)}
+	ver := 1
+	if len(c.Meta.Spaces) > 0 {
+		ver = FormatSpaces
+	}
+	h := header{V: ver, KDF: "pbkdf2-hmac-sha256", Iter: v.iter, Salt: base64.StdEncoding.EncodeToString(v.salt), Nonce: base64.StdEncoding.EncodeToString(nonce)}
 	ct := g.Seal(nil, nonce, plain.Bytes(), aad(h))
 	h.CT = base64.StdEncoding.EncodeToString(ct)
-	out, _ := json.Marshal(h)
-	tmp := v.Path + ".tmp"
-	if err := os.MkdirAll(filepath.Dir(v.Path), 0o700); err != nil {
-		return err
-	}
-	if err := os.WriteFile(tmp, out, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, v.Path)
+	return json.Marshal(h)
 }

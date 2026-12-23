@@ -148,6 +148,7 @@ func (e *Engine) evaluate(r *Req) *Decision {
 		user     string
 		scheme   string
 		undecl   int
+		gate     string // non-empty: the space policy refuses this secret for this session
 	}
 	var used []*use
 	cur := e.sessions[r.Session]
@@ -163,6 +164,13 @@ func (e *Engine) evaluate(r *Req) *Decision {
 			}
 		}
 		u := &use{s: s}
+		if cur != nil && cur.Agent {
+			if e.Gate == nil { // fail closed: an agent session is never served without the space policy
+				u.gate = "space policy unavailable (fail-closed)"
+			} else if ok, why := e.Gate(cur.Label, cur.Caller, s.Name); !ok {
+				u.gate = why
+			}
+		}
 		for name, vals := range r.Header {
 			for _, v := range vals {
 				matched := false
@@ -209,8 +217,14 @@ func (e *Engine) evaluate(r *Req) *Decision {
 		if s.Sign == "" && len(u.declared) > max {
 			return deny(403, "fake token repeated ("+s.Name+")")
 		}
+		if u.gate != "" {
+			return &Decision{Status: 403, Reason: u.gate + " (" + s.Name + ")", Secrets: []string{s.Name}, Space: model.SpaceOf(s.Name)}
+		}
 		if !originAllowed(s, r.Authority) {
 			return deny(403, "secret not allowed for this host ("+s.Name+")")
+		}
+		if e.HostOK != nil && !e.HostOK(s.Name, r.Authority) {
+			return &Decision{Status: 403, Reason: "host not in the allowed hosts of the space (" + s.Name + ")", Secrets: []string{s.Name}, Space: model.SpaceOf(s.Name)}
 		}
 		if len(s.Rule.Methods) > 0 && !contains(s.Rule.Methods, r.Method) {
 			return deny(403, "method not allowed for this secret ("+s.Name+")")

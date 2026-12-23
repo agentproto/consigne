@@ -38,6 +38,17 @@ type Session struct {
 	Spaces map[string]bool
 	// Strict: the session's blind tunnels refuse private and link-local addresses.
 	Strict bool
+	// Agent: opened on the agent lane; subject to the space gate (Engine.Gate).
+	Agent bool
+	// Caller: the peer identity the daemon attested when the session was opened (agent lane).
+	Caller Caller
+}
+
+// Caller: identity of the process that opened a session, as attested by the kernel on the Unix socket.
+// OK is false when the socket gives no credentials.
+type Caller struct {
+	UID int
+	OK  bool
 }
 
 type Engine struct {
@@ -52,6 +63,13 @@ type Engine struct {
 	Audit     *audit.Log
 	// Unknown: handling of a host without a rule — "open" (relayed, CONNECT as a blind tunnel) or "closed" (refused).
 	Unknown string
+	// Gate (optional): may the agent-lane session labelled `label` have the secret `secret` injected? It is
+	// consulted on every request, so an expired or revoked grant cuts sessions that are already open. It is called
+	// with the engine lock held and must not call back into the engine.
+	Gate func(label string, caller Caller, secret string) (ok bool, reason string)
+	// HostOK (optional): may the secret be injected for this host:port? (allowed hosts of its space). Same
+	// constraints as Gate.
+	HostOK func(secret, authority string) bool
 	// PlainUpstream: (tests only) the upstream of an intercepted session is reached over plain HTTP.
 	PlainUpstream bool
 }
@@ -192,6 +210,22 @@ func (e *Engine) SetSpaces(id string, spaces []string) {
 		for _, sp := range spaces {
 			s.Spaces[sp] = true
 		}
+	}
+	e.mu.Unlock()
+}
+
+// SetSpaceHooks installs the space policy hooks (see Gate and HostOK).
+func (e *Engine) SetSpaceHooks(gate func(label string, caller Caller, secret string) (bool, string), hostOK func(secret, authority string) bool) {
+	e.mu.Lock()
+	e.Gate, e.HostOK = gate, hostOK
+	e.mu.Unlock()
+}
+
+// SetAgent marks a session as opened on the agent lane (see Session.Agent).
+func (e *Engine) SetAgent(id string, c Caller) {
+	e.mu.Lock()
+	if s := e.sessions[id]; s != nil {
+		s.Agent, s.Caller = true, c
 	}
 	e.mu.Unlock()
 }
@@ -429,6 +463,11 @@ func MakePatterns(v []byte) []*secmem.Buf {
 		secmem.Zero(enc)
 	}
 	return out
+}
+
+// HostAllowed: "host", "host:port" or "*.suffix" list against a host:port authority (empty list: false).
+func HostAllowed(list []string, authority string) bool {
+	return matchAllow(list, NormAuthority("https", authority))
 }
 
 // matchAllow: "host", "host:port" or "*.suffix" against a normalized authority.
