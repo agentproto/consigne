@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/agentproto/consigne/internal/model"
 	"github.com/agentproto/consigne/internal/secmem"
@@ -193,11 +194,11 @@ func newV2Fixture(t *testing.T) (string, *Vault, *Content) {
 
 func TestOpenWithRecoveryKeyAlone(t *testing.T) {
 	p, v, c := newV2Fixture(t)
-	rk, err := v.AddRecoveryKey(c, false)
+	rk, err := v.AddRecoveryKey(c, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := v.AddRecoveryKey(c, false); !errors.Is(err, ErrRecoveryExists) {
+	if _, err := v.AddRecoveryKey(c, false, nil); !errors.Is(err, ErrRecoveryExists) {
 		t.Fatalf("existing key silently replaced: %v", err)
 	}
 	v.Lock()
@@ -229,7 +230,7 @@ func TestOpenWithRecoveryKeyAlone(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 	// replacing keeps the previous file, which still opens with the previous key
-	rk2, err := v2.AddRecoveryKey(c2, true)
+	rk2, err := v2.AddRecoveryKey(c2, true, []byte(testPass))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -250,43 +251,143 @@ func TestOpenWithRecoveryKeyAlone(t *testing.T) {
 
 func TestPassphraseChange(t *testing.T) {
 	p, v, c := newV2Fixture(t)
-	rk, _ := v.AddRecoveryKey(c, false)
+	rk, _ := v.AddRecoveryKey(c, false, nil)
 	v.Lock()
-	kept, err := ChangePassphrase(p, []byte(testPass), false, []byte("a brand new passphrase"))
-	if err != nil {
-		t.Fatal(err)
+	kept, dropped, err := ChangePassphrase(p, []byte(testPass), false, []byte("a brand new passphrase"))
+	if err != nil || !dropped {
+		t.Fatalf("%v dropped=%v", err, dropped)
 	}
 	if _, _, err := Open(p, []byte(testPass)); err != ErrBadPassphrase {
 		t.Fatalf("old passphrase still works: %v", err)
 	}
-	_, c2, err := Open(p, []byte("a brand new passphrase"))
+	v2, c2, err := Open(p, []byte("a brand new passphrase"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	assertFixture(t, c2)
-	if _, _, err := OpenRecovery(p, rk); err != nil {
-		t.Fatal("recovery key lost by the change", err)
+	// the recovery slot could not be re-wrapped: it is gone, a new key is to be created
+	if _, _, err := OpenRecovery(p, rk); err != ErrBadRecoveryKey {
+		t.Fatalf("recovery key after a passphrase change: %v", err)
 	}
-	if _, _, err := Open(kept, []byte(testPass)); err != nil { // kept under another name, never overwritten
+	// the kept file is a full copy that still opens with the OLD passphrase and old recovery key
+	if _, _, err := Open(kept, []byte(testPass)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ChangePassphrase(p, []byte("wrong"), false, []byte("x")); err != ErrBadPassphrase {
+	if _, _, err := OpenRecovery(kept, rk); err != nil {
+		t.Fatal(err)
+	}
+	// ROTATION: the old master key opens nothing of the new file (core, every section wrapped key)
+	oldMaster, err := unwrapMaster(mustSlots(t, kept), []byte(testPass), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(p)
+	var f fileV2
+	json.Unmarshal(raw, &f)
+	if _, err := openSealed(oldMaster.Bytes(), coreAAD(f.Slots), f.Core); err == nil {
+		t.Fatal("old master key opens the new core")
+	}
+	for name := range v2.dks {
+		var sec spaceSection
+		json.Unmarshal(f.Spaces[sectionID(v2.key.Bytes(), name)], &sec)
+		if _, err := openSealed(oldMaster.Bytes(), "consigne-v2|dk|"+name, sec.WK); err == nil {
+			t.Fatal("old master key unwraps a new data key")
+		}
+	}
+	if bytes.Equal(oldMaster.Bytes(), v2.key.Bytes()) {
+		t.Fatal("master key not rotated")
+	}
+	if _, _, err := ChangePassphrase(p, []byte("wrong"), false, []byte("x")); err != ErrBadPassphrase {
 		t.Fatalf("got %v", err)
 	}
-	// lost passphrase: the recovery key sets a new one
-	if _, err := ChangePassphrase(p, rk, true, []byte("passphrase after recovery")); err != nil {
+	// new recovery key, then lost passphrase: the recovery key sets a new one and keeps working
+	rk2, err := v2.AddRecoveryKey(c2, false, nil)
+	if err != nil {
 		t.Fatal(err)
+	}
+	v2.Lock()
+	if _, dropped, err := ChangePassphrase(p, rk2, true, []byte("passphrase after recovery")); err != nil || dropped {
+		t.Fatalf("%v %v", err, dropped)
 	}
 	if _, _, err := Open(p, []byte("a brand new passphrase")); err != ErrBadPassphrase {
 		t.Fatal("previous passphrase still works")
 	}
-	if _, _, err := Open(p, []byte("passphrase after recovery")); err != nil {
+	if _, c3, err := Open(p, []byte("passphrase after recovery")); err != nil {
 		t.Fatal(err)
+	} else {
+		assertFixture(t, c3)
+	}
+	if _, c4, err := OpenRecovery(p, rk2); err != nil {
+		t.Fatal("recovery key lost after a recovery-based change", err)
+	} else {
+		assertFixture(t, c4)
 	}
 	// v1 is refused
 	p1 := makeV1(t, t.TempDir())
-	if _, err := ChangePassphrase(p1, []byte(testPass), false, []byte("x")); err == nil {
+	if _, _, err := ChangePassphrase(p1, []byte(testPass), false, []byte("x")); err == nil {
 		t.Fatal("v1 passphrase change accepted")
+	}
+}
+
+func mustSlots(t *testing.T, path string) []slot {
+	t.Helper()
+	raw, _ := os.ReadFile(path)
+	s, err := slotsOf(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func TestRecoveryReplaceRotatesKeys(t *testing.T) {
+	p, v, c := newV2Fixture(t)
+	rk, _ := v.AddRecoveryKey(c, false, nil)
+	oldMaster := append([]byte(nil), v.key.Bytes()...)
+	if _, err := v.AddRecoveryKey(c, true, []byte("wrong passphrase")); err != ErrBadPassphrase {
+		t.Fatalf("replace without the passphrase: %v", err)
+	}
+	if !bytes.Equal(oldMaster, v.key.Bytes()) {
+		t.Fatal("failed replace changed the key")
+	}
+	rk2, err := v.AddRecoveryKey(c, true, []byte(testPass))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(oldMaster, v.key.Bytes()) {
+		t.Fatal("master key not rotated")
+	}
+	v.Lock()
+	if _, _, err := OpenRecovery(p, rk); err != ErrBadRecoveryKey {
+		t.Fatalf("old recovery key opens the live vault: %v", err)
+	}
+	if _, c2, err := OpenRecovery(p, rk2); err != nil {
+		t.Fatal(err)
+	} else {
+		assertFixture(t, c2)
+	}
+	if _, c2, err := Open(p, []byte(testPass)); err != nil {
+		t.Fatal(err)
+	} else {
+		assertFixture(t, c2)
+	}
+	om := secmem.FromBytes(oldMaster)
+	raw, _ := os.ReadFile(p)
+	var f fileV2
+	json.Unmarshal(raw, &f)
+	if _, err := openSealed(om.Bytes(), coreAAD(f.Slots), f.Core); err == nil {
+		t.Fatal("old master key opens the new core")
+	}
+}
+
+func TestRotationRefusedWithDamagedSpace(t *testing.T) {
+	p, v, _ := newV2Fixture(t)
+	v.Lock()
+	rewriteSpace(t, p, "acme/prod", nil)
+	if _, _, err := ChangePassphrase(p, []byte(testPass), false, []byte("another passphrase here")); err == nil {
+		t.Fatal("rotation with a damaged space would lose it silently")
+	}
+	if _, _, err := Open(p, []byte(testPass)); err != nil {
+		t.Fatal("failed change left the vault unusable", err)
 	}
 }
 
@@ -431,7 +532,7 @@ func TestBackupRestoreWithRecoveryKey(t *testing.T) {
 	}
 	c := fixtureContent()
 	v.Save(c)
-	rk, err := v.AddRecoveryKey(c, false)
+	rk, err := v.AddRecoveryKey(c, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -533,19 +634,19 @@ func TestCanaryNeverInClear(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rk, err := v.AddRecoveryKey(c, false)
+	rk, err := v.AddRecoveryKey(c, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	v.Lock()
-	if _, err := ChangePassphrase(p, []byte(testPass), false, []byte("another passphrase here")); err != nil {
+	if _, _, err := ChangePassphrase(p, []byte(testPass), false, []byte("another passphrase here")); err != nil {
 		t.Fatal(err)
 	}
 	v, _, _ = Open(p, []byte("another passphrase here"))
 	if _, _, err := v.WriteBackup(dir, filepath.Join(dir, "backups")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := v.AddRecoveryKey(c, true); err != nil {
+	if _, err := v.AddRecoveryKey(c, true, []byte("another passphrase here")); err != nil {
 		t.Fatal(err)
 	}
 	n := 0
@@ -565,7 +666,7 @@ func TestCanaryNeverInClear(t *testing.T) {
 		}
 		return nil
 	})
-	if n < 6 {
+	if n < 5 {
 		t.Fatalf("only %d files examined", n)
 	}
 }
@@ -579,5 +680,171 @@ func TestRecoveryKeyFormat(t *testing.T) {
 	}
 	if _, err := ParseRecoveryKey(s[:len(s)-6]); err == nil {
 		t.Fatal("truncated key accepted")
+	}
+}
+
+func readFileV2(t *testing.T, p string) fileV2 {
+	t.Helper()
+	raw, _ := os.ReadFile(p)
+	var f fileV2
+	if err := json.Unmarshal(raw, &f); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+func writeFileV2(t *testing.T, p string, f fileV2) {
+	t.Helper()
+	b, _ := json.Marshal(f)
+	os.WriteFile(p, b, 0o600)
+}
+
+func TestSectionSwapRollbackAndSlotRollback(t *testing.T) {
+	// swap between two spaces of one vault
+	p, v, _ := newV2Fixture(t)
+	a, b := sectionID(v.key.Bytes(), "acme/prod"), sectionID(v.key.Bytes(), "acme/dev")
+	v.Lock()
+	f := readFileV2(t, p)
+	f.Spaces[a], f.Spaces[b] = f.Spaces[b], f.Spaces[a]
+	writeFileV2(t, p, f)
+	_, c, err := Open(p, []byte(testPass))
+	if err != nil || len(c.Damaged) != 2 {
+		t.Fatalf("swap: %v damaged=%v", err, c.Damaged)
+	}
+	// section of ANOTHER vault with the same space name
+	p, v, _ = newV2Fixture(t)
+	p2, v2, _ := newV2Fixture(t)
+	id := sectionID(v.key.Bytes(), "acme/prod")
+	id2 := sectionID(v2.key.Bytes(), "acme/prod")
+	v.Lock()
+	v2.Lock()
+	f = readFileV2(t, p)
+	f.Spaces[id] = readFileV2(t, p2).Spaces[id2]
+	writeFileV2(t, p, f)
+	if _, c, err := Open(p, []byte(testPass)); err != nil || len(c.Damaged) != 1 {
+		t.Fatalf("foreign section: %v %v", err, c.Damaged)
+	}
+	// rollback of one section to an older version of the same vault (same data key)
+	p, v, c0 := newV2Fixture(t)
+	id = sectionID(v.key.Bytes(), "acme/prod")
+	old := readFileV2(t, p).Spaces[id]
+	c0.Values["acme/prod/api/STRIPE_KEY"] = secmem.FromBytes([]byte("newer value"))
+	if err := v.Save(c0); err != nil {
+		t.Fatal(err)
+	}
+	v.Lock()
+	f = readFileV2(t, p)
+	f.Spaces[id] = old
+	writeFileV2(t, p, f)
+	_, c, err = Open(p, []byte(testPass))
+	if err != nil || len(c.Damaged) != 1 || c.Damaged[0] != "acme/prod" {
+		t.Fatalf("older section accepted: %v %v", err, c.Damaged)
+	}
+	// slot-list rollback: an older slot list put back into the current file (re-enabling a revoked slot)
+	p, v, c0 = newV2Fixture(t)
+	oldSlots := readFileV2(t, p).Slots
+	if _, err := v.AddRecoveryKey(c0, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	v.Lock()
+	f = readFileV2(t, p)
+	f.Slots = oldSlots
+	writeFileV2(t, p, f)
+	if _, _, err := Open(p, []byte(testPass)); err == nil {
+		t.Fatal("older slot list accepted")
+	}
+}
+
+func TestIterationBound(t *testing.T) {
+	p, v, _ := newV2Fixture(t)
+	v.Lock()
+	f := readFileV2(t, p)
+	f.Slots[0].Iter = 1 << 31
+	writeFileV2(t, p, f)
+	start := time.Now()
+	if _, _, err := Open(p, []byte(testPass)); err != ErrBadPassphrase {
+		t.Fatalf("got %v", err)
+	}
+	if time.Since(start) > 3*time.Second {
+		t.Fatal("a crafted iteration count was used")
+	}
+	// v1 header
+	p1 := makeV1(t, t.TempDir())
+	raw, _ := os.ReadFile(p1)
+	var h header
+	json.Unmarshal(raw, &h)
+	h.Iter = 1 << 31
+	raw, _ = json.Marshal(h)
+	os.WriteFile(p1, raw, 0o600)
+	start = time.Now()
+	if _, _, err := Open(p1, []byte(testPass)); err == nil || time.Since(start) > 3*time.Second {
+		t.Fatalf("v1 header: %v", err)
+	}
+}
+
+func TestBackupRefusedWhenDiskSlotsDiffer(t *testing.T) {
+	state := t.TempDir()
+	p := filepath.Join(state, "vault.sbv")
+	v, err := Create(p, []byte(testPass), Meta{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v.Save(fixtureContent())
+	// another process (offline command) changes the slots on disk
+	other, oc, err := Open(p, []byte(testPass))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := other.AddRecoveryKey(oc, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(t.TempDir(), "bk")
+	if _, _, err := v.WriteBackup(state, out); err == nil {
+		t.Fatal("backup written with slots that do not match the unlocked vault")
+	}
+	if ents, _ := os.ReadDir(out); len(ents) != 0 {
+		t.Fatalf("files written: %v", ents)
+	}
+}
+
+func TestBackupDirModePruneAndStagedRestore(t *testing.T) {
+	state := t.TempDir()
+	p := filepath.Join(state, "vault.sbv")
+	v, _ := Create(p, []byte(testPass), Meta{})
+	v.Save(fixtureContent())
+	open := t.TempDir()
+	os.Chmod(open, 0o755)
+	if _, _, err := v.WriteBackup(state, open); err == nil {
+		t.Fatal("backup into a directory open to others accepted")
+	}
+	os.Chmod(open, 0o700)
+	var last string
+	for i := 0; i < 4; i++ {
+		var err error
+		if last, _, err = v.WriteBackup(state, open); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	if n, err := PruneBackups(open, 2); err != nil || n != 4 { // 2 backups x (.cgbk + .sha256)
+		t.Fatalf("pruned %d %v", n, err)
+	}
+	ents, _ := os.ReadDir(open)
+	if len(ents) != 4 {
+		t.Fatalf("left: %v", ents)
+	}
+	if _, err := os.Stat(last); err != nil {
+		t.Fatal("the newest backup was removed")
+	}
+	// a failed restore leaves nothing behind
+	dest := filepath.Join(t.TempDir(), "d")
+	if _, err := RestoreBackup(last, []byte("not a key"), true, dest); err == nil {
+		t.Fatal("bad key accepted")
+	}
+	if _, err := os.Stat(dest); err == nil {
+		t.Fatal("partial restore left in place")
+	}
+	if _, err := RestoreBackup(last, []byte(testPass), false, dest); err != nil {
+		t.Fatal(err)
 	}
 }

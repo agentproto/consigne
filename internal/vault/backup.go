@@ -14,6 +14,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -33,6 +34,9 @@ type backupHeader struct {
 	Slots   []slot `json:"slots"`
 	Nonce   string `json:"nonce"`
 }
+
+// maxIter bounds the PBKDF2 rounds read from an unauthenticated header (a crafted file must not hang a command).
+const maxIter = 10_000_000
 
 var (
 	ErrBadBackup = errors.New("backup: unreadable or altered file")
@@ -102,6 +106,9 @@ func (v *Vault) WriteBackup(stateDir, outDir string) (path, sum string, err erro
 	if err != nil {
 		return "", "", err
 	}
+	if a, _ := json.Marshal(slots); func() bool { b, _ := json.Marshal(v.slots); return !bytes.Equal(a, b) }() {
+		return "", "", errors.New("backup: the vault file on disk no longer matches the unlocked vault (changed by another process); nothing written")
+	}
 	var tb bytes.Buffer
 	zw := gzip.NewWriter(&tb)
 	tw := tar.NewWriter(zw)
@@ -135,7 +142,11 @@ func (v *Vault) WriteBackup(stateDir, outDir string) (path, sum string, err erro
 	out.Write(hj)
 	out.Write(ct)
 
-	if err := os.MkdirAll(outDir, 0o700); err != nil {
+	// the backup must open with the master key before it is trusted
+	if chk, err := openPayload(v.key.Bytes(), backupHeader{V: 1, Nonce: b64(nonce)}, hj, ct); err != nil || len(chk) != len(files) {
+		return "", "", errors.New("backup: self-check failed; nothing written")
+	}
+	if err := checkOutDir(outDir); err != nil {
 		return "", "", err
 	}
 	base := "consigne-backup-" + now.Format("20060102T150405.000Z") + ".cgbk"
@@ -157,6 +168,53 @@ func (v *Vault) WriteBackup(stateDir, outDir string) (path, sum string, err erro
 	}
 	syncDir(outDir)
 	return final, sum, nil
+}
+
+// checkOutDir creates the backup directory (0700) or checks that an existing one is not open to group/others.
+func checkOutDir(dir string) error {
+	st, err := os.Stat(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return os.MkdirAll(dir, 0o700)
+	}
+	if err != nil {
+		return err
+	}
+	if !st.IsDir() {
+		return errors.New("backup: " + dir + " is not a directory")
+	}
+	if st.Mode().Perm()&0o077 != 0 {
+		return fmt.Errorf("backup: %s is accessible by others (mode %v): chmod 700 it first", dir, st.Mode().Perm())
+	}
+	return nil
+}
+
+// PruneBackups keeps the newest keep backups (".cgbk" and its ".sha256") of dir and removes the older ones.
+// keep <= 0 keeps everything. Only files that this package names are touched.
+func PruneBackups(dir string, keep int) (removed int, err error) {
+	if keep <= 0 {
+		return 0, nil
+	}
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return 0, err
+	}
+	var names []string
+	for _, e := range ents {
+		n := e.Name()
+		if e.Type().IsRegular() && strings.HasPrefix(n, "consigne-backup-") && strings.HasSuffix(n, ".cgbk") {
+			names = append(names, n)
+		}
+	}
+	sort.Strings(names) // the UTC time in the name sorts chronologically
+	for len(names) > keep {
+		for _, n := range []string{names[0], names[0] + ".sha256"} {
+			if err := os.Remove(filepath.Join(dir, n)); err == nil {
+				removed++
+			}
+		}
+		names = names[1:]
+	}
+	return removed, nil
 }
 
 // VerifyBackupSum checks a backup file against its ".sha256" companion (a missing companion is an error).
@@ -201,7 +259,12 @@ func OpenBackup(path string, cred []byte, recovery bool) (map[string][]byte, err
 		return nil, err
 	}
 	defer master.Wipe()
-	g, err := newGCM(master.Bytes())
+	return openPayload(master.Bytes(), h, hj, ct)
+}
+
+// openPayload decrypts and unpacks a backup body with the master key.
+func openPayload(master []byte, h backupHeader, hj, ct []byte) (map[string][]byte, error) {
+	g, err := newGCM(master)
 	if err != nil {
 		return nil, err
 	}
@@ -220,6 +283,7 @@ func OpenBackup(path string, cred []byte, recovery bool) (map[string][]byte, err
 	}
 	tr := tar.NewReader(zr)
 	files := map[string][]byte{}
+	budget := int64(maxRestoreBytes)
 	for {
 		hd, err := tr.Next()
 		if err == io.EOF {
@@ -231,14 +295,20 @@ func OpenBackup(path string, cred []byte, recovery bool) (map[string][]byte, err
 		if !allowedBackupName(hd.Name) || hd.Typeflag != tar.TypeReg {
 			return nil, fmt.Errorf("backup: unexpected entry %q", hd.Name)
 		}
-		b, err := io.ReadAll(io.LimitReader(tr, 1<<30))
+		b, err := io.ReadAll(io.LimitReader(tr, budget+1))
 		if err != nil {
 			return nil, ErrBadBackup
+		}
+		if budget -= int64(len(b)); budget < 0 {
+			return nil, errors.New("backup: content larger than the allowed total size")
 		}
 		files[hd.Name] = b
 	}
 	return files, nil
 }
+
+// maxRestoreBytes bounds the total size of a backup's files once decompressed.
+const maxRestoreBytes = 1 << 30
 
 func allowedBackupName(n string) bool {
 	for _, a := range BackupFiles {
@@ -267,20 +337,33 @@ func RestoreBackup(path string, cred []byte, recovery bool, destDir string) ([]s
 	if ents, err := os.ReadDir(destDir); err == nil && len(ents) > 0 {
 		return nil, errors.New("restore: " + destDir + " is not empty; nothing overwritten")
 	}
-	if err := os.MkdirAll(destDir, 0o700); err != nil {
+	// staged in a sibling directory, then renamed: a failure never leaves a partial restore in place
+	parent := filepath.Dir(filepath.Clean(destDir))
+	if err := os.MkdirAll(parent, 0o700); err != nil {
+		return nil, err
+	}
+	stage, err := os.MkdirTemp(parent, ".restore-")
+	if err != nil {
 		return nil, err
 	}
 	var names []string
 	for n, b := range files {
-		dst := filepath.Join(destDir, filepath.FromSlash(n))
-		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
-			return nil, err
+		dst := filepath.Join(stage, filepath.FromSlash(n))
+		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err == nil {
+			err = writeSynced(dst, b, false)
 		}
-		if err := writeSynced(dst, b, false); err != nil {
+		if err != nil {
+			os.RemoveAll(stage)
 			return nil, err
 		}
 		names = append(names, n)
 	}
+	os.Remove(destDir) // an empty directory made beforehand; fails (and is kept) if it is not empty
+	if err := os.Rename(stage, destDir); err != nil {
+		os.RemoveAll(stage)
+		return nil, err
+	}
+	syncDir(parent)
 	return names, nil
 }
 
@@ -304,7 +387,7 @@ func unwrapMaster(slots []slot, cred []byte, recovery bool) (*secmem.Buf, error)
 		return nil, ErrBadRecoveryKey
 	}
 	for _, s := range slots {
-		if s.Type != slotPass || s.Iter < 1 {
+		if s.Type != slotPass || s.Iter < 1 || s.Iter > maxIter {
 			continue
 		}
 		kek, err := derive(cred, unb64(s.Salt), s.Iter)

@@ -16,11 +16,11 @@ func TestRecoveryKeyThroughCore(t *testing.T) {
 	if _, err := k.AddOpts("acme/prod/api/K", []byte("TEST_CANARY_SECRET_recovery_core"), rule0, AddOpts{}); err != nil {
 		t.Fatal(err)
 	}
-	rk, err := k.RecoveryKeyCreate(false)
+	rk, err := k.RecoveryKeyCreate(false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := k.RecoveryKeyCreate(false); err == nil {
+	if _, err := k.RecoveryKeyCreate(false, nil); err == nil {
 		t.Fatal("existing recovery key replaced without being asked")
 	}
 	if bytes.Contains(logBuf.Bytes(), rk) || !strings.Contains(logBuf.String(), `"recovery-key"`) {
@@ -32,6 +32,22 @@ func TestRecoveryKeyThroughCore(t *testing.T) {
 	}
 	if string(c.Values["acme/prod/api/K"].Bytes()) != "TEST_CANARY_SECRET_recovery_core" {
 		t.Fatal("value differs")
+	}
+	if _, err := k.RecoveryKeyCreate(true, []byte("wrong passphrase!!")); err == nil {
+		t.Fatal("replace accepted without the passphrase")
+	}
+	rk2, err := k.RecoveryKeyCreate(true, []byte("test passphrase 123"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := vault.OpenRecovery(k.VaultPath(), rk); err == nil {
+		t.Fatal("old recovery key opens the rotated vault")
+	}
+	if _, _, err := vault.OpenRecovery(k.VaultPath(), rk2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := k.AddOpts("acme/prod/api/K2", []byte("TEST_CANARY_SECRET_after_rotation"), rule0, AddOpts{}); err != nil { // the daemon keeps working on the new keys
+		t.Fatal(err)
 	}
 	if n, _ := vault.FileVersion(k.VaultPath()); n != 2 {
 		t.Fatalf("a new vault is v%d", n)
@@ -76,7 +92,7 @@ func TestBackupAfterWriteDebouncedAndOnDemand(t *testing.T) {
 		t.Fatal(err)
 	}
 	// the backup opens with the recovery key alone
-	rk, _ := k.RecoveryKeyCreate(false)
+	rk, _ := k.RecoveryKeyCreate(false, nil)
 	p, err := k.BackupNow()
 	if err != nil {
 		t.Fatal(err)

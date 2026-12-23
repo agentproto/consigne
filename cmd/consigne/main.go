@@ -50,7 +50,7 @@ Getting started
            [--agent-sock-public [--agent-sock-dir DIR]]   agent.sock (0666, run/exec/fill routes only) in <state>.pub, a NEIGHBORING directory; the state stays 0700
            [--browser-sock PATH --browser-verify-key F --browser-uid UID]   signed browser access
            [--console-sock PATH --console-uid UID]   read-only console socket (metadata, log, status)
-           [--backup-dir DIR]   encrypted backup of the state in DIR after each vault write (debounced) and once a day (vault v2)
+           [--backup-dir DIR [--backup-keep N]]   encrypted backup of the state in DIR (0700) after each vault write (debounced) and once a day (vault v2); keeps the newest 30 (0 = all)
            [--agent-allow-host H,…] [--agent-max-ttl 1h] [--agent-uid N,…] [--agent-require-scope]   tunnel hosts, maximum session duration, admitted users (set by the human)
   doctor   [--state DIR] [--json]                  checks permissions, socket, vault, local authority, log, environment
 
@@ -58,8 +58,9 @@ Vault format v2: per-space keys, key slots, recovery key, backups  (nothing take
   migrate-v2 [--state DIR] [--passphrase-file F]   v1 -> v2, same passphrase; the v1 file is kept under another name (daemon stopped)
   passphrase change [--state DIR] [--recovery] [--passphrase-file F] [--new-passphrase-file F]
                                                    new passphrase (daemon stopped); --recovery: the recovery key replaces the old passphrase
-  recovery-key create [--replace]                  prints a recovery key ONCE, on this terminal (daemon unlocked)
+  recovery-key create [--replace [--passphrase-file F]]   prints a recovery key ONCE, on this terminal (daemon unlocked); --replace rotates the keys
   backup   --out DIR [--state DIR] [--passphrase-file F]   encrypted copy of vault, audit log, requests, profiles + SHA-256
+  kept     list | remove (--all | FILE…)           the vault files kept by migrate-v2, passphrase change, recovery-key create --replace
   restore  BACKUP --to NEW_DIR [--with-passphrase] opens a backup with the recovery key alone and writes it into NEW_DIR
 
 Secrets  (the value is read from standard input, no echo; never from arguments)
@@ -268,13 +269,15 @@ func main() {
 		fmt.Printf("Vault created in %s\n  local authority: %s\nNext:\n  consigne serve --state %s          (in another terminal)\n  consigne unlock --state %s\n  consigne add NAME --origin https://api.example.com --env NAME_API_KEY   (value on standard input)\n  consigne run --state %s -- your-command\n  consigne doctor --state %s\n",
 			p.dir(), filepath.Join(p.dir(), "ca.pem"), p.dir(), p.dir(), p.dir(), p.dir())
 	case "serve":
-		serve(parse(cmd, args, spec{strs: []string{"listen", "unknown", "auto-lock", "passphrase-file", "agent-sock-dir", "agent-allow-host", "agent-max-ttl", "agent-uid", "browser-sock", "browser-verify-key", "browser-uid", "console-sock", "console-uid", "backup-dir"}, bools: []string{"agent-sock-public", "agent-require-scope"}}))
+		serve(parse(cmd, args, spec{strs: []string{"listen", "unknown", "auto-lock", "passphrase-file", "agent-sock-dir", "agent-allow-host", "agent-max-ttl", "agent-uid", "browser-sock", "browser-verify-key", "browser-uid", "console-sock", "console-uid", "backup-dir", "backup-keep"}, bools: []string{"agent-sock-public", "agent-require-scope"}}))
 	case "migrate-v2":
 		migrateV2Cmd(args)
 	case "passphrase":
 		passphraseCmd(args)
 	case "recovery-key":
 		recoveryKeyCmd(args)
+	case "kept":
+		keptCmd(args)
 	case "backup":
 		backupCmd(args)
 	case "restore":
@@ -389,6 +392,13 @@ func serve(p *parsed) {
 	}
 	os.MkdirAll(dir, 0o700)
 	os.Chmod(dir, 0o700)
+	if release, held, err := lockState(dir); err != nil {
+		die(err)
+	} else if held {
+		die(fmt.Errorf("another consigne process (serve or an offline vault command) holds %s", dir))
+	} else {
+		defer release()
+	}
 	agentDir := ""
 	if p.b["agent-sock-public"] || p.s["agent-sock-dir"] != "" {
 		agentDir = p.s["agent-sock-dir"]
@@ -461,7 +471,19 @@ func serve(p *parsed) {
 		if err := os.MkdirAll(abs, 0o700); err != nil {
 			die(err)
 		}
+		if st, err := os.Stat(abs); err != nil || !st.IsDir() || st.Mode().Perm()&0o077 != 0 {
+			die(fmt.Errorf("--backup-dir %s must be a directory with mode 0700 (chmod 700 it)", abs))
+		}
 		core.BackupDir = abs
+		if n := p.s["backup-keep"]; n != "" {
+			k, err := strconv.Atoi(n)
+			if err != nil || k < 0 {
+				die(errors.New("--backup-keep: number of backups kept (0 = all)"))
+			}
+			core.BackupKeep = k
+		} else {
+			core.BackupKeep = 30
+		}
 		core.StartBackups()
 		defer core.StopBackups()
 	}

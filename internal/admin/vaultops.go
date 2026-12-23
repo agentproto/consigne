@@ -2,11 +2,13 @@ package admin
 
 import (
 	"errors"
+	"fmt"
 	"path/filepath"
 	"sync"
 	"time"
 
 	"github.com/agentproto/consigne/internal/audit"
+	"github.com/agentproto/consigne/internal/vault"
 )
 
 type backupState struct {
@@ -18,20 +20,21 @@ type backupState struct {
 
 // RecoveryKeyCreate adds a recovery key to the unlocked vault and returns its text. The caller shows it once
 // (the admin CLI prints it on the terminal of the caller); it is not stored and not logged. With replace, an
-// existing key is replaced and the previous vault file is kept under another name.
-func (k *Core) RecoveryKeyCreate(replace bool) ([]byte, error) {
+// existing key is replaced: the passphrase is required, the master key and data keys are rotated, and the
+// previous vault file is kept under another name (it still opens with the previous credentials).
+func (k *Core) RecoveryKeyCreate(replace bool, pass []byte) ([]byte, error) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	if k.v == nil || !k.v.Unlocked() {
 		return nil, errors.New("vault locked")
 	}
-	rk, err := k.v.AddRecoveryKey(k.c, replace)
+	rk, err := k.v.AddRecoveryKey(k.c, replace, pass)
 	if err != nil {
 		return nil, err
 	}
 	reason := "created"
 	if replace {
-		reason = "replaced (previous vault file kept)"
+		reason = "replaced, master key rotated (previous vault file kept)"
 	}
 	k.E.Audit.Record(audit.Event{Result: "recovery-key", Reason: reason})
 	return rk, nil
@@ -53,6 +56,11 @@ func (k *Core) BackupNow() (string, error) {
 		return "", err
 	}
 	k.E.Audit.Record(audit.Event{Result: "backup", Reason: filepath.Base(path)})
+	if k.BackupKeep > 0 {
+		if n, _ := vault.PruneBackups(k.BackupDir, k.BackupKeep); n > 0 {
+			k.E.Audit.Record(audit.Event{Result: "backup-pruned", Reason: fmt.Sprintf("%d old backup file(s) removed (keeping %d)", n, k.BackupKeep)})
+		}
+	}
 	return path, nil
 }
 

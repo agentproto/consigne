@@ -3,6 +3,7 @@ package vault
 import (
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base32"
 	"encoding/json"
 	"errors"
@@ -13,7 +14,8 @@ import (
 	"github.com/agentproto/consigne/internal/secmem"
 )
 
-var b32 = base32.StdEncoding.WithPadding(base32.NoPadding)
+// Alphabet without I, O, 0, 1 (easy to confuse when typed).
+var b32 = base32.NewEncoding("ABCDEFGHJKLMNPQRSTUVWXYZ23456789").WithPadding(base32.NoPadding)
 
 // FormatRecoveryKey renders 32 key bytes as the text the human keeps: base32 of key + 2 checksum bytes,
 // in groups of 5 characters ("ABCDE-FGHIJ-…"). The checksum only catches typing errors.
@@ -61,30 +63,70 @@ func (v *Vault) HasRecovery() bool {
 	return false
 }
 
-// commit writes the vault with slots replacing the current ones; on failure the slots are restored.
-// keep, if not empty, preserves the file being replaced under a new name first.
-func (v *Vault) commit(c *Content, slots []slot, keep string) (string, error) {
-	old := v.slots
-	v.slots = slots
+// commit writes the vault with the slots built by build (from the master key in force). With rotate, a NEW master
+// key and NEW data keys are generated first (every section is re-encrypted by the write), so that the old
+// master key, and any older file or backup that can be opened with an old credential, no longer opens the vault
+// written here. keep, if not empty, preserves the file being replaced under a new name first. On failure
+// everything is put back.
+func (v *Vault) commit(c *Content, rotate bool, build func(master []byte) ([]slot, error), keep string) (string, error) {
+	oldKey, oldSlots, oldDKs := v.key, v.slots, v.dks
+	newKey := oldKey
+	if rotate {
+		if len(v.damaged) > 0 {
+			return "", errors.New("vault: damaged space(s): restore them from a backup before changing the keys")
+		}
+		m := make([]byte, 32)
+		rand.Read(m)
+		newKey = secmem.FromBytes(m)
+		secmem.Zero(m)
+	}
+	slots, err := build(newKey.Bytes())
+	if err != nil {
+		if rotate {
+			newKey.Wipe()
+		}
+		return "", err
+	}
+	undo := func() {
+		if rotate {
+			newKey.Wipe()
+			for _, k := range v.dks {
+				k.Wipe()
+			}
+		}
+		v.key, v.slots, v.dks = oldKey, oldSlots, oldDKs
+	}
+	v.key, v.slots = newKey, slots
+	if rotate {
+		v.dks = map[string]*secmem.Buf{}
+	}
 	kept := ""
-	var err error
 	if keep != "" {
 		if kept, err = keepCopy(v.Path, keep); err != nil {
-			v.slots = old
+			undo()
 			return "", err
 		}
 	}
 	if err = v.Save(c); err != nil {
-		v.slots = old
+		undo()
 		return kept, err
+	}
+	if rotate {
+		oldKey.Wipe()
+		for _, k := range oldDKs {
+			k.Wipe()
+		}
 	}
 	return kept, nil
 }
 
-// AddRecoveryKey creates a recovery key and adds its slot. It returns the key text, to be shown once and never
-// stored. If a recovery key already exists it is refused unless replace is set; replacing keeps the previous
-// file under a new name (it stays readable with the previous recovery key).
-func (v *Vault) AddRecoveryKey(c *Content, replace bool) ([]byte, error) {
+// AddRecoveryKey creates a recovery key and returns its text, to be shown once and never stored.
+//
+// First key: its slot is added; nothing else changes. With replace (a key already exists): the passphrase is
+// required to re-wrap, the master key and every data key are ROTATED, the old recovery slot is gone, and the
+// previous file is kept under a new name — that file, and every older backup, still open with the previous
+// recovery key and with the passphrase.
+func (v *Vault) AddRecoveryKey(c *Content, replace bool, pass []byte) ([]byte, error) {
 	if v.ver != 2 {
 		return nil, errors.New("vault: format v1 has no key slots (consigne migrate-v2)")
 	}
@@ -98,53 +140,88 @@ func (v *Vault) AddRecoveryKey(c *Content, replace bool) ([]byte, error) {
 	rk := make([]byte, 32)
 	rand.Read(rk)
 	defer secmem.Zero(rk)
-	s, err := newRecoverySlot(v.key.Bytes(), rk)
-	if err != nil {
-		return nil, err
-	}
-	slots := []slot{s}
-	for _, o := range v.slots {
-		if o.Type != slotRecovery {
-			slots = append(slots, o)
+	if !had {
+		s, err := newRecoverySlot(v.key.Bytes(), rk)
+		if err != nil {
+			return nil, err
 		}
+		slots := append(append([]slot(nil), v.slots...), s)
+		if _, err := v.commit(c, false, func([]byte) ([]slot, error) { return slots, nil }, ""); err != nil {
+			return nil, err
+		}
+		return FormatRecoveryKey(rk), nil
 	}
-	keep := ""
-	if had {
-		keep = "prev"
+	m, err := unwrapMaster(v.slots, pass, false)
+	if err != nil {
+		return nil, err // wrong passphrase
 	}
-	if _, err := v.commit(c, slots, keep); err != nil {
+	same := subtle.ConstantTimeCompare(m.Bytes(), v.key.Bytes()) == 1
+	m.Wipe()
+	if !same {
+		return nil, ErrBadPassphrase
+	}
+	build := func(master []byte) ([]slot, error) {
+		ps, err := newPassSlot(master, pass)
+		if err != nil {
+			return nil, err
+		}
+		rs, err := newRecoverySlot(master, rk)
+		if err != nil {
+			return nil, err
+		}
+		return []slot{ps, rs}, nil
+	}
+	if _, err := v.commit(c, true, build, "prev"); err != nil {
 		return nil, err
 	}
 	return FormatRecoveryKey(rk), nil
 }
 
-// ChangePassphrase replaces the passphrase slot(s) of a v2 vault. The credential is the current passphrase, or
-// the recovery key (recovery=true) when the passphrase is lost. The master key does not change. The previous file
-// is kept under "<vault>.prev-<time>" (it still opens with the OLD passphrase: delete it once you are sure).
-// Nothing else is touched; the live file is replaced atomically.
-func ChangePassphrase(path string, cred []byte, recovery bool, newPass []byte) (kept string, err error) {
+// ChangePassphrase sets a new passphrase on a v2 vault. The credential is the current passphrase or, if it is
+// lost, the recovery key (recovery=true). The master key and every data key are ROTATED and all sections
+// re-encrypted. With the passphrase as credential the recovery slot cannot be re-wrapped (the recovery key is
+// unknown here): it is removed and recoveryDropped is true: create a new recovery key. With the recovery key
+// as credential the same recovery key keeps working.
+//
+// The previous file is kept as "<vault>.prev-<time>": it, and every older backup, still open with the OLD
+// passphrase (and old recovery key). The live file is replaced atomically.
+func ChangePassphrase(path string, cred []byte, recovery bool, newPass []byte) (kept string, recoveryDropped bool, err error) {
 	if n, err := FileVersion(path); err != nil {
-		return "", err
+		return "", false, err
 	} else if n != 2 {
-		return "", errors.New("vault: format v1: run consigne migrate-v2 first")
+		return "", false, errors.New("vault: format v1: run consigne migrate-v2 first")
 	}
 	v, c, err := open(path, cred, recovery)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	defer v.Lock()
 	defer c.Wipe()
-	ns, err := newPassSlot(v.key.Bytes(), newPass)
-	if err != nil {
-		return "", err
-	}
-	slots := []slot{ns}
-	for _, o := range v.slots {
-		if o.Type != slotPass {
-			slots = append(slots, o)
+	hadRecovery := v.HasRecovery()
+	var rk []byte
+	if recovery {
+		if rk, err = ParseRecoveryKey(cred); err != nil {
+			return "", false, err
 		}
+		defer secmem.Zero(rk)
 	}
-	return v.commit(c, slots, "prev")
+	build := func(master []byte) ([]slot, error) {
+		ps, err := newPassSlot(master, newPass)
+		if err != nil {
+			return nil, err
+		}
+		out := []slot{ps}
+		if rk != nil {
+			rs, err := newRecoverySlot(master, rk)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, rs)
+		}
+		return out, nil
+	}
+	kept, err = v.commit(c, true, build, "prev")
+	return kept, err == nil && hadRecovery && !recovery, err
 }
 
 // testHook lets tests simulate a stop between the steps of a migration (non-nil error = the process dies here).

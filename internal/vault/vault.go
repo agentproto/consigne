@@ -74,6 +74,7 @@ type Vault struct {
 	OnSave func()
 
 	ver     int                        // 1 or 2
+	gen     uint64                     // v2: write generation
 	slots   []slot                     // v2
 	dks     map[string]*secmem.Buf     // v2: data key per healthy space
 	damaged map[string]json.RawMessage // v2: sections kept as found (nil value: section missing)
@@ -162,7 +163,7 @@ func open(path string, cred []byte, recovery bool) (*Vault, *Content, error) {
 	if h.V == 2 {
 		return openV2(path, raw, cred, recovery)
 	}
-	if h.V != 1 {
+	if h.V != 1 || h.Iter < 1 || h.Iter > maxIter {
 		return nil, nil, errors.New("vault: unknown format")
 	}
 	if recovery {
@@ -310,15 +311,18 @@ func (v *Vault) Save(c *Content) error {
 	}
 	var out []byte
 	var err error
+	prevGen := v.gen
 	if v.ver == 2 {
 		out, err = v.encodeV2(c)
 	} else {
 		out, err = v.encodeV1(c)
 	}
 	if err != nil {
+		v.gen = prevGen
 		return err
 	}
 	if err := writeFileAtomic(v.Path, out); err != nil {
+		v.gen = prevGen
 		return err
 	}
 	if v.OnSave != nil {

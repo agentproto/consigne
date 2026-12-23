@@ -110,6 +110,9 @@ func runDoctor(dir string, asJSON bool) int {
 			d.ok("vault: key derivation", fmt.Sprintf("%s, %d rounds; %d encrypted bytes; format v1 (consigne migrate-v2)", h.KDF, h.Iter, len(b)))
 		}
 	}
+	if kept := keptFiles(dir); len(kept) > 0 {
+		d.warn("vault: kept files", fmt.Sprintf("%d earlier vault file(s) still open with old credentials (consigne kept list / kept remove)", len(kept)))
+	}
 	// 3. local authority
 	if pb, err := os.ReadFile(filepath.Join(dir, "ca.pem")); err != nil {
 		d.fail("AC locale", "ca.pem absent")

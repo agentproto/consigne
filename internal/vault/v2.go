@@ -69,6 +69,7 @@ type coreMeta struct {
 	Meta
 	Spaces []string `json:"spaces"`          // manifest: every space that must have a section
 	Order  []string `json:"order,omitempty"` // secret names, in the order of the list
+	Gen    uint64   `json:"gen"`             // write generation: bound into every section (older sections do not authenticate)
 }
 
 // sectionID: opaque key of a space section in the file, so that project/environment names are not readable
@@ -77,6 +78,14 @@ func sectionID(master []byte, space string) string {
 	m := hmac.New(sha256.New, master)
 	m.Write([]byte("consigne-v2 section|" + space))
 	return hex.EncodeToString(m.Sum(nil)[:16])
+}
+
+// coreAAD binds the core section to the exact list of key slots: a slot list put back from an older file
+// (re-enabling a revoked passphrase or recovery key) makes the core fail to authenticate.
+func coreAAD(slots []slot) string {
+	j, _ := json.Marshal(slots)
+	h := sha256.Sum256(j)
+	return "consigne-v2|core|" + hex.EncodeToString(h[:])
 }
 
 func b64(b []byte) string { return base64.StdEncoding.EncodeToString(b) }
@@ -141,7 +150,9 @@ func newPassSlot(master, pass []byte) (slot, error) {
 }
 
 func newRecoverySlot(master, rk []byte) (slot, error) {
-	s := slot{ID: "recovery-" + b64(rk[:3]), Type: slotRecovery}
+	id := make([]byte, 6)
+	rand.Read(id)
+	s := slot{ID: "recovery-" + b64(id), Type: slotRecovery}
 	kek := recoveryKEK(rk)
 	defer secmem.Zero(kek)
 	w, err := sealWith(kek, string(s.aad()), master)
@@ -176,7 +187,7 @@ func openV2(path string, raw []byte, cred []byte, recovery bool) (*Vault, *Conte
 	v := &Vault{Path: path, key: master, ver: 2, slots: f.Slots, dks: map[string]*secmem.Buf{}, damaged: map[string]json.RawMessage{}}
 	fail := func(err error) (*Vault, *Content, error) { v.Lock(); return nil, nil, err }
 
-	cp, err := openSealed(master.Bytes(), "consigne-v2|core", f.Core)
+	cp, err := openSealed(master.Bytes(), coreAAD(f.Slots), f.Core)
 	if err != nil {
 		return fail(errCorruptCore)
 	}
@@ -186,6 +197,7 @@ func openV2(path string, raw []byte, cred []byte, recovery bool) (*Vault, *Conte
 	if err != nil {
 		return fail(errCorruptCore)
 	}
+	v.gen = cm.Gen
 	c := &Content{Meta: Meta{CACertPEM: cm.CACertPEM, FakeKey: cm.FakeKey}, Values: map[string]*secmem.Buf{}, CAKey: core.CAKey, SealKey: core.SealKey}
 	for _, name := range cm.Spaces {
 		sec, ok := f.Spaces[sectionID(master.Bytes(), name)]
@@ -194,7 +206,7 @@ func openV2(path string, raw []byte, cred []byte, recovery bool) (*Vault, *Conte
 			v.damaged[name] = nil
 			continue
 		}
-		part, dk, err := openSection(master.Bytes(), name, sec)
+		part, dk, err := openSection(master.Bytes(), name, cm.Gen, sec)
 		if err != nil {
 			c.Damaged = append(c.Damaged, name)
 			v.damaged[name] = sec
@@ -220,7 +232,7 @@ func openV2(path string, raw []byte, cred []byte, recovery bool) (*Vault, *Conte
 }
 
 // openSection decrypts one space section. Any failure means "damaged": the caller isolates the space.
-func openSection(master []byte, name string, raw json.RawMessage) (*Content, *secmem.Buf, error) {
+func openSection(master []byte, name string, gen uint64, raw json.RawMessage) (*Content, *secmem.Buf, error) {
 	var s spaceSection
 	if err := json.Unmarshal(raw, &s); err != nil {
 		return nil, nil, err
@@ -229,7 +241,7 @@ func openSection(master []byte, name string, raw json.RawMessage) (*Content, *se
 	if err != nil {
 		return nil, nil, err
 	}
-	pt, err := openSealed(dk.Bytes(), "consigne-v2|space|"+name, sealed{s.Nonce, s.CT})
+	pt, err := openSealed(dk.Bytes(), spaceAAD(name, gen), sealed{s.Nonce, s.CT})
 	if err != nil {
 		dk.Wipe()
 		return nil, nil, err
@@ -243,8 +255,14 @@ func openSection(master []byte, name string, raw json.RawMessage) (*Content, *se
 	return c, dk, nil
 }
 
+func spaceAAD(name string, gen uint64) string {
+	return "consigne-v2|space|" + name + "|" + strconv.FormatUint(gen, 10)
+}
+
 func (v *Vault) encodeV2(c *Content) ([]byte, error) {
 	master := v.key.Bytes()
+	gen := v.gen + 1
+	v.gen = gen // Save puts it back if the write fails
 	groups := map[string]*Content{}
 	grp := func(sp string) *Content {
 		g := groups[sp]
@@ -283,7 +301,7 @@ func (v *Vault) encodeV2(c *Content) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		body, err := sealWith(dk.Bytes(), "consigne-v2|space|"+sp, plain.Bytes())
+		body, err := sealWith(dk.Bytes(), spaceAAD(sp, gen), plain.Bytes())
 		plain.Wipe()
 		if err != nil {
 			return nil, err
@@ -310,11 +328,11 @@ func (v *Vault) encodeV2(c *Content) ([]byte, error) {
 	}
 	sort.Strings(names)
 	cc := &Content{CAKey: c.CAKey, SealKey: c.SealKey, Values: map[string]*secmem.Buf{}}
-	cp, err := encodePlainMeta(coreMeta{Meta: Meta{CACertPEM: c.Meta.CACertPEM, FakeKey: c.Meta.FakeKey}, Spaces: names, Order: order}, cc)
+	cp, err := encodePlainMeta(coreMeta{Meta: Meta{CACertPEM: c.Meta.CACertPEM, FakeKey: c.Meta.FakeKey}, Spaces: names, Order: order, Gen: gen}, cc)
 	if err != nil {
 		return nil, err
 	}
-	f.Core, err = sealWith(master, "consigne-v2|core", cp.Bytes())
+	f.Core, err = sealWith(master, coreAAD(v.slots), cp.Bytes())
 	cp.Wipe()
 	if err != nil {
 		return nil, err

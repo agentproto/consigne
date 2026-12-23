@@ -64,6 +64,7 @@ type Core struct {
 	BackupDir      string
 	BackupDebounce time.Duration
 	BackupDaily    time.Duration
+	BackupKeep     int // newest backups kept (0 = all)
 	bk             backupState
 }
 
@@ -1160,7 +1161,10 @@ func (k *Core) Handler() http.Handler {
 	})
 	mux.HandleFunc("POST /v1/recovery-key", func(w http.ResponseWriter, r *http.Request) {
 		// The key is in this response only: never stored, never logged (the audit event carries no key).
-		rk, err := k.RecoveryKeyCreate(r.URL.Query().Get("replace") == "1")
+		// replace=1 needs the passphrase (request body) to re-wrap the rotated master key.
+		pass := readLimited(r.Body, 1024)
+		defer pass.Wipe()
+		rk, err := k.RecoveryKeyCreate(r.URL.Query().Get("replace") == "1", pass.Bytes())
 		if err != nil {
 			writeJSON(w, 400, map[string]string{"error": err.Error()})
 			return
