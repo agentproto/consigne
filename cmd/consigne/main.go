@@ -454,9 +454,6 @@ func serve(p *parsed) {
 			die(err)
 		}
 	}
-	if !core.AgentExecOff && core.ApprovalRulesPresent() {
-		die(errors.New("--agent-exec on: the vault holds rules that require approval, and an exec runs under the daemon's UID with access to the state; use --agent-exec off"))
-	}
 	l, err := net.Listen("tcp", listen)
 	if err != nil {
 		die(err)

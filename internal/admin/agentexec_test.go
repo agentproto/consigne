@@ -6,6 +6,8 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/agentproto/consigne/internal/model"
 )
 
 func TestDefaultAgentExecOff(t *testing.T) {
@@ -121,5 +123,54 @@ func TestExecWorkDirOutsideState(t *testing.T) {
 func TestApprovalHookDefault(t *testing.T) {
 	if newCore(t).ApprovalRulesPresent() {
 		t.Fatal("no approval concept yet")
+	}
+}
+
+func withApprovalRule(t *testing.T) {
+	old := ruleRequiresApproval
+	ruleRequiresApproval = func(r model.Rule) bool { return r.ExecArgv }
+	t.Cleanup(func() { ruleRequiresApproval = old })
+}
+
+func TestApprovalRefusedWithExecOn(t *testing.T) {
+	k := newCore(t)
+	withApprovalRule(t)
+	appr := rule0
+	appr.ExecArgv = true
+
+	// write: add and update refused while exec is on, with an audit record
+	k.AgentExecOff = false
+	logBuf.Reset()
+	if _, err := k.AddOpts("p/e/a", []byte("long-enough-value"), appr, AddOpts{}); err == nil || !strings.Contains(err.Error(), "--agent-exec off") {
+		t.Fatalf("add: %v", err)
+	}
+	if !strings.Contains(logBuf.String(), `"result":"approval-denied"`) || strings.Contains(logBuf.String(), "long-enough-value") {
+		t.Fatalf("audit: %s", logBuf.String())
+	}
+	if _, err := k.AddOpts("p/e/b", []byte("long-enough-value"), rule0, AddOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := k.UpdateRule("p/e/b", appr, true); err == nil || !strings.Contains(err.Error(), "requires approval") {
+		t.Fatalf("update: %v", err)
+	}
+	// with exec off the same writes pass
+	k.AgentExecOff = true
+	if _, err := k.AddOpts("p/e/a", []byte("long-enough-value"), appr, AddOpts{}); err != nil {
+		t.Fatalf("add with exec off: %v", err)
+	}
+
+	// unlock: a vault holding an approval rule cannot be unlocked with exec on
+	k.AgentExecOff = false
+	k.Lock()
+	logBuf.Reset()
+	if err := k.Unlock([]byte("test passphrase 123")); err == nil || !strings.Contains(err.Error(), "unlock refused") {
+		t.Fatalf("unlock: %v", err)
+	}
+	if k.Unlocked() || !strings.Contains(logBuf.String(), `"result":"unlock-refused"`) {
+		t.Fatalf("still unlocked or no audit: %s", logBuf.String())
+	}
+	k.AgentExecOff = true
+	if err := k.Unlock([]byte("test passphrase 123")); err != nil {
+		t.Fatalf("unlock with exec off: %v", err)
 	}
 }

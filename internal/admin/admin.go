@@ -339,6 +339,11 @@ func (k *Core) Unlock(pass []byte) error {
 		return err
 	}
 	k.v, k.c = v, c
+	if !k.AgentExecOff && k.approvalPresentLocked() {
+		k.lockLocked()
+		k.E.Audit.Record(audit.Event{Result: "unlock-refused", Reason: approvalWithExecOn})
+		return errors.New("unlock refused: the vault holds rules that require approval, but " + approvalWithExecOn)
+	}
 	if k.c.SealKey == nil { // vault created before sealing: add the key
 		sk, err := newSealKeyDER()
 		if err == nil {
@@ -591,6 +596,9 @@ func (k *Core) putLocked(name string, value []byte, rule model.Rule, o AddOpts, 
 	if err := checkRule(rule, signed); err != nil {
 		return none, err
 	}
+	if err := k.checkApprovalWriteLocked(name, rule); err != nil {
+		return none, err
+	}
 	if rule.MaxOccurrences == 0 {
 		rule.MaxOccurrences = 1
 	}
@@ -835,6 +843,9 @@ func (k *Core) UpdateRule(name string, rule model.Rule, widen bool) (model.Secre
 			continue
 		}
 		if err := checkRule(rule, m.Sign != ""); err != nil {
+			return none, err
+		}
+		if err := k.checkApprovalWriteLocked(name, rule); err != nil {
 			return none, err
 		}
 		if rule.MaxOccurrences == 0 {

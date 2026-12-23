@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/agentproto/consigne/internal/audit"
+	"github.com/agentproto/consigne/internal/model"
 )
 
 // DefaultAgentExecOff computes the default of serve --agent-exec.
@@ -34,11 +35,41 @@ func (k *Core) refuseAgentLane(op string, names []string) error {
 	return errors.New(op + " refused: " + agentExecOffReason)
 }
 
-// ApprovalRulesPresent reports whether the unlocked vault holds a rule or state that requires a human approval
-// before use. Per-secret approval does not exist yet: this function is the single place that will answer once it
-// lands, and serve calls it to refuse "--agent-exec on" when approval is required, because an exec run under the
-// daemon's UID can read the whole state and would bypass any approval. Until then it reports false.
-func (k *Core) ApprovalRulesPresent() bool { return false }
+// ruleRequiresApproval: does this rule require a human approval before use? Per-secret approval is not implemented
+// yet, so no rule does. This is the single predicate that will answer once it lands; the checks below already use it.
+// It is a variable only so that tests can exercise the checks.
+var ruleRequiresApproval = func(model.Rule) bool { return false }
+
+const approvalWithExecOn = "agent-lane exec and fill are enabled (--agent-exec on) and an exec runs under the daemon's UID with access to the state, which would bypass an approval requirement; use --agent-exec off"
+
+// ApprovalRulesPresent reports whether the unlocked vault holds a rule that requires approval.
+func (k *Core) ApprovalRulesPresent() bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.approvalPresentLocked()
+}
+
+func (k *Core) approvalPresentLocked() bool {
+	if k.c == nil {
+		return false
+	}
+	for i := range k.c.Meta.Secrets {
+		if ruleRequiresApproval(k.c.Meta.Secrets[i].Rule) {
+			return true
+		}
+	}
+	return false
+}
+
+// checkApprovalWriteLocked refuses (with an audit record) a write of a rule that requires approval while the
+// agent lane may exec/fill. k.mu held.
+func (k *Core) checkApprovalWriteLocked(name string, rule model.Rule) error {
+	if k.AgentExecOff || !ruleRequiresApproval(rule) {
+		return nil
+	}
+	k.E.Audit.Record(audit.Event{Result: "approval-denied", Secret: name, Reason: "rule write refused: " + approvalWithExecOn})
+	return errors.New("refused: the rule of " + name + " requires approval, but " + approvalWithExecOn)
+}
 
 // execWorkDir creates the private working directory of an exec: empty, 0700, owned by the daemon, under the
 // system temporary directory and never under the state directory (which holds the vault and may hold the
