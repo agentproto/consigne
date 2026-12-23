@@ -226,6 +226,9 @@ func TestSchemasAcceptNoValue(t *testing.T) {
 		"secrets_audit_tail":     {"n"},
 		"secrets_request_access": {"label", "methods", "path_prefixes", "reason", "secret", "space", "ttl"},
 		"secrets_request_status": {"id"},
+		"spaces_list":            {},
+		"space_names":            {"space"},
+		"space_request_access":   {"duration", "label", "reason", "space"},
 	}
 	bad := regexp.MustCompile(`(?i)value|passphrase|password|token|fake|key|credential|secret_value|plaintext`)
 	for _, d := range toolDefs() {
@@ -242,7 +245,14 @@ func TestSchemasAcceptNoValue(t *testing.T) {
 			// no nested object, no free-form schema: only scalars and flat lists
 			pm, _ := v.(map[string]any)
 			switch pm["type"] {
-			case "string", "integer":
+			case "string":
+				// a string that could carry a value must be bounded (maxLength or enum)
+				_, ml := pm["maxLength"]
+				_, en := pm["enum"]
+				if !ml && !en && !(d.Name == "secrets_request_status" && k == "id") && !(d.Name == "secrets_request_access" && (k == "secret" || k == "space" || k == "ttl")) {
+					t.Errorf("%s.%s: free-form string without maxLength or enum", d.Name, k)
+				}
+			case "integer":
 			case "array":
 				it, _ := pm["items"].(map[string]any)
 				if it["type"] != "string" {
@@ -277,5 +287,99 @@ func TestSecretsListForwardsSpaces(t *testing.T) {
 		if len(f.calls) != n {
 			t.Errorf("%s reached the daemon", bad)
 		}
+	}
+}
+
+// spaceFake answers the space routes and hides a canary that must never be returned.
+type spaceFake struct {
+	calls []string
+	lane  string
+}
+
+func (f *spaceFake) Lane() string {
+	if f.lane != "" {
+		return f.lane
+	}
+	return LaneAgent
+}
+func (f *spaceFake) Do(method, path string, body []byte) (int, []byte, error) {
+	f.calls = append(f.calls, method+" "+path+" "+string(body))
+	switch {
+	case path == "/v1/spaces":
+		return 200, []byte(`[{"space":"acme/prod","policy":"approval","state":"available","names":2,"pending_requests":1}]`), nil
+	case strings.HasPrefix(path, "/v1/secrets?space="):
+		return 200, []byte(`[{"name":"acme/prod/KEY","origins":["https://x.example"],"methods":["GET"]}]`), nil
+	case path == "/v1/requests":
+		// the daemon answers with more fields than the agent should see
+		return 200, []byte(`{"id":"req_0123456789","status":"pending","uid":501,"reason":"r","note":"CANARY-LEAK"}`), nil
+	}
+	return 404, []byte(`{"error":"unknown"}`), nil
+}
+
+func TestSpaceTools(t *testing.T) {
+	f := &spaceFake{}
+	s := &Server{Backend: f, Version: "t"}
+	v, isErr := resultOf(t, rpc(t, s, call("spaces_list", `{}`))[0])
+	if isErr || v["spaces"] == nil {
+		t.Fatalf("spaces_list: %v", v)
+	}
+	v, isErr = resultOf(t, rpc(t, s, call("space_names", `{"space":"acme/prod"}`))[0])
+	if isErr || v["names"] == nil || f.calls[len(f.calls)-1] != "GET /v1/secrets?space=acme%2Fprod " {
+		t.Fatalf("space_names: %v %v", v, f.calls)
+	}
+	v, isErr = resultOf(t, rpc(t, s, call("space_request_access", `{"space":"acme/prod","reason":"deploy","duration":"30m"}`))[0])
+	if isErr || v["id"] != "req_0123456789" || v["status"] != "pending" || len(v) != 2 {
+		t.Fatalf("space_request_access: %v", v)
+	}
+	if got := f.calls[len(f.calls)-1]; !strings.Contains(got, `"ttl":"30m"`) || !strings.Contains(got, `"space":"acme/prod"`) || !strings.Contains(got, `"label":"mcp"`) {
+		t.Fatalf("forwarded %q", got)
+	}
+}
+
+func TestSpaceToolsRefuseBadInput(t *testing.T) {
+	f := &spaceFake{}
+	s := &Server{Backend: f, Version: "t"}
+	for _, c := range []string{
+		call("space_names", `{"space":"../x"}`), call("space_names", `{}`), call("space_names", `{"space":"Acme/prod"}`),
+		call("space_request_access", `{"space":"acme/prod"}`),
+		call("space_request_access", `{"space":"acme/prod","reason":""}`),
+		call("space_request_access", `{"space":"acme/prod","reason":"`+strings.Repeat("x", 501)+`"}`),
+		call("space_request_access", `{"space":"acme/prod","reason":"r","duration":"48h"}`),
+		call("space_request_access", `{"space":"acme/prod","reason":"r","duration":"1h","value":"x"}`),
+		call("space_request_access", `{"space":"acme/prod","reason":"r","label":"`+strings.Repeat("l", 65)+`"}`),
+		call("space_request_access", `{"space":"nope","reason":"r"}`),
+		call("spaces_list", `{"space":"acme/prod"}`),
+	} {
+		n := len(f.calls)
+		m := rpc(t, s, c)[0]
+		if m["error"] == nil {
+			t.Errorf("%s: expected a protocol error, got %v", c, m)
+		}
+		if len(f.calls) != n {
+			t.Errorf("%s reached the daemon", c)
+		}
+	}
+	// a value-shaped reason is refused locally
+	n := len(f.calls)
+	v, isErr := resultOf(t, rpc(t, s, call("space_request_access", `{"space":"acme/prod","reason":"key sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAA"}`))[0])
+	if !isErr || len(f.calls) != n {
+		t.Errorf("value in reason must be refused locally: %v", v)
+	}
+}
+
+func TestSpaceToolsLanes(t *testing.T) {
+	f := &spaceFake{lane: LanePublic}
+	s := &Server{Backend: f, Version: "t"}
+	for _, c := range []string{call("spaces_list", `{}`), call("space_names", `{"space":"acme/prod"}`)} {
+		v, isErr := resultOf(t, rpc(t, s, c)[0])
+		if !isErr || v["code"] != CodeLaneUnavailable {
+			t.Errorf("expected lane_unavailable: %v", v)
+		}
+	}
+	if len(f.calls) != 0 {
+		t.Errorf("daemon called: %v", f.calls)
+	}
+	if v, isErr := resultOf(t, rpc(t, s, call("space_request_access", `{"space":"acme/prod","reason":"r"}`))[0]); isErr || v["id"] == nil {
+		t.Errorf("space_request_access on the public lane: %v", v)
 	}
 }

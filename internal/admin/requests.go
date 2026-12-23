@@ -437,6 +437,9 @@ func (k *Core) agentMux(public bool) http.Handler {
 		}
 		k.guarded(w, 200, evs)
 	})
+	mux.HandleFunc("GET /v1/spaces", func(w http.ResponseWriter, r *http.Request) {
+		k.guarded(w, 200, k.AgentSpaces())
+	})
 	mux.HandleFunc("POST /v1/requests", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
 			Secret       string   `json:"secret"`
@@ -481,6 +484,37 @@ func (k *Core) agentMux(public bool) http.Handler {
 	})
 	k.registerAgentUse(mux, false)
 	return limitBody(mux)
+}
+
+// AgentSpace: what the agent lane learns about a space: policy, state and counts. Never a value or a fake token.
+type AgentSpace struct {
+	Space           string `json:"space"`
+	Policy          string `json:"policy"` // open | approval | deny
+	State           string `json:"state"`  // locked | available
+	Names           int    `json:"names"`
+	PendingRequests int    `json:"pending_requests"`
+}
+
+// AgentSpaces lists the spaces holding at least one secret, with the pending space requests of each.
+func (k *Core) AgentSpaces() []AgentSpace {
+	state := "available"
+	if !k.Unlocked() {
+		state = "locked"
+	}
+	pend := map[string]int{}
+	k.rs.mu.Lock()
+	k.loadReqs()
+	for _, r := range k.rs.list {
+		if r.Status == "pending" && r.Space != "" {
+			pend[r.Space]++
+		}
+	}
+	k.rs.mu.Unlock()
+	out := []AgentSpace{}
+	for _, s := range k.Spaces() {
+		out = append(out, AgentSpace{Space: s.Space, Policy: s.Policy, State: state, Names: s.Secrets, PendingRequests: pend[s.Space]})
+	}
+	return out
 }
 
 // limitBody bounds every request body (the router reads none itself).

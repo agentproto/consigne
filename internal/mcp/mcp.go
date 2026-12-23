@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -55,6 +56,9 @@ var toolLanes = map[string][]string{
 	"secrets_status":         {LaneAgent, LanePublic}, // public lane: locked or not only
 	"secrets_request_access": {LaneAgent, LanePublic},
 	"secrets_request_status": {LaneAgent, LanePublic},
+	"spaces_list":            {LaneAgent}, // policies of every space: private agent lane only
+	"space_names":            {LaneAgent},
+	"space_request_access":   {LaneAgent, LanePublic},
 	"secrets_profiles":       {LaneAgent}, // reads <state>/profiles.d: not reachable from the public lane
 	"secrets_audit_tail":     {LaneAgent}, // the public lane has no log route
 }
@@ -261,6 +265,16 @@ func toolDefs() []tool {
 	ro := map[string]any{"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
 	return []tool{
 		{"secrets_list", "List secrets", "Names, profiles, allowed origins, methods and paths of each secret. Never a value or a fake token. Optional spaces (project/env) restrict the list; required when the daemon runs with --agent-require-scope.", obj(map[string]any{"spaces": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "maxItems": 16, "description": "spaces (project/env or legacy) to list"}}), ro},
+		{"spaces_list", "List spaces", "Each space (project/env or legacy) with its policy (open, approval, deny), state (locked or available), number of names and pending access requests. Never a value or a fake token.", obj(map[string]any{}), ro},
+		{"space_names", "Names in a space", "Names, profiles, allowed origins, methods and paths of the secrets of one space. Never a value or a fake token.", obj(map[string]any{"space": map[string]any{"type": "string", "maxLength": 65, "description": "project/env or legacy"}}, "space"), ro},
+		{"space_request_access", "Request access to a space", "Asks the human for time-limited access to one approval space. The request stays pending until the human decides (console or `consigne approve`). Returns the request id and status only; follow it with secrets_request_status.",
+			obj(map[string]any{
+				"space":    map[string]any{"type": "string", "maxLength": 65, "description": "project/env or legacy"},
+				"reason":   map[string]any{"type": "string", "maxLength": 500, "description": "why, for the human who decides"},
+				"duration": map[string]any{"type": "string", "enum": []string{"15m", "30m", "1h", "2h", "4h", "8h"}, "description": "requested duration (1h by default)"},
+				"label":    map[string]any{"type": "string", "maxLength": 64, "description": "label of your session (default mcp)"},
+			}, "space", "reason"),
+			map[string]any{"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}},
 		{"secrets_profiles", "Profile catalog", "Ready-to-use provider profiles (origins, methods, token location or signature).", obj(map[string]any{}), ro},
 		{"secrets_status", "Broker status", "Locked or not, number of secrets and sessions, pending requests, log integrity.", obj(map[string]any{}), ro},
 		{"secrets_audit_tail", "Latest log entries", "Latest decisions of the chained log (without values).", obj(map[string]any{"n": map[string]any{"type": "integer", "minimum": 1, "maximum": 100, "description": "number of entries (20 by default)"}}), ro},
@@ -376,6 +390,45 @@ func (s *Server) call(r rpcReq) any {
 			}
 		}
 		return s.fwd(r.ID, "GET", path, nil, "secrets")
+	case "spaces_list":
+		return s.fwd(r.ID, "GET", "/v1/spaces", nil, "spaces")
+	case "space_names":
+		sp := text("space")
+		if !spaceRe.MatchString(sp) {
+			return errResp(r.ID, -32602, "space: project/env or legacy expected")
+		}
+		return s.fwd(r.ID, "GET", "/v1/secrets?space="+url.QueryEscape(sp), nil, "names")
+	case "space_request_access":
+		sp, reason, dur, label := text("space"), text("reason"), text("duration"), text("label")
+		if !spaceRe.MatchString(sp) {
+			return errResp(r.ID, -32602, "space: project/env or legacy expected")
+		}
+		if n := len([]rune(strings.TrimSpace(reason))); n < 1 || n > 500 {
+			return errResp(r.ID, -32602, "reason: 1 to 500 characters")
+		}
+		if dur == "" {
+			dur = "1h"
+		}
+		if !slices.Contains([]string{"15m", "30m", "1h", "2h", "4h", "8h"}, dur) {
+			return errResp(r.ID, -32602, "duration: 15m, 30m, 1h, 2h, 4h or 8h")
+		}
+		if label == "" {
+			label = "mcp"
+		}
+		if len([]rune(label)) > 64 {
+			return errResp(r.ID, -32602, "label: 64 characters at most")
+		}
+		if g := Guard(reason + " " + sp + " " + label); strings.Contains(g, "[REDACTED]") {
+			return okResp(r.ID, toolResult(map[string]any{"error": "refused: the request contains what looks like a secret value; never transmit a value"}, true))
+		}
+		s.mu.Lock()
+		client := s.client
+		s.mu.Unlock()
+		b, _ := json.Marshal(map[string]any{"space": sp, "label": label, "ttl": dur, "reason": reason, "client": client})
+		return s.fwdWith(r.ID, "POST", "/v1/requests", b, "", func(v any) any {
+			m, _ := v.(map[string]any) // only the id and the status go back to the agent
+			return map[string]any{"id": m["id"], "status": m["status"]}
+		})
 	case "secrets_status":
 		return s.fwd(r.ID, "GET", "/v1/status", nil, "")
 	case "secrets_audit_tail":
@@ -425,6 +478,11 @@ func (s *Server) call(r rpcReq) any {
 
 // fwd calls the daemon's restricted API and wraps the response (wraps an array in {wrap: [...]}).
 func (s *Server) fwd(id json.RawMessage, method, path string, body []byte, wrap string) any {
+	return s.fwdWith(id, method, path, body, wrap, nil)
+}
+
+// fwdWith is fwd with an optional projection of the successful response.
+func (s *Server) fwdWith(id json.RawMessage, method, path string, body []byte, wrap string, pick func(any) any) any {
 	st, resp, err := s.Backend.Do(method, path, body)
 	if errors.Is(err, ErrSocketUntrusted) {
 		return okResp(id, toolResult(map[string]any{"error": "broker unreachable: an agent socket exists but failed the trust check (owner or directory permissions); see the consigne mcp log on stderr"}, true))
@@ -441,6 +499,9 @@ func (s *Server) fwd(id json.RawMessage, method, path string, body []byte, wrap 
 			return okResp(id, toolResult(map[string]any{"error": m["error"]}, true))
 		}
 		return okResp(id, toolResult(map[string]any{"error": fmt.Sprintf("broker refusal (HTTP %d)", st)}, true))
+	}
+	if pick != nil {
+		v = pick(v)
 	}
 	if wrap != "" {
 		v = map[string]any{wrap: v}

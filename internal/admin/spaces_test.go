@@ -463,3 +463,42 @@ func TestAgentSessionRefs(t *testing.T) {
 		}
 	}
 }
+
+func TestAgentSpacesListCountsPendingNoValues(t *testing.T) {
+	k, canaries := policyCore(t)
+	setPolicy(t, k, "acme/prod", "approval")
+	rr := agentDo(k, "POST", "/v1/requests", `{"space":"acme/prod","label":"mcp","ttl":"30m","reason":"deploy","client":"t"}`)
+	if rr.Code != 200 {
+		t.Fatalf("request: %d %s", rr.Code, rr.Body)
+	}
+	rr = agentDo(k, "GET", "/v1/spaces", "")
+	if rr.Code != 200 {
+		t.Fatalf("spaces: %d %s", rr.Code, rr.Body)
+	}
+	var got []AgentSpace
+	if err := json.Unmarshal(rr.Body.Bytes(), &got); err != nil || len(got) != 3 {
+		t.Fatalf("spaces: %v %s", err, rr.Body)
+	}
+	for _, s := range got {
+		if s.State != "available" {
+			t.Errorf("%+v", s)
+		}
+		if s.Space == "acme/prod" && (s.Policy != "approval" || s.PendingRequests != 1 || s.Names != 1) {
+			t.Errorf("acme/prod: %+v", s)
+		}
+		if s.Space == "acme/staging" && s.PendingRequests != 0 {
+			t.Errorf("acme/staging: %+v", s)
+		}
+	}
+	for _, c := range canaries {
+		if strings.Contains(rr.Body.String(), c) {
+			t.Fatal("canary in /v1/spaces")
+		}
+	}
+	// still not reachable from the public lane
+	pub := httptest.NewRecorder()
+	k.PublicAgentHandler().ServeHTTP(pub, httptest.NewRequest("GET", "/v1/spaces", nil))
+	if pub.Code == 200 {
+		t.Fatalf("public lane served /v1/spaces: %s", pub.Body)
+	}
+}
