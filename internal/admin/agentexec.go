@@ -12,11 +12,17 @@ import (
 
 // DefaultAgentExecOff computes the default of serve --agent-exec.
 //
-// Rule: agent-lane exec and fill are OFF by default when --agent-uid names at least one UID different from the
-// UID the daemon runs under (system-service case: a dedicated user runs the daemon, another user is the agent).
-// Otherwise (no --agent-uid, or every listed UID is the daemon's own) they are ON, which keeps single-user setups
-// working. An explicit --agent-exec on|off always wins.
-func DefaultAgentExecOff(daemonUID int, agentUIDs []int) bool {
+// Rule: agent-lane exec and fill are OFF by default when
+//   - the public socket (0666) is enabled and --agent-uid is empty: any local user can then reach it, so any caller
+//     may be a UID other than the daemon's; or
+//   - --agent-uid names at least one UID different from the UID the daemon runs under (dedicated service user).
+//
+// Otherwise (private socket only, or every listed UID is the daemon's own) they are ON, which keeps single-user
+// setups working. An explicit --agent-exec on|off always wins.
+func DefaultAgentExecOff(daemonUID int, agentUIDs []int, publicSocket bool) bool {
+	if publicSocket && len(agentUIDs) == 0 {
+		return true
+	}
 	for _, u := range agentUIDs {
 		if u != daemonUID {
 			return true
@@ -31,13 +37,14 @@ const agentExecOffReason = "agent-lane exec and fill are disabled (serve --agent
 // refuseAgentLane records an audit event (no value, no argument) and returns the refusal error. Only the secret
 // names are logged.
 func (k *Core) refuseAgentLane(op string, names []string) error {
-	k.E.Audit.Record(audit.Event{Via: viaAgent, Result: op + "-denied", Secret: strings.Join(names, ","), Reason: agentExecOffReason})
+	// Same cap as every other agent-lane refusal (30 per minute, then one summary line): a client cannot flood the log.
+	k.logAgent(true, audit.Event{Result: op + "-denied", Secret: cleanText(strings.Join(names, ","), 300), Reason: agentExecOffReason})
 	return errors.New(op + " refused: " + agentExecOffReason)
 }
 
 // ruleRequiresApproval: does this rule require a human approval before use? Per-secret approval is not implemented
 // yet, so no rule does. This is the single predicate that will answer once it lands; the checks below already use it.
-// It is a variable only so that tests can exercise the checks.
+// It is a variable only as a test seam: production code must never reassign it.
 var ruleRequiresApproval = func(model.Rule) bool { return false }
 
 const approvalWithExecOn = "agent-lane exec and fill are enabled (--agent-exec on) and an exec runs under the daemon's UID with access to the state, which would bypass an approval requirement; use --agent-exec off"
