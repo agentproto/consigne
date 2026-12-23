@@ -36,9 +36,10 @@ const (
 )
 
 // CodeLaneUnavailable: stable error code of a tool that has no right on the lane in use.
-var spaceRe = regexp.MustCompile(`^(legacy|[a-z0-9][a-z0-9_-]{0,31}/[a-z0-9][a-z0-9_-]{0,31})$`)
-
 const CodeLaneUnavailable = "lane_unavailable"
+
+// spaceRe: a space as accepted by secrets_list: "legacy" or "project/env".
+var spaceRe = regexp.MustCompile(`^(legacy|[a-z0-9][a-z0-9_-]{0,31}/[a-z0-9][a-z0-9_-]{0,31})$`)
 
 // ErrSocketUntrusted: a backend error meaning an agent socket exists but failed the trust check (details on stderr).
 var ErrSocketUntrusted = errors.New("agent socket failed the trust check")
