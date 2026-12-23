@@ -50,7 +50,7 @@ Getting started
            [--agent-sock-public [--agent-sock-dir DIR]]   agent.sock (0666, run/exec/fill routes only) in <state>.pub, a NEIGHBORING directory; the state stays 0700
            [--browser-sock PATH --browser-verify-key F --browser-uid UID]   signed browser access
            [--console-sock PATH --console-uid UID]   read-only console socket (metadata, log, status)
-           [--agent-allow-host H,…] [--agent-max-ttl 1h] [--agent-uid N,…]   tunnel hosts, maximum session duration, admitted users (set by the human)
+           [--agent-allow-host H,…] [--agent-max-ttl 1h] [--agent-uid N,…] [--agent-require-scope]   tunnel hosts, maximum session duration, admitted users (set by the human)
   doctor   [--state DIR] [--json]                  checks permissions, socket, vault, local authority, log, environment
 
 Secrets  (the value is read from standard input, no echo; never from arguments)
@@ -73,8 +73,11 @@ Secrets  (the value is read from standard input, no echo; never from arguments)
                                                    exec and fill guardrails (see below); an update that WIDENS the rule requires --widen (logged)
   rotate   NAME                                     new value on standard input; rule and variable unchanged
   rename   OLD NEW                                  same value, rule and fake token; refuses if NEW exists; logged
-  Names may take the form service/account/environment (stripe/acme/test, google/alice@example.com/password):
-  segments in [A-Za-z0-9_.@+-] separated by "/", 128 characters at most; relay: /relay/stripe~acme~test/…
+  Names follow project/env/[service/]NAME (acme/prod/api/STRIPE_KEY): project, env and service in [a-z0-9_-], NAME in
+  [A-Za-z0-9_.@+-]; 128 characters at most. The space of a secret is project/env. Old flat names (one or two segments)
+  stay valid and belong to the "legacy" space. Relay: /relay/acme~prod~api~stripe_key/…
+  spaces   [--json]                                 lists the spaces with their number of secrets
+  list     --space S [--json]                       only the secrets of space S (repeatable)
 
 User provider profiles  (<state>/profiles.d/NAME.json, 0600; override the built-in catalog entry of the same name)
   profile create NAME --origin https://host… [--method M…] [--path-prefix P…] [--location header:NAME:SCHEME] [--env VAR]
@@ -91,7 +94,7 @@ Guided input (the value never goes through the agent)
            and the field has the right type (password by default). Never reads back or displays the value.
 
 Agents
-  run      [--label L] [--ttl 1h] [--open] [--allow-host H…] [--secret NAME…] [--quiet] -- COMMAND…
+  run      [--label L] [--ttl 1h] [--open] [--allow-host H…] [--space S…] [--secret NAME…] [--quiet] -- COMMAND…
            own session; fake tokens in variables; proxy and local authority in the environment.
            By default the session is CLOSED: hosts without a rule are refused (--allow-host for exceptions, --open to relay everything).
 
@@ -99,7 +102,8 @@ Agent path (other system user, without administration power)
   run | exec | fill  [--agent]     go through agent.sock (CONSIGNE_AGENT_SOCK, or <state>.pub/agent.sock) when admin.sock is
                                    inaccessible or with --agent. Only these three actions, and only within each secret's rule:
                                    no add/update/rename/rotate/rm, no approve/deny, no profile, no value, no unlock/lock.
-                                   run: closed session (no --open), limited to --secret NAME… (all by default).
+                                   run: closed session (no --open), limited to --space S… and/or --secret NAME… (all by default;
+                                   nothing at all when serve runs with --agent-require-scope). Hosts of other spaces are refused.
 
 MCP agents and access requests
   mcp      [--state DIR]                           MCP server (stdio): secrets_list, secrets_profiles, secrets_status, secrets_audit_tail,
@@ -109,7 +113,7 @@ MCP agents and access requests
 
 Status
   status | unlock | lock | log [-n N] | verify-log     --system targets the macOS service; --json for machine output (automatic when the output is not a terminal)
-  console list|log|status --console-sock PATH [--json]   read-only through the console socket (CONSIGNE_CONSOLE_SOCK accepted)
+  console list|log|status|spaces [--space S] --console-sock PATH [--json]   read-only through the console socket (CONSIGNE_CONSOLE_SOCK accepted)
 
 Sealing (interoperable with @agentproto/secrets, no daemon)
   seal-keygen                  new X25519 key pair (JSON)
@@ -255,7 +259,7 @@ func main() {
 		fmt.Printf("Vault created in %s\n  local authority: %s\nNext:\n  consigne serve --state %s          (in another terminal)\n  consigne unlock --state %s\n  consigne add NAME --origin https://api.example.com --env NAME_API_KEY   (value on standard input)\n  consigne run --state %s -- your-command\n  consigne doctor --state %s\n",
 			p.dir(), filepath.Join(p.dir(), "ca.pem"), p.dir(), p.dir(), p.dir(), p.dir())
 	case "serve":
-		serve(parse(cmd, args, spec{strs: []string{"listen", "unknown", "auto-lock", "passphrase-file", "agent-sock-dir", "agent-allow-host", "agent-max-ttl", "agent-uid", "browser-sock", "browser-verify-key", "browser-uid", "console-sock", "console-uid"}, bools: []string{"agent-sock-public"}}))
+		serve(parse(cmd, args, spec{strs: []string{"listen", "unknown", "auto-lock", "passphrase-file", "agent-sock-dir", "agent-allow-host", "agent-max-ttl", "agent-uid", "browser-sock", "browser-verify-key", "browser-uid", "console-sock", "console-uid"}, bools: []string{"agent-sock-public", "agent-require-scope"}}))
 	case "profiles":
 		p := parse(cmd, args, spec{bools: []string{"json"}})
 		listProfiles(p.dir(), p.wantJSON())
@@ -267,14 +271,14 @@ func main() {
 		p := parse(cmd, args, spec{bools: []string{"json"}})
 		os.Exit(runDoctor(p.dir(), p.b["json"]))
 	case "run":
-		run(parse(cmd, args, spec{strs: []string{"label", "ttl"}, multis: []string{"allow-host", "secret"}, bools: []string{"open", "quiet"}}))
+		run(parse(cmd, args, spec{strs: []string{"label", "ttl"}, multis: []string{"allow-host", "secret", "space"}, bools: []string{"open", "quiet"}}))
 	case "mcp":
 		p := parse(cmd, args, spec{})
 		srv := &mcp.Server{Backend: agentBackend{p.dir()}, Version: version, Log: os.Stderr, StateDir: p.dir()}
 		if err := srv.Serve(os.Stdin, os.Stdout); err != nil {
 			die(err)
 		}
-	case "status", "list", "lock", "unlock", "log", "verify-log", "rm", "add", "import", "update", "rotate", "rename", "exec", "fill", "seal-key", "requests", "approve", "deny":
+	case "status", "list", "spaces", "lock", "unlock", "log", "verify-log", "rm", "add", "import", "update", "rotate", "rename", "exec", "fill", "seal-key", "requests", "approve", "deny":
 		client(cmd, args)
 	case "console":
 		consoleCmd(args)
@@ -406,6 +410,7 @@ func serve(p *parsed) {
 	if h := p.s["agent-allow-host"]; h != "" {
 		core.AgentAllowHosts = strings.Split(h, ",")
 	}
+	core.AgentRequireScope = p.b["agent-require-scope"]
 	if t := p.s["agent-max-ttl"]; t != "" {
 		d, err := time.ParseDuration(t)
 		if err != nil || d <= 0 || d > 8*time.Hour {
@@ -883,7 +888,9 @@ func client(cmd string, args []string) {
 		p = parse(cmd, args, withBools(addSpec, "browser", "system"))
 	case "import":
 		p = parse(cmd, args, withBools(addSpec, "system"))
-	case "list", "rotate", "rm":
+	case "list":
+		p = parse(cmd, args, spec{multis: []string{"space"}, bools: []string{"json", "browser", "system"}})
+	case "rotate", "rm":
 		p = parse(cmd, args, spec{bools: []string{"json", "browser", "system"}})
 	case "update":
 		p = parse(cmd, args, spec{strs: []string{"user", "access", "note"}, multis: []string{"origin", "location", "path-prefix", "method", "exec-allow", "fill-allow-host", "fill-field-types", "fill-cdp"}, bools: []string{"allow-write", "allow-private", "deny-private", "read-only", "allow-short", "deny-short", "exec-argv", "no-exec-argv", "exec-pin", "fill-cdp-any", "no-fill-cdp-any", "clear-exec-allow", "clear-fill", "clear-note", "widen", "json", "browser", "system"}})
@@ -956,7 +963,11 @@ func client(cmd string, args []string) {
 		if len(p.pos) == 1 {
 			prefix = p.pos[0]
 		}
-		c, b := call(dir, "GET", "/v1/secrets?prefix="+url.QueryEscape(prefix), nil, nil)
+		q := "/v1/secrets?prefix=" + url.QueryEscape(prefix)
+		for _, sp := range p.m["space"] {
+			q += "&space=" + url.QueryEscape(sp)
+		}
+		c, b := call(dir, "GET", q, nil, nil)
 		if c != 200 {
 			apiErr(c, b)
 		}
@@ -966,7 +977,7 @@ func client(cmd string, args []string) {
 		}
 		var ms []model.SecretMeta
 		json.Unmarshal(b, &ms)
-		rows := [][]string{{"NOM", "PROFIL", "VARIABLES", "ORIGINES", "DROITS"}}
+		rows := [][]string{{"NAME", "SPACE", "PROFILE", "VARIABLES", "ORIGINS", "RIGHTS"}}
 		for _, m := range ms {
 			rights := rightsOf(m.Rule.Methods) + extrasOf(m.Rule)
 			vars := m.EnvVar
@@ -982,7 +993,26 @@ func client(cmd string, args []string) {
 			if prof == "" {
 				prof = "-"
 			}
-			rows = append(rows, []string{m.Name, prof, vars, strings.Join(m.Rule.AllowedOrigins, ","), rights})
+			rows = append(rows, []string{m.Name, model.SpaceOf(m.Name), prof, vars, strings.Join(m.Rule.AllowedOrigins, ","), rights})
+		}
+		table(rows)
+	case "spaces":
+		c, b := call(dir, "GET", "/v1/spaces", nil, nil)
+		if c != 200 {
+			apiErr(c, b)
+		}
+		if p.wantJSON() {
+			fmt.Print(string(b))
+			return
+		}
+		var sp []struct {
+			Space   string `json:"space"`
+			Secrets int    `json:"secrets"`
+		}
+		json.Unmarshal(b, &sp)
+		rows := [][]string{{"SPACE", "SECRETS"}}
+		for _, x := range sp {
+			rows = append(rows, []string{x.Space, strconv.Itoa(x.Secrets)})
 		}
 		table(rows)
 	case "requests":
@@ -1234,7 +1264,7 @@ func run(p *parsed) {
 		if p.b["open"] {
 			die(errors.New("--open: reserved for administration (not available through agent.sock)"))
 		}
-		body, _ := json.Marshal(map[string]any{"label": label, "ttl": ttl, "secrets": p.m["secret"], "allow_hosts": p.m["allow-host"]})
+		body, _ := json.Marshal(map[string]any{"label": label, "ttl": ttl, "secrets": p.m["secret"], "spaces": p.m["space"], "allow_hosts": p.m["allow-host"]})
 		c, rb := call(dir, "POST", "/v1/run/session", map[string]string{"Content-Type": "application/json"}, body)
 		if c != 200 {
 			apiErr(c, rb)
@@ -1281,6 +1311,9 @@ func run(p *parsed) {
 		if sc := p.m["secret"]; len(sc) > 0 {
 			q += "&secrets=" + url.QueryEscape(strings.Join(sc, ","))
 		}
+		for _, sp := range p.m["space"] {
+			q += "&space=" + url.QueryEscape(sp)
+		}
 		c, ss := call(dir, "POST", "/v1/sessions"+q, nil, nil)
 		json.Unmarshal(ss, &sess)
 		if c != 200 || sess.ID == "" {
@@ -1293,8 +1326,12 @@ func run(p *parsed) {
 		for _, n := range p.m["secret"] {
 			only[n] = true
 		}
+		onlySp := map[string]bool{}
+		for _, sp := range p.m["space"] {
+			onlySp[sp] = true
+		}
 		for _, m := range metas {
-			if len(only) > 0 && !only[m.Name] {
+			if (len(only) > 0 || len(onlySp) > 0) && !only[m.Name] && !onlySp[model.SpaceOf(m.Name)] {
 				continue
 			}
 			if m.EnvVar != "" {

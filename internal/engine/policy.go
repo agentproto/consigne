@@ -40,6 +40,7 @@ type Decision struct {
 	Header     http.Header
 	Injections []Injection
 	Secrets    []string
+	Space      string // space concerned by a cross-space refusal
 }
 
 // fakeForms: the fake token is public; we look for all its forms (raw, base64, base64url, hex).
@@ -116,8 +117,11 @@ func (e *Engine) Evaluate(r *Req) *Decision {
 	ev := audit.Event{Session: r.Session, Host: r.Authority, Method: r.Method, Reason: d.Reason, Result: "deny"}
 	if d.Allow {
 		ev.Result = "allow"
+	}
+	if len(d.Secrets) > 0 {
 		ev.Secret = strings.Join(d.Secrets, ",")
 	}
+	ev.Space = d.Space
 	e.audit(ev)
 	return d
 }
@@ -245,6 +249,25 @@ func (e *Engine) evaluate(r *Req) *Decision {
 		}
 		inj = append(inj, Injection{Placeholder: ph, Secret: s, Scheme: scheme, User: u.user})
 		names = append(names, s.Name)
+	}
+	if cur != nil && cur.Spaces != nil {
+		// A space-scoped session never reaches the host of a secret that belongs to another space (unless a
+		// secret of its own scope covers the same host).
+		var other *model.Secret
+		mine := false
+		for _, s := range e.secrets {
+			if !originAllowed(s, r.Authority) {
+				continue
+			}
+			if cur.Secrets == nil || cur.Secrets[s.ID] {
+				mine = true
+			} else if other == nil || s.Name < other.Name {
+				other = s
+			}
+		}
+		if !mine && other != nil && !matchAllow(cur.Allow, r.Authority) {
+			return &Decision{Status: 403, Reason: "host belongs to another space (" + model.SpaceOf(other.Name) + "): refused", Secrets: []string{other.Name}, Space: model.SpaceOf(other.Name)}
+		}
 	}
 	if len(used) == 0 {
 		sess := e.sessions[r.Session]

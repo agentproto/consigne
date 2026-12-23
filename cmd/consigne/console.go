@@ -16,11 +16,11 @@ import (
 
 func consoleCmd(args []string) {
 	if len(args) == 0 {
-		die(errors.New("console: subcommand required (list|log|status)"))
+		die(errors.New("console: subcommand required (list|log|status|spaces)"))
 	}
 	sub := args[0]
 	rest := args[1:]
-	p := parse("console "+sub, rest, spec{strs: []string{"console-sock", "secret", "before", "n"}, bools: []string{"json"}})
+	p := parse("console "+sub, rest, spec{strs: []string{"console-sock", "secret", "space", "before", "n"}, bools: []string{"json"}})
 	sock := p.s["console-sock"]
 	if sock == "" {
 		sock = os.Getenv("CONSIGNE_CONSOLE_SOCK")
@@ -29,20 +29,28 @@ func consoleCmd(args []string) {
 		die(errors.New("console socket required (--console-sock or CONSIGNE_CONSOLE_SOCK)"))
 	}
 	switch sub {
-	case "list", "status", "log":
+	case "list", "status", "log", "spaces":
 	default:
-		die(fmt.Errorf("console: unknown subcommand %q (list|log|status)", sub))
+		die(fmt.Errorf("console: unknown subcommand %q (list|log|status|spaces)", sub))
 	}
 	path := ""
 	switch sub {
 	case "list":
 		path = "/v1/console/secrets"
+		if v := p.s["space"]; v != "" {
+			path += "?space=" + urlQueryEscape(v)
+		}
+	case "spaces":
+		path = "/v1/console/spaces"
 	case "status":
 		path = "/v1/console/status"
 	case "log":
 		q := []string{}
 		if v := p.s["secret"]; v != "" {
 			q = append(q, "secret="+urlQueryEscape(v))
+		}
+		if v := p.s["space"]; v != "" {
+			q = append(q, "space="+urlQueryEscape(v))
 		}
 		if v := p.s["before"]; v != "" {
 			q = append(q, "before="+urlQueryEscape(v))

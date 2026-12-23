@@ -133,17 +133,17 @@ func TestRotateSigned(t *testing.T) {
 
 func TestRename(t *testing.T) {
 	k := newCore(t)
-	m, err := k.AddOpts("google/alice@example.com/password", []byte("correct horse battery"), rule0, AddOpts{Env: "GOOGLE_PASSWORD"})
+	m, err := k.AddOpts("google/alice/password", []byte("correct horse battery"), rule0, AddOpts{Env: "GOOGLE_PASSWORD"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := k.AddOpts("other", []byte("0123456789abcdef"), rule0, AddOpts{}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := k.CreateRequest("google/alice@example.com/password", []string{"POST"}, nil, "need", "test"); err != nil {
+	if _, err := k.CreateRequest("google/alice/password", []string{"POST"}, nil, "need", "test"); err != nil {
 		t.Fatal(err)
 	}
-	if err := k.Rename("google/alice@example.com/password", "other"); err == nil || !strings.Contains(err.Error(), "already exists") {
+	if err := k.Rename("google/alice/password", "other"); err == nil || !strings.Contains(err.Error(), "already exists") {
 		t.Fatalf("overwrite: %v", err)
 	}
 	for _, bad := range []string{"", "/x", "a/../b", "a\x00b", "a\nb"} {
@@ -154,23 +154,23 @@ func TestRename(t *testing.T) {
 	if err := k.Rename("nope", "x1"); err == nil {
 		t.Fatal("unknown source")
 	}
-	if err := k.Rename("google/alice@example.com/password", "google/alice@example.com/main"); err != nil {
+	if err := k.Rename("google/alice/password", "google/alice/main"); err != nil {
 		t.Fatal(err)
 	}
-	if len(k.ListPrefix("google/alice@example.com/password")) != 0 {
+	if len(k.ListPrefix("google/alice/password")) != 0 {
 		t.Fatal("old name present")
 	}
 	got := k.ListPrefix("google/")
-	if len(got) != 1 || got[0].Name != "google/alice@example.com/main" || got[0].Fake != m.Fake || got[0].EnvVar != "GOOGLE_PASSWORD" || got[0].Rule.AllowedOrigins[0] != rule0.AllowedOrigins[0] {
+	if len(got) != 1 || got[0].Name != "google/alice/main" || got[0].Fake != m.Fake || got[0].EnvVar != "GOOGLE_PASSWORD" || got[0].Rule.AllowedOrigins[0] != rule0.AllowedOrigins[0] {
 		t.Fatalf("%+v", got)
 	}
-	if string(k.c.Values["google/alice@example.com/main"].Bytes()) != "correct horse battery" || k.c.Values["google/alice@example.com/password"] != nil {
+	if string(k.c.Values["google/alice/main"].Bytes()) != "correct horse battery" || k.c.Values["google/alice/password"] != nil {
 		t.Fatal("value not moved")
 	}
-	if _, ok := k.E.Route(RouteKey("google/alice@example.com/main")); !ok {
+	if _, ok := k.E.Route(RouteKey("google/alice/main")); !ok {
 		t.Fatal("route")
 	}
-	if rs := k.ListRequests("pending"); len(rs) != 1 || rs[0].Secret != "google/alice@example.com/main" {
+	if rs := k.ListRequests("pending"); len(rs) != 1 || rs[0].Secret != "google/alice/main" {
 		t.Fatalf("request: %+v", rs)
 	}
 	if lg := logBuf.String(); !strings.Contains(lg, "renamed") {

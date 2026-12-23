@@ -21,6 +21,7 @@ import (
 
 type consoleSecret struct {
 	Name     string     `json:"name"`
+	Space    string     `json:"space"`
 	Rule     model.Rule `json:"rule"`
 	EnvVar   string     `json:"env_var"`
 	Profile  string     `json:"profile"`
@@ -95,7 +96,7 @@ func splitNonEmptyLines(data []byte) [][]byte {
 	return out
 }
 
-func (k *Core) consoleLog(secret string, before int, n int) (consoleLogResponse, error) {
+func (k *Core) consoleLog(secret, space string, before int, n int) (consoleLogResponse, error) {
 	if n <= 0 {
 		n = 20
 	}
@@ -109,16 +110,30 @@ func (k *Core) consoleLog(secret string, before int, n int) (consoleLogResponse,
 	all := splitNonEmptyLines(b)
 	filtered := make([][]byte, 0, len(all))
 	for _, raw := range all {
-		if secret == "" {
+		if secret == "" && space == "" {
 			filtered = append(filtered, raw)
 			continue
 		}
 		var e struct {
 			Secret string `json:"secret,omitempty"`
+			Space  string `json:"space,omitempty"`
 		}
-		if json.Unmarshal(raw, &e) == nil && e.Secret == secret {
-			filtered = append(filtered, raw)
+		if json.Unmarshal(raw, &e) != nil {
+			continue
 		}
+		if secret != "" && e.Secret != secret {
+			continue
+		}
+		if space != "" {
+			sp := e.Space
+			if sp == "" && e.Secret != "" {
+				sp = model.SpacesOfList(e.Secret) // line written before spaces existed
+			}
+			if !inList(sp, space) {
+				continue
+			}
+		}
+		filtered = append(filtered, raw)
 	}
 	if before < 0 {
 		before = 0
@@ -139,14 +154,31 @@ func (k *Core) consoleLog(secret string, before int, n int) (consoleLogResponse,
 	return consoleLogResponse{Lines: lines, Chain: verifyChain(b)}, nil
 }
 
+func inList(csv, want string) bool {
+	for _, x := range strings.Split(csv, ",") {
+		if x == want {
+			return true
+		}
+	}
+	return false
+}
+
 func (k *Core) ConsoleHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/console/secrets", func(w http.ResponseWriter, r *http.Request) {
+		space := r.URL.Query().Get("space")
+		if space != "" && !model.ValidSpace(space) {
+			writeJSON(w, 400, map[string]string{"error": "invalid space"})
+			return
+		}
 		metas := k.List()
 		last := k.lastUseBySecret()
 		out := make([]consoleSecret, 0, len(metas))
 		for _, m := range metas {
-			out = append(out, consoleSecret{Name: m.Name, Rule: m.Rule, EnvVar: m.EnvVar, Profile: m.Profile, Note: m.Note, Created: m.Created, Replaced: m.Replaced, LastUsed: last[m.Name]})
+			if space != "" && model.SpaceOf(m.Name) != space {
+				continue
+			}
+			out = append(out, consoleSecret{Name: m.Name, Space: model.SpaceOf(m.Name), Rule: m.Rule, EnvVar: m.EnvVar, Profile: m.Profile, Note: m.Note, Created: m.Created, Replaced: m.Replaced, LastUsed: last[m.Name]})
 		}
 		sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 		writeJSON(w, 200, out)
@@ -154,12 +186,20 @@ func (k *Core) ConsoleHandler() http.Handler {
 	mux.HandleFunc("GET /v1/console/log", func(w http.ResponseWriter, r *http.Request) {
 		n, _ := strconv.Atoi(r.URL.Query().Get("n"))
 		before, _ := strconv.Atoi(r.URL.Query().Get("before"))
-		resp, err := k.consoleLog(r.URL.Query().Get("secret"), before, n)
+		space := r.URL.Query().Get("space")
+		if space != "" && !model.ValidSpace(space) {
+			writeJSON(w, 400, map[string]string{"error": "invalid space"})
+			return
+		}
+		resp, err := k.consoleLog(r.URL.Query().Get("secret"), space, before, n)
 		if err != nil {
 			writeJSON(w, 500, map[string]string{"error": "cannot read the log"})
 			return
 		}
 		writeJSON(w, 200, resp)
+	})
+	mux.HandleFunc("GET /v1/console/spaces", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, k.Spaces())
 	})
 	mux.HandleFunc("GET /v1/console/status", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, consoleStatus{Locked: !k.Unlocked(), Version: k.Version, Passkeys: []string{}, UIFingerprint: ""})
@@ -253,7 +293,7 @@ func serveConsoleConn(k *Core, conn net.Conn, handler http.Handler, uid, pid int
 	}
 	req.RemoteAddr = peerString(uid, pid, true)
 	rec := &consoleRecorder{header: make(http.Header)}
-	allowed := req.Method == http.MethodGet && (req.URL.Path == "/v1/console/secrets" || req.URL.Path == "/v1/console/log" || req.URL.Path == "/v1/console/status")
+	allowed := req.Method == http.MethodGet && (req.URL.Path == "/v1/console/secrets" || req.URL.Path == "/v1/console/log" || req.URL.Path == "/v1/console/spaces" || req.URL.Path == "/v1/console/status")
 	peer := peerString(uid, pid, true)
 	if !allowed {
 		k.E.Audit.Record(audit.Event{Result: "console-denied", Reason: cleanText(req.Method+" "+req.URL.Path, 200), Peer: peer})

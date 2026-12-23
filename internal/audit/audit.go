@@ -7,6 +7,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
+
+	"github.com/agentproto/consigne/internal/model"
 	"sync"
 	"time"
 )
@@ -16,6 +18,7 @@ type Event struct {
 	Time    string `json:"t"`
 	Session string `json:"session,omitempty"`
 	Secret  string `json:"secret,omitempty"`
+	Space   string `json:"space,omitempty"` // space(s) of the secret(s) concerned (project/env, or legacy); filled from Secret when empty
 	Host    string `json:"host,omitempty"`
 	Method  string `json:"method,omitempty"`
 	Result  string `json:"result"` // allow | deny | lock | unlock | admin ...
@@ -51,6 +54,9 @@ func (l *Log) Record(e Event) {
 	if e.Session != "" { // the session identifier is a proxy credential: never in clear in the log
 		h := sha256.Sum256([]byte(e.Session))
 		e.Session = "h:" + hex.EncodeToString(h[:])[:12]
+	}
+	if e.Space == "" && e.Secret != "" {
+		e.Space = model.SpacesOfList(e.Secret)
 	}
 	if e.Time == "" {
 		e.Time = time.Now().UTC().Format(time.RFC3339Nano)

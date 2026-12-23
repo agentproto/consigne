@@ -33,6 +33,9 @@ type Session struct {
 	// Secrets: identifiers (SecretMeta.ID) of the secrets the session may use (nil = all). The other fake tokens
 	// are not recognized. An identifier survives a rename but not a deletion followed by a recreation.
 	Secrets map[string]bool
+	// Spaces: when non-nil, the session was opened for these spaces only; a request to the host of a secret
+	// of another space is refused.
+	Spaces map[string]bool
 	// Strict: the session's blind tunnels refuse private and link-local addresses.
 	Strict bool
 }
@@ -179,6 +182,18 @@ func (e *Engine) SessionScope(id string) map[string]bool {
 		return s.Secrets
 	}
 	return nil
+}
+
+// SetSpaces marks a session as limited to these spaces (see Session.Spaces).
+func (e *Engine) SetSpaces(id string, spaces []string) {
+	e.mu.Lock()
+	if s := e.sessions[id]; s != nil {
+		s.Spaces = map[string]bool{}
+		for _, sp := range spaces {
+			s.Spaces[sp] = true
+		}
+	}
+	e.mu.Unlock()
 }
 
 // SetStrict marks a session: its blind tunnels refuse private and local addresses.

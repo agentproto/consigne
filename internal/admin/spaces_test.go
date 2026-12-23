@@ -1,0 +1,325 @@
+package admin
+
+import (
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/agentproto/consigne/internal/engine"
+	"github.com/agentproto/consigne/internal/model"
+)
+
+func ruleFor(host string) model.Rule {
+	r := rule0
+	r.AllowedOrigins = []string{"https://" + host}
+	return r
+}
+
+func canaryValue(t *testing.T) string {
+	t.Helper()
+	b := make([]byte, 8)
+	rand.Read(b)
+	return "QA-CANARY-" + hex.EncodeToString(b)
+}
+
+// twoSpaces: acme/prod (prod.example.com), acme/staging (staging.example.com) and a legacy secret.
+func twoSpaces(t *testing.T) (k *Core, canaries []string) {
+	k = newCore(t)
+	k.Listen = "127.0.0.1:1"
+	for _, s := range []struct{ name, host, env string }{
+		{"acme/prod/api/STRIPE_KEY", "prod.example.com", "PROD_KEY"},
+		{"acme/staging/STRIPE_KEY", "staging.example.com", "STAGING_KEY"},
+		{"oldflat", "legacy.example.com", "OLD_KEY"},
+	} {
+		c := canaryValue(t)
+		canaries = append(canaries, c)
+		if _, err := k.AddOpts(s.name, []byte(c), ruleFor(s.host), AddOpts{Env: s.env}); err != nil {
+			t.Fatal(s.name, err)
+		}
+	}
+	return k, canaries
+}
+
+func openSession(t *testing.T, k *Core, body string) RunResp {
+	t.Helper()
+	rr := agentDo(k, "POST", "/v1/run/session", body)
+	if rr.Code != 200 {
+		t.Fatalf("%s -> %d %s", body, rr.Code, rr.Body)
+	}
+	var out RunResp
+	if err := json.Unmarshal(rr.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func fakeOf(t *testing.T, k *Core, name string) string {
+	for _, m := range k.List() {
+		if m.Name == name {
+			return m.Fake
+		}
+	}
+	t.Fatal("unknown secret", name)
+	return ""
+}
+
+func evalTo(k *Core, sess, host, fake string) *engine.Decision {
+	return k.E.Evaluate(&engine.Req{Session: sess, Scheme: "https", Authority: host + ":443", Method: "GET", Target: "/", Header: http.Header{"Authorization": {"Bearer " + fake}}})
+}
+
+func TestMalformedNamesRefusedAtAddAndRename(t *testing.T) {
+	k := newCore(t)
+	for _, bad := range []string{"Acme/prod/KEY", "acme/Prod/KEY", "acme/prod/Svc/KEY", "a/b/c/d/e", "legacy/prod/KEY", "acme/prod/KE Y"} {
+		if _, err := k.AddOpts(bad, []byte("0123456789abcdef"), rule0, AddOpts{}); err == nil {
+			t.Errorf("add accepted %q", bad)
+		}
+	}
+	if _, err := k.AddOpts("Acme/prod/KEY", []byte("0123456789abcdef"), rule0, AddOpts{}); err == nil || !strings.Contains(err.Error(), "invalid name") {
+		t.Fatalf("unclear error: %v", err)
+	}
+	if _, err := k.AddOpts("acme/prod/api/STRIPE_KEY", []byte("0123456789abcdef"), rule0, AddOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := k.AddOpts("other/prod/KEY", []byte("fedcba9876543210"), rule0, AddOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := k.Rename("acme/prod/api/STRIPE_KEY", "acme/Prod/KEY"); err == nil {
+		t.Fatal("rename to a malformed name accepted")
+	}
+	if err := k.Rename("acme/prod/api/STRIPE_KEY", "other/prod/KEY"); err == nil {
+		t.Fatal("rename onto an existing name accepted")
+	}
+	if err := k.Rename("acme/prod/api/STRIPE_KEY", "acme/prod/api/RENAMED"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLegacyNamesStillWork(t *testing.T) {
+	k, _ := twoSpaces(t)
+	sp := k.Spaces()
+	got := map[string]int{}
+	for _, s := range sp {
+		got[s.Space] = s.Secrets
+	}
+	if got["legacy"] != 1 || got["acme/prod"] != 1 || got["acme/staging"] != 1 || len(got) != 3 {
+		t.Fatalf("spaces: %+v", sp)
+	}
+	if l := k.ListSpace("legacy"); len(l) != 1 || l[0].Name != "oldflat" {
+		t.Fatalf("legacy list: %+v", l)
+	}
+	if _, err := k.Rotate("oldflat", []byte("brand-new-value-123")); err != nil {
+		t.Fatal(err)
+	}
+	out := openSession(t, k, `{"secrets":["oldflat"]}`)
+	if len(out.Env) != 1 || out.Env[0].Name != "OLD_KEY" {
+		t.Fatalf("%+v", out)
+	}
+	out = openSession(t, k, `{"spaces":["legacy"]}`)
+	if len(out.Secrets) != 1 || out.Secrets[0] != "oldflat" {
+		t.Fatalf("%+v", out)
+	}
+}
+
+func TestSessionLimitedToSpace(t *testing.T) {
+	k, canaries := twoSpaces(t)
+	out := openSession(t, k, `{"label":"a","spaces":["acme/prod"]}`)
+	if len(out.Env) != 1 || out.Env[0].Name != "PROD_KEY" || len(out.Secrets) != 1 {
+		t.Fatalf("%+v", out)
+	}
+	prodFake, stagingFake := fakeOf(t, k, "acme/prod/api/STRIPE_KEY"), fakeOf(t, k, "acme/staging/STRIPE_KEY")
+	for _, e := range out.Env {
+		if e.Value == stagingFake {
+			t.Fatal("fake token of another space handed out")
+		}
+	}
+	d := evalTo(k, out.SessionID, "prod.example.com", prodFake)
+	if !d.Allow || len(d.Injections) != 1 {
+		t.Fatalf("own space refused: %+v", d)
+	}
+	// the other space's fake token is not recognized: nothing injected
+	if d := evalTo(k, out.SessionID, "prod.example.com", stagingFake); len(d.Injections) != 0 {
+		t.Fatal("fake token of another space recognized")
+	}
+	// request to the host of the other space: refused
+	d = evalTo(k, out.SessionID, "staging.example.com", stagingFake)
+	if d.Allow || d.Status != 403 || !strings.Contains(d.Reason, "another space") {
+		t.Fatalf("cross-space request not refused: %+v", d)
+	}
+	d = evalTo(k, out.SessionID, "staging.example.com", "no-token")
+	if d.Allow {
+		t.Fatal("cross-space host reachable without a token")
+	}
+	if d := evalTo(k, out.SessionID, "legacy.example.com", ""); d.Allow {
+		t.Fatal("legacy host reachable from a prod session")
+	}
+	// logged with the space
+	log := logBuf.String()
+	if !strings.Contains(log, `"result":"deny"`) || !strings.Contains(log, `"space":"acme/staging"`) || !strings.Contains(log, "another space") {
+		t.Fatalf("refusal not logged with its space: %s", log)
+	}
+	// unknown or malformed space
+	for _, body := range []string{`{"spaces":["nope/none"]}`, `{"spaces":["Bad"]}`} {
+		if rr := agentDo(k, "POST", "/v1/run/session", body); rr.Code != 400 {
+			t.Errorf("%s -> %d", body, rr.Code)
+		}
+	}
+	assertNoCanary(t, canaries, []byte(logBuf.String()))
+}
+
+func TestAuditRecordsCarrySpace(t *testing.T) {
+	k, _ := twoSpaces(t)
+	out := openSession(t, k, `{"spaces":["acme/prod"]}`)
+	evalTo(k, out.SessionID, "prod.example.com", fakeOf(t, k, "acme/prod/api/STRIPE_KEY"))
+	if err := k.Rename("acme/staging/STRIPE_KEY", "acme/staging/RENAMED"); err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, line := range strings.Split(strings.TrimSpace(logBuf.String()), "\n") {
+		var e struct {
+			Secret string `json:"secret"`
+			Space  string `json:"space"`
+		}
+		if json.Unmarshal([]byte(line), &e) != nil || e.Secret == "" {
+			continue
+		}
+		n++
+		if want := model.SpacesOfList(e.Secret); e.Space != want || want == "" {
+			t.Errorf("record without the right space: %s", line)
+		}
+	}
+	if n < 4 {
+		t.Fatalf("only %d records about a secret", n)
+	}
+	if !strings.Contains(logBuf.String(), `"space":"acme/staging"`) || !strings.Contains(logBuf.String(), `"space":"legacy"`) {
+		t.Fatal("expected spaces missing")
+	}
+}
+
+func TestAgentRequireScope(t *testing.T) {
+	k, _ := twoSpaces(t)
+	// default: no scope named = every secret
+	if out := openSession(t, k, `{}`); len(out.Secrets) != 3 {
+		t.Fatalf("scope option off: %+v", out)
+	}
+	pub := func() []string {
+		rr := httptest.NewRecorder()
+		k.PublicAgentHandler().ServeHTTP(rr, httptest.NewRequest("GET", "/v1/secrets"+"?"+pubQuery, nil))
+		var l []struct{ Name string }
+		json.Unmarshal(rr.Body.Bytes(), &l)
+		var n []string
+		for _, x := range l {
+			n = append(n, x.Name)
+		}
+		return n
+	}
+	pubQuery = ""
+	if len(pub()) != 3 {
+		t.Fatal("public lane (option off) must list everything")
+	}
+	pubQuery = "space=acme/prod"
+	if got := pub(); len(got) != 1 || got[0] != "acme/prod/api/STRIPE_KEY" {
+		t.Fatalf("public lane with a space: %v", got)
+	}
+	k.AgentRequireScope = true
+	out := openSession(t, k, `{}`)
+	if len(out.Secrets) != 0 || len(out.Env) != 0 {
+		t.Fatalf("scope option on: session without scope received %+v", out)
+	}
+	if d := evalTo(k, out.SessionID, "prod.example.com", fakeOf(t, k, "acme/prod/api/STRIPE_KEY")); len(d.Injections) != 0 {
+		t.Fatal("empty session injected a secret")
+	}
+	pubQuery = ""
+	if got := pub(); len(got) != 0 {
+		t.Fatalf("public lane lists names without a space: %v", got)
+	}
+	pubQuery = "space=acme/staging&space=legacy"
+	if got := pub(); len(got) != 2 {
+		t.Fatalf("public lane with two spaces: %v", got)
+	}
+	if out := openSession(t, k, `{"spaces":["acme/staging"]}`); len(out.Secrets) != 1 {
+		t.Fatalf("named space refused: %+v", out)
+	}
+	if out := openSession(t, k, `{"secrets":["oldflat"]}`); len(out.Secrets) != 1 {
+		t.Fatalf("named secret refused: %+v", out)
+	}
+}
+
+var pubQuery string
+
+func assertNoCanary(t *testing.T, canaries []string, data []byte) {
+	t.Helper()
+	for _, c := range canaries {
+		for _, f := range []string{c, hex.EncodeToString([]byte(c)), base64.StdEncoding.EncodeToString([]byte(c)), base64.RawURLEncoding.EncodeToString([]byte(c))} {
+			if strings.Contains(string(data), f) {
+				t.Fatalf("canary value found in output: %.24s…", f)
+			}
+		}
+	}
+}
+
+func TestConsoleSpacesAndCanary(t *testing.T) {
+	k, canaries := twoSpaces(t)
+	out := openSession(t, k, `{"spaces":["acme/prod"]}`)
+	evalTo(k, out.SessionID, "prod.example.com", fakeOf(t, k, "acme/prod/api/STRIPE_KEY"))
+	evalTo(k, out.SessionID, "staging.example.com", "x")
+	sock := filepath.Join(t.TempDir(), "console.sock")
+	ln, err := k.ServeConsoleSocket(sock, os.Getuid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	var all []byte
+	get := func(p string) []byte {
+		code, _, body := consoleHTTP(t, sock, http.MethodGet, p)
+		if code != 200 {
+			t.Fatalf("%s -> %d %s", p, code, body)
+		}
+		all = append(all, body...)
+		return body
+	}
+	var spaces []SpaceInfo
+	json.Unmarshal(get("/v1/console/spaces"), &spaces)
+	if len(spaces) != 3 {
+		t.Fatalf("spaces: %+v", spaces)
+	}
+	var secrets []consoleSecret
+	json.Unmarshal(get("/v1/console/secrets?space=acme/prod"), &secrets)
+	if len(secrets) != 1 || secrets[0].Name != "acme/prod/api/STRIPE_KEY" || secrets[0].Space != "acme/prod" {
+		t.Fatalf("secrets filter: %+v", secrets)
+	}
+	var lg consoleLogResponse
+	json.Unmarshal(get("/v1/console/log?space=acme/staging&n=200"), &lg)
+	if len(lg.Lines) == 0 {
+		t.Fatal("no log line for the space")
+	}
+	for _, l := range lg.Lines {
+		if !strings.Contains(string(l), `"space":"acme/staging"`) {
+			t.Fatalf("line from another space: %s", l)
+		}
+	}
+	json.Unmarshal(get("/v1/console/log?space=acme/prod&n=200"), &lg)
+	for _, l := range lg.Lines {
+		if strings.Contains(string(l), "acme/staging") {
+			t.Fatalf("staging line in the prod view: %s", l)
+		}
+	}
+	if code, _, _ := consoleHTTP(t, sock, http.MethodGet, "/v1/console/log?space=Bad"); code != 400 {
+		t.Fatalf("bad space accepted: %d", code)
+	}
+	get("/v1/console/log?n=200")
+	get("/v1/console/status")
+	disk, _ := os.ReadFile(k.AuditPath())
+	all = append(all, disk...)
+	all = append(all, logBuf.Bytes()...)
+	all = append(all, mustJSON(out)...)
+	assertNoCanary(t, canaries, all)
+}
+
+func mustJSON(v any) []byte { b, _ := json.Marshal(v); return b }
