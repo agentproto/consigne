@@ -47,6 +47,7 @@ type Core struct {
 	// AutoLock: duration after which the vault locks itself again (0 = never).
 	AutoLock time.Duration
 	rs       reqStore
+	sp       spaceState
 	as       agentState
 	// AgentSockDir: if non-empty, agent.sock is created in this directory (0711 by default under the state), with mode 0666, so
 	// that another system user can reach it; nothing else is placed there. Empty = <state>/agent.sock with mode 0600.
@@ -339,6 +340,8 @@ func (k *Core) Unlock(pass []byte) error {
 		return err
 	}
 	k.v, k.c = v, c
+	k.setSpaceSnapshotLocked()
+	k.installSpaceHooks()
 	if !k.AgentExecOff && k.approvalPresentLocked() {
 		k.lockLocked()
 		k.E.Audit.Record(audit.Event{Result: "unlock-refused", Reason: approvalWithExecOn})
@@ -460,7 +463,8 @@ func (k *Core) lockLocked() {
 	k.as.mu.Lock()
 	k.as.sessions = nil // locking also revokes the agent path sessions
 	k.as.mu.Unlock()
-	k.E.Lock() // wipes values, patterns and CA from memory (audited)
+	k.dropGrantsLocked() // grants never outlive the unlocked vault
+	k.E.Lock()           // wipes values, patterns and CA from memory (audited)
 	if k.c != nil {
 		k.c.Wipe()
 		k.c = nil
@@ -1098,6 +1102,7 @@ func (k *Core) ListSpaces(spaces []string) []model.SecretMeta {
 type SpaceInfo struct {
 	Space   string `json:"space"`
 	Secrets int    `json:"secrets"`
+	Policy  string `json:"policy"` // open | approval | deny
 }
 
 // Spaces lists the spaces that hold at least one secret, sorted.
@@ -1108,7 +1113,7 @@ func (k *Core) Spaces() []SpaceInfo {
 	}
 	out := []SpaceInfo{}
 	for sp, n := range cnt {
-		out = append(out, SpaceInfo{sp, n})
+		out = append(out, SpaceInfo{sp, n, k.settingsOf(sp).EffectivePolicy()})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Space < out[j].Space })
 	return out
@@ -1202,6 +1207,7 @@ func (k *Core) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/spaces", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, k.Spaces())
 	})
+	k.registerSpacePolicy(mux)
 	mux.HandleFunc("PUT /v1/secrets/{name}/rule", func(w http.ResponseWriter, r *http.Request) {
 		var rule model.Rule
 		raw, _ := base64.StdEncoding.DecodeString(r.Header.Get("X-Rule"))

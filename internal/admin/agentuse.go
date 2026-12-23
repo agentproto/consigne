@@ -13,6 +13,7 @@ import (
 
 	"github.com/agentproto/consigne/internal/audit"
 	"github.com/agentproto/consigne/internal/cdp"
+	"github.com/agentproto/consigne/internal/engine"
 	"github.com/agentproto/consigne/internal/model"
 )
 
@@ -162,6 +163,7 @@ func (k *Core) agentSession(req RunReq, peer Peer) (RunResp, error) {
 		return out, fmt.Errorf("too many agent sessions open (%d at most): close one", maxAgentSessions)
 	}
 	label := cleanText(req.Label, 64)
+	caller := engine.Caller{UID: peer.UID, OK: peer.OK} // attested by the kernel, not chosen by the caller
 	metas := k.List()
 	byName := map[string]int{}
 	for i, m := range metas {
@@ -172,6 +174,9 @@ func (k *Core) agentSession(req RunReq, peer Peer) (RunResp, error) {
 		return out, errors.New("spaces: 16 at most")
 	}
 	for _, sp := range req.Spaces {
+		if ok, why := k.spaceAccess(label, caller, sp, true); !ok && model.ValidSpace(sp) {
+			return out, k.refuseSpace("session", label, sp, why, peer)
+		}
 		if !model.ValidSpace(sp) {
 			return out, errors.New("invalid space: " + cleanText(sp, 60) + " (expected project/env or legacy)")
 		}
@@ -186,10 +191,25 @@ func (k *Core) agentSession(req RunReq, peer Peer) (RunResp, error) {
 			return out, errors.New("unknown space: " + cleanText(sp, 60))
 		}
 	}
+	for _, n := range req.Secrets { // secrets named one by one obey the policy of their space too
+		if _, known := byName[n]; known {
+			if ok, why := k.spaceAccess(label, caller, model.SpaceOf(n), true); !ok {
+				return out, k.refuseSpace("session", label, model.SpaceOf(n), why, peer)
+			}
+		}
+	}
 	noScope := len(req.Secrets) == 0 && len(req.Spaces) == 0
 	if noScope && !k.AgentRequireScope {
+		held := 0
 		for _, m := range metas {
+			if ok, _ := k.spaceAccess(label, caller, model.SpaceOf(m.Name), true); !ok {
+				held++ // approval without a grant, or deny: left out, never granted implicitly
+				continue
+			}
 			names = append(names, m.Name)
+		}
+		if held > 0 {
+			k.logAgent(true, audit.Event{Peer: peer.String(), Result: "space-denied", Reason: fmt.Sprintf("session (label %q): %d secret(s) left out by space policy", label, held)})
 		}
 	}
 	seen := map[string]bool{}
@@ -217,7 +237,8 @@ func (k *Core) agentSession(req RunReq, peer Peer) (RunResp, error) {
 	if len(req.Spaces) > 0 {
 		k.E.SetSpaces(s.ID, req.Spaces)
 	}
-	k.E.SetStrict(s.ID) // blind tunnels: no private or link-local addresses
+	k.E.SetAgent(s.ID, caller) // subject to the space gate on every request
+	k.E.SetStrict(s.ID)        // blind tunnels: no private or link-local addresses
 	k.as.mu.Lock()
 	if k.as.sessions == nil {
 		k.as.sessions = map[string]agentSess{}
@@ -291,7 +312,7 @@ func (k *Core) logAgent(denied bool, e audit.Event) {
 }
 
 func adminLike(path string) bool {
-	for _, p := range []string{"/v1/secrets", "/v1/import", "/v1/unlock", "/v1/lock", "/v1/seal-key", "/v1/sessions", "/v1/ca.pem"} {
+	for _, p := range []string{"/v1/secrets", "/v1/import", "/v1/unlock", "/v1/lock", "/v1/seal-key", "/v1/sessions", "/v1/ca.pem", "/v1/space", "/v1/grants"} {
 		if path == p || strings.HasPrefix(path, p+"/") {
 			return true
 		}

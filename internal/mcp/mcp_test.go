@@ -224,7 +224,7 @@ func TestSchemasAcceptNoValue(t *testing.T) {
 	wantProps := map[string][]string{
 		"secrets_list": {"spaces"}, "secrets_profiles": {}, "secrets_status": {},
 		"secrets_audit_tail":     {"n"},
-		"secrets_request_access": {"methods", "path_prefixes", "reason", "secret"},
+		"secrets_request_access": {"label", "methods", "path_prefixes", "reason", "secret", "space", "ttl"},
 		"secrets_request_status": {"id"},
 	}
 	bad := regexp.MustCompile(`(?i)value|passphrase|password|token|fake|key|credential|secret_value|plaintext`)

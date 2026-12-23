@@ -21,6 +21,10 @@ import (
 const (
 	Iterations = 600_000
 	magic      = "SBV1"
+	// FormatSpaces: file version written when the metadata holds per-space settings (policies, allowed hosts).
+	// Binaries that predate them accept only version 1 and refuse to open the file, so they can neither ignore
+	// the policies nor save over them. A vault without settings stays at version 1.
+	FormatSpaces = 2
 )
 
 var ErrBadPassphrase = errors.New("vault: wrong passphrase or altered file")
@@ -38,7 +42,9 @@ type header struct {
 type Meta struct {
 	Secrets   []model.SecretMeta `json:"secrets"`
 	CACertPEM string             `json:"ca_cert_pem,omitempty"`
-	FakeKey   string             `json:"fake_key,omitempty"` // HMAC key for deriving fake tokens (not secret for the agent: it does not reveal the real values)
+	// Spaces: optional per-space settings (policy, allowed hosts), keyed by "project/env" or "legacy". Absent = open.
+	Spaces  map[string]model.SpaceSettings `json:"spaces,omitempty"`
+	FakeKey string                         `json:"fake_key,omitempty"` // HMAC key for deriving fake tokens (not secret for the agent: it does not reveal the real values)
 }
 
 // Content: decrypted content. Values are in secmem buffers.
@@ -108,7 +114,7 @@ func Open(path string, pass []byte) (*Vault, *Content, error) {
 		return nil, nil, err
 	}
 	var h header
-	if err := json.Unmarshal(raw, &h); err != nil || h.V != 1 {
+	if err := json.Unmarshal(raw, &h); err != nil || (h.V != 1 && h.V != FormatSpaces) {
 		return nil, nil, errors.New("vault: unknown format")
 	}
 	salt, _ := base64.StdEncoding.DecodeString(h.Salt)
@@ -249,7 +255,11 @@ func (v *Vault) Save(c *Content) error {
 	}
 	nonce := make([]byte, g.NonceSize())
 	rand.Read(nonce)
-	h := header{V: 1, KDF: "pbkdf2-hmac-sha256", Iter: v.iter, Salt: base64.StdEncoding.EncodeToString(v.salt), Nonce: base64.StdEncoding.EncodeToString(nonce)}
+	ver := 1
+	if len(c.Meta.Spaces) > 0 {
+		ver = FormatSpaces
+	}
+	h := header{V: ver, KDF: "pbkdf2-hmac-sha256", Iter: v.iter, Salt: base64.StdEncoding.EncodeToString(v.salt), Nonce: base64.StdEncoding.EncodeToString(nonce)}
 	ct := g.Seal(nil, nonce, plain.Bytes(), aad(h))
 	h.CT = base64.StdEncoding.EncodeToString(ct)
 	out, _ := json.Marshal(h)
