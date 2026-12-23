@@ -14,6 +14,7 @@ import (
 
 	"github.com/agentproto/consigne/internal/engine"
 	"github.com/agentproto/consigne/internal/model"
+	"github.com/agentproto/consigne/internal/proxy"
 )
 
 func ruleFor(host string) model.Rule {
@@ -149,7 +150,7 @@ func TestSessionLimitedToSpace(t *testing.T) {
 	}
 	// request to the host of the other space: refused
 	d = evalTo(k, out.SessionID, "staging.example.com", stagingFake)
-	if d.Allow || d.Status != 403 || !strings.Contains(d.Reason, "another space") {
+	if d.Allow || d.Status != 403 || !strings.Contains(d.Reason, "outside this session") {
 		t.Fatalf("cross-space request not refused: %+v", d)
 	}
 	d = evalTo(k, out.SessionID, "staging.example.com", "no-token")
@@ -161,7 +162,7 @@ func TestSessionLimitedToSpace(t *testing.T) {
 	}
 	// logged with the space
 	log := logBuf.String()
-	if !strings.Contains(log, `"result":"deny"`) || !strings.Contains(log, `"space":"acme/staging"`) || !strings.Contains(log, "another space") {
+	if !strings.Contains(log, `"result":"deny"`) || !strings.Contains(log, `"space":"acme/staging"`) || !strings.Contains(log, "outside this session") {
 		t.Fatalf("refusal not logged with its space: %s", log)
 	}
 	// unknown or malformed space
@@ -323,3 +324,93 @@ func TestConsoleSpacesAndCanary(t *testing.T) {
 }
 
 func mustJSON(v any) []byte { b, _ := json.Marshal(v); return b }
+
+func TestSharedHostAndUnion(t *testing.T) {
+	k := newCore(t)
+	k.Listen = "127.0.0.1:1"
+	va, vb := canaryValue(t), canaryValue(t)
+	k.AddOpts("acme/prod/KEY", []byte(va), ruleFor("shared.example.com"), AddOpts{Env: "A_KEY"})
+	k.AddOpts("acme/staging/KEY", []byte(vb), ruleFor("shared.example.com"), AddOpts{Env: "B_KEY"})
+	k.AddOpts("flat", []byte("0123456789abcdef"), ruleFor("flat.example.com"), AddOpts{Env: "F_KEY"})
+	out := openSession(t, k, `{"spaces":["acme/prod"]}`)
+	d := evalTo(k, out.SessionID, "shared.example.com", fakeOf(t, k, "acme/prod/KEY"))
+	if !d.Allow || len(d.Injections) != 1 || d.Injections[0].Secret.Name != "acme/prod/KEY" {
+		t.Fatalf("shared host: %+v", d)
+	}
+	if d := evalTo(k, out.SessionID, "shared.example.com", fakeOf(t, k, "acme/staging/KEY")); len(d.Injections) != 0 {
+		t.Fatal("other space injected on a shared host")
+	}
+	u := openSession(t, k, `{"spaces":["acme/prod"],"secrets":["flat"]}`)
+	if len(u.Secrets) != 2 {
+		t.Fatalf("union: %+v", u)
+	}
+	rr := agentDo(k, "POST", "/v1/run/session", `{"spaces":["acme/prod"]}`)
+	assertNoCanary(t, []string{va, vb}, append(rr.Body.Bytes(), logBuf.Bytes()...))
+}
+
+func TestWildcardOriginInOtherSpace(t *testing.T) {
+	k := newCore(t)
+	k.Listen = "127.0.0.1:1"
+	k.AddOpts("acme/prod/KEY", []byte(canaryValue(t)), ruleFor("prod.example.com"), AddOpts{Env: "A_KEY"})
+	k.AddOpts("acme/staging/KEY", []byte(canaryValue(t)), ruleFor("*.stg.example.org"), AddOpts{Env: "B_KEY"})
+	out := openSession(t, k, `{"spaces":["acme/prod"]}`)
+	d := evalTo(k, out.SessionID, "api.stg.example.org", "x")
+	if d.Allow || d.Status != 403 || strings.Contains(d.Reason, "staging") {
+		t.Fatalf("wildcard host of another space: %+v", d)
+	}
+}
+
+func TestProxyRefusalBodyIsNeutralAndConnectRefused(t *testing.T) {
+	k, canaries := twoSpaces(t)
+	out := openSession(t, k, `{"spaces":["acme/prod"]}`)
+	h := &proxy.Handler{E: k.E}
+	var all []byte
+	// CONNECT to the host of another space
+	rr := httptest.NewRecorder()
+	req := httptest.NewRequest("CONNECT", "http://staging.example.com:443", nil)
+	req.Host = "staging.example.com:443"
+	req.Header.Set("X-Broker-Session", out.SessionID)
+	h.ServeHTTP(rr, req)
+	if rr.Code != 403 {
+		t.Fatalf("CONNECT: %d %s", rr.Code, rr.Body)
+	}
+	all = append(all, rr.Body.Bytes()...)
+	// plain request through the proxy, with the other space's fake token
+	rr = httptest.NewRecorder()
+	req = httptest.NewRequest("GET", "/relay/acme~staging~stripe_key/", nil)
+	req.Header.Set("X-Broker-Session", out.SessionID)
+	req.Header.Set("Authorization", "Bearer "+fakeOf(t, k, "acme/staging/STRIPE_KEY"))
+	h.ServeHTTP(rr, req)
+	all = append(all, rr.Body.Bytes()...)
+	if rr.Code != 403 {
+		t.Fatalf("GET: %d %s", rr.Code, rr.Body)
+	}
+	for _, b := range []string{string(all)} {
+		if strings.Contains(b, "staging") || strings.Contains(b, "acme") {
+			t.Fatalf("refusal body names another space: %s", b)
+		}
+	}
+	assertNoCanary(t, canaries, all)
+	// the audit keeps both sides
+	if !strings.Contains(logBuf.String(), `"session_space":"acme/prod"`) || !strings.Contains(logBuf.String(), `"space":"acme/staging"`) {
+		t.Fatalf("audit: %s", logBuf.String())
+	}
+}
+
+func TestNameTricksRefusedAtAddAndRename(t *testing.T) {
+	k := newCore(t)
+	if _, err := k.AddOpts("acme/prod/KEY", []byte("0123456789abcdef"), rule0, AddOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"Acme/prod/x", "acme/prod/../x", "legacy/prod/x", "acme/prod/é", "acme/prod/api/../x", "acme/prod/a/b/c", "acme/pr\u043ed/KEY", "acme/prod/x\x00", "acme/prod/"} {
+		if _, err := k.AddOpts(bad, []byte("0123456789abcdef"), rule0, AddOpts{}); err == nil {
+			t.Errorf("add accepted %q", bad)
+		}
+		if err := k.Rename("acme/prod/KEY", bad); err == nil {
+			t.Errorf("rename accepted %q", bad)
+		}
+	}
+	if len(k.List()) != 1 || k.List()[0].Name != "acme/prod/KEY" {
+		t.Fatalf("state changed: %+v", k.List())
+	}
+}

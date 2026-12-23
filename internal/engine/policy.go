@@ -9,6 +9,7 @@ import (
 	"github.com/agentproto/consigne/internal/model"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 )
 
@@ -40,7 +41,8 @@ type Decision struct {
 	Header     http.Header
 	Injections []Injection
 	Secrets    []string
-	Space      string // space concerned by a cross-space refusal
+	Space      string // space concerned by a cross-space refusal (audit only)
+	From       string // the session's own spaces (audit only)
 }
 
 // fakeForms: the fake token is public; we look for all its forms (raw, base64, base64url, hex).
@@ -118,10 +120,11 @@ func (e *Engine) Evaluate(r *Req) *Decision {
 	if d.Allow {
 		ev.Result = "allow"
 	}
-	if len(d.Secrets) > 0 {
+	if d.Space != "" { // cross-space refusal: keep the targeted secret and space in the audit only
 		ev.Secret = strings.Join(d.Secrets, ",")
+		ev.Space = d.Space
+		ev.SessionSpace = d.From
 	}
-	ev.Space = d.Space
 	e.audit(ev)
 	return d
 }
@@ -266,7 +269,7 @@ func (e *Engine) evaluate(r *Req) *Decision {
 			}
 		}
 		if !mine && other != nil && !matchAllow(cur.Allow, r.Authority) {
-			return &Decision{Status: 403, Reason: "host belongs to another space (" + model.SpaceOf(other.Name) + "): refused", Secrets: []string{other.Name}, Space: model.SpaceOf(other.Name)}
+			return &Decision{Status: 403, Reason: "host refused: outside this session's spaces", Secrets: []string{other.Name}, Space: model.SpaceOf(other.Name), From: sortedKeys(cur.Spaces)}
 		}
 	}
 	if len(used) == 0 {
@@ -307,4 +310,13 @@ func hasPrefixAny(p string, pre []string) bool {
 		}
 	}
 	return false
+}
+
+func sortedKeys(m map[string]bool) string {
+	l := make([]string, 0, len(m))
+	for k := range m {
+		l = append(l, k)
+	}
+	sort.Strings(l)
+	return strings.Join(l, ",")
 }
