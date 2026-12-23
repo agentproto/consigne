@@ -74,18 +74,44 @@ func runDoctor(dir string, asJSON bool) int {
 	// 2. vault header (without passphrase)
 	if vfi != nil {
 		var h struct {
-			V    int    `json:"v"`
-			KDF  string `json:"kdf"`
-			Iter int    `json:"iter"`
+			V     int    `json:"v"`
+			KDF   string `json:"kdf"`
+			Iter  int    `json:"iter"`
+			Slots []struct {
+				Type string `json:"type"`
+				Iter int    `json:"iter"`
+			} `json:"slots"`
 		}
 		b, _ := os.ReadFile(filepath.Join(dir, "vault.sbv"))
-		if json.Unmarshal(b, &h) != nil || h.V != 1 {
+		switch {
+		case json.Unmarshal(b, &h) != nil || (h.V != 1 && h.V != 2 && h.V != 3):
 			d.fail("vault: format", "header unreadable or unknown version")
-		} else if h.Iter < 600_000 {
+		case h.V == 3:
+			pass, rec, weak := 0, 0, false
+			for _, sl := range h.Slots {
+				switch sl.Type {
+				case "passphrase":
+					pass++
+					weak = weak || sl.Iter < 600_000
+				case "recovery":
+					rec++
+				}
+			}
+			if pass == 0 || weak {
+				d.warn("vault: key slots", "no passphrase slot, or fewer than 600,000 rounds")
+			} else if rec == 0 {
+				d.warn("vault: recovery key", "format v2, no recovery key yet (consigne recovery-key create)")
+			} else {
+				d.ok("vault: format v2", fmt.Sprintf("%d passphrase slot(s), %d recovery slot(s); %d encrypted bytes", pass, rec, len(b)))
+			}
+		case h.Iter < 600_000:
 			d.warn("vault: key derivation", fmt.Sprintf("%s, %d rounds (< 600,000 recommended)", h.KDF, h.Iter))
-		} else {
-			d.ok("vault: key derivation", fmt.Sprintf("%s, %d rounds; %d encrypted bytes", h.KDF, h.Iter, len(b)))
+		default:
+			d.ok("vault: key derivation", fmt.Sprintf("%s, %d rounds; %d encrypted bytes; older single-blob format (consigne migrate-v2)", h.KDF, h.Iter, len(b)))
 		}
+	}
+	if kept := keptFiles(dir); len(kept) > 0 {
+		d.warn("vault: kept files", fmt.Sprintf("%d earlier vault file(s) still open with old credentials (consigne kept list / kept remove)", len(kept)))
 	}
 	// 3. local authority
 	if pb, err := os.ReadFile(filepath.Join(dir, "ca.pem")); err != nil {

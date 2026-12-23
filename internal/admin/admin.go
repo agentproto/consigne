@@ -60,6 +60,13 @@ type Core struct {
 	// AgentRequireScope: set by the human (serve --agent-require-scope). A session opened on the agent lane that
 	// names neither a space nor a secret receives nothing; the public name list is empty without a space.
 	AgentRequireScope bool
+	// BackupDir: if set (serve --backup-dir), an encrypted backup of the state is written there after each vault
+	// write (debounced by BackupDebounce, 30 s by default) and every BackupDaily (24 h by default).
+	BackupDir      string
+	BackupDebounce time.Duration
+	BackupDaily    time.Duration
+	BackupKeep     int // newest backups kept (0 = all)
+	bk             backupState
 	// AgentExecOff: set by the human (serve --agent-exec off). exec and fill received on the agent lane (private and
 	// public sockets) are refused and logged; the admin socket is unaffected. Zero value = open.
 	AgentExecOff bool
@@ -340,6 +347,13 @@ func (k *Core) Unlock(pass []byte) error {
 		return err
 	}
 	k.v, k.c = v, c
+	if k.BackupDir != "" {
+		v.OnSave = k.scheduleBackup
+	}
+	if len(c.Damaged) > 0 { // the other spaces stay usable; the human restores the damaged ones from a backup
+		sort.Strings(c.Damaged)
+		k.E.Audit.Record(audit.Event{Result: "vault-space-damaged", Reason: "section failed authentication: " + cleanText(strings.Join(c.Damaged, ", "), 400)})
+	}
 	k.setSpaceSnapshotLocked()
 	k.installSpaceHooks()
 	if !k.AgentExecOff && k.approvalPresentLocked() {
@@ -1179,6 +1193,19 @@ func (k *Core) Handler() http.Handler {
 			return
 		}
 		writeJSON(w, 200, map[string]any{"locked": false})
+	})
+	mux.HandleFunc("POST /v1/recovery-key", func(w http.ResponseWriter, r *http.Request) {
+		// The key is in this response only: never stored, never logged (the audit event carries no key).
+		// replace=1 needs the passphrase (request body) to re-wrap the rotated master key.
+		pass := readLimited(r.Body, 1024)
+		defer pass.Wipe()
+		rk, err := k.RecoveryKeyCreate(r.URL.Query().Get("replace") == "1", pass.Bytes())
+		if err != nil {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		defer secmem.Zero(rk)
+		writeJSON(w, 200, map[string]string{"recovery_key": string(rk)})
 	})
 	mux.HandleFunc("POST /v1/lock", func(w http.ResponseWriter, r *http.Request) {
 		k.Lock()

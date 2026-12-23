@@ -24,7 +24,7 @@ func oldBinaryAccepts(t *testing.T, path string) bool {
 func TestSpacesSettingsRaiseTheFormatVersion(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "v.sbv")
 	pass := []byte("test passphrase")
-	v, err := Create(p, pass, Meta{})
+	v, err := createV1(p, pass, Meta{}) // legacy single-blob layout (Create now writes the key-slot layout)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -56,7 +56,7 @@ func TestSpacesSettingsRaiseTheFormatVersion(t *testing.T) {
 	raw, _ := os.ReadFile(p)
 	var h map[string]any
 	json.Unmarshal(raw, &h)
-	h["v"] = 3
+	h["v"] = FormatKeySlots + 1
 	b, _ := json.Marshal(h)
 	os.WriteFile(p, b, 0o600)
 	if _, _, err := Open(p, pass); err == nil {
