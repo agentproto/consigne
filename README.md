@@ -28,6 +28,25 @@ Read-only by default (`GET/HEAD/OPTIONS`); writing requires `--allow-write`. The
 ## Checks
 `go test ./...` · `scripts/e2e.mjs <binary>` (production, end to end) · `scripts/memcheck.mjs <testadapter binary>` · `scripts/leakcheck.sh <testadapter binary> <attack-suite.mjs> <directory>`.
 
+## Release binaries and reproducible builds
+A version tag (`v*`) builds `consigne-darwin-arm64`, `consigne-linux-amd64` and `consigne-linux-arm64`, publishes them with `SHA256SUMS` as workflow artifacts and attaches them to the GitHub release. Builds use `CGO_ENABLED=0`, `-trimpath` and `-buildvcs=false`. CI verifies reproducibility by building each target twice in separate clean worktrees and comparing the bytes with `cmp`: the Linux binary and the darwin/arm64 cross-build on a Linux runner, and darwin/arm64 again on a `macos-latest` runner. CI does not compare the native macOS build with the Linux cross-build.
+
+Verify a downloaded binary from the directory containing the binary and `SHA256SUMS`:
+```
+# Linux
+sha256sum -c SHA256SUMS --ignore-missing consigne-linux-amd64
+# macOS
+grep ' consigne-darwin-arm64$' SHA256SUMS | shasum -a 256 -c -
+```
+Reproduce the build locally with the Go version from `go.mod`:
+```
+CGO_ENABLED=0 GOOS=darwin  GOARCH=arm64 go build -trimpath -buildvcs=false -o consigne-darwin-arm64  ./cmd/consigne
+CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -trimpath -buildvcs=false -o consigne-linux-amd64   ./cmd/consigne
+CGO_ENABLED=0 GOOS=linux   GOARCH=arm64 go build -trimpath -buildvcs=false -o consigne-linux-arm64   ./cmd/consigne
+sha256sum consigne-* && grep -E ' consigne-' SHA256SUMS
+```
+Released binaries are cross-compiled on Linux; to match one byte for byte, cross-compile on Linux with the same Go toolchain version.
+
 ## CLI, sealing, doctor, closed sessions
 - `consigne help`: all commands; unknown options are an error.
 - `run --`: session **closed by default** (hosts without a rule are refused, blind tunnels included); `--allow-host H` for exceptions, `--open` for the old behavior.
