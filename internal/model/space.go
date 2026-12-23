@@ -114,3 +114,28 @@ func SpacesOfList(csv string) string {
 	sort.Strings(out)
 	return strings.Join(out, ",")
 }
+
+// Space policies: how an agent-lane session may use the secrets of a space.
+const (
+	PolicyOpen     = "open"     // default: no extra condition
+	PolicyApproval = "approval" // a valid, time-limited grant (space + session label) is required
+	PolicyDeny     = "deny"     // never available to the agent lane
+)
+
+// SpaceSettings is the per-space configuration stored in the vault metadata (Meta.Spaces). The zero value is an
+// open space without host restriction, which is also what a space absent from the map means.
+type SpaceSettings struct {
+	Policy       string   `json:"policy,omitempty"`        // "" or open | approval | deny
+	AllowedHosts []string `json:"allowed_hosts,omitempty"` // empty = no restriction; host, host:port or *.domain
+}
+
+// EffectivePolicy returns the policy, "open" when unset.
+func (s SpaceSettings) EffectivePolicy() string {
+	if s.Policy == "" {
+		return PolicyOpen
+	}
+	return s.Policy
+}
+
+// ValidPolicy: open, approval or deny.
+func ValidPolicy(p string) bool { return p == PolicyOpen || p == PolicyApproval || p == PolicyDeny }

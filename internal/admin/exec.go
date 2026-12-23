@@ -124,6 +124,11 @@ func (k *Core) Exec(req ExecReq) (ExecResp, error) {
 	if req.via == viaAgent && k.AgentExecOff {
 		return resp, k.refuseAgentLane("exec", names)
 	}
+	if req.via == viaAgent {
+		if err := k.agentSpaceBlocked("exec", names); err != nil {
+			return resp, err
+		}
+	}
 	if len(req.Argv) == 0 || req.Argv[0] == "" {
 		return resp, errors.New("exec: command required")
 	}
@@ -313,6 +318,11 @@ func (k *Core) Fill(req FillReq) (FillResp, error) {
 	var out FillResp
 	if req.via == viaAgent && k.AgentExecOff {
 		return out, k.refuseAgentLane("fill", []string{req.Secret})
+	}
+	if req.via == viaAgent {
+		if err := k.agentSpaceBlocked("fill", []string{req.Secret}); err != nil {
+			return out, err
+		}
 	}
 	k.mu.Lock()
 	if k.v == nil || !k.v.Unlocked() {

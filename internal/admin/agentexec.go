@@ -42,7 +42,8 @@ var ruleRequiresApproval = func(model.Rule) bool { return false }
 
 const approvalWithExecOn = "agent-lane exec and fill are enabled (--agent-exec on) and an exec runs under the daemon's UID with access to the state, which would bypass an approval requirement; use --agent-exec off"
 
-// ApprovalRulesPresent reports whether the unlocked vault holds a rule that requires approval.
+// ApprovalRulesPresent reports whether the unlocked vault holds a rule that requires approval: a per-secret rule
+// or a space with the approval policy.
 func (k *Core) ApprovalRulesPresent() bool {
 	k.mu.Lock()
 	defer k.mu.Unlock()
@@ -52,6 +53,9 @@ func (k *Core) ApprovalRulesPresent() bool {
 func (k *Core) approvalPresentLocked() bool {
 	if k.c == nil {
 		return false
+	}
+	if k.spaceApprovalPresentLocked() {
+		return true
 	}
 	for i := range k.c.Meta.Secrets {
 		if ruleRequiresApproval(k.c.Meta.Secrets[i].Rule) {

@@ -21,7 +21,7 @@ Available routes (allowlist):
 
 - `GET /v1/console/secrets`: per-secret metadata (`name`, rule, environment variable, profile, note, creation / last replacement dates, last use). No value, no fake token.
 - `GET /v1/console/secrets?space=acme/prod`: same, restricted to one space (`legacy` for old flat names); each entry carries its `space`.
-- `GET /v1/console/spaces`: the spaces that hold at least one secret, with their secret counts.
+- `GET /v1/console/spaces`: the spaces that hold at least one secret, with their secret counts and their policy (`open`, `approval` or `deny`). Grants and space settings are not exposed on the console socket; they are managed on the administration socket only.
 - `GET /v1/console/log?secret=&space=&before=&n=`: audit log lines filtered by secret, paginated backwards (`before` = number of most recent entries to skip, `n` = page size). The response includes the log chain status (`ok`, number of verified lines, and `altered_after` when the chain is broken).
 - `GET /v1/console/status`: locked/unlocked state, version, list of passkeys (empty for now), UI fingerprint (reserved field).
 

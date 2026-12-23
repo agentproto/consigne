@@ -38,7 +38,9 @@ type header struct {
 type Meta struct {
 	Secrets   []model.SecretMeta `json:"secrets"`
 	CACertPEM string             `json:"ca_cert_pem,omitempty"`
-	FakeKey   string             `json:"fake_key,omitempty"` // HMAC key for deriving fake tokens (not secret for the agent: it does not reveal the real values)
+	// Spaces: optional per-space settings (policy, allowed hosts), keyed by "project/env" or "legacy". Absent = open.
+	Spaces  map[string]model.SpaceSettings `json:"spaces,omitempty"`
+	FakeKey string                         `json:"fake_key,omitempty"` // HMAC key for deriving fake tokens (not secret for the agent: it does not reveal the real values)
 }
 
 // Content: decrypted content. Values are in secmem buffers.

@@ -23,6 +23,9 @@ import (
 type Request struct {
 	ID           string   `json:"id"`
 	Secret       string   `json:"secret"`
+	Space        string   `json:"space,omitempty"` // space request: a grant for the whole space (Secret is empty)
+	Label        string   `json:"label,omitempty"` // space request: session label the grant is bound to
+	TTL          string   `json:"ttl,omitempty"`   // space request: requested lifetime of the grant
 	Methods      []string `json:"methods,omitempty"`
 	PathPrefixes []string `json:"path_prefixes,omitempty"`
 	Reason       string   `json:"reason"`
@@ -275,7 +278,13 @@ func (k *Core) Decide(id string, approve bool, note string) (*Request, error) {
 		return nil, errors.New("request already processed (" + r.Status + ")")
 	}
 	if approve {
-		if err := k.extendRule(r); err != nil {
+		var err error
+		if r.Space != "" {
+			err = k.decideSpaceRequest(r)
+		} else {
+			err = k.extendRule(r)
+		}
+		if err != nil {
 			return nil, err
 		}
 		r.Status = "approved"
@@ -287,7 +296,7 @@ func (k *Core) Decide(id string, approve bool, note string) (*Request, error) {
 		return nil, err
 	}
 	res := "request-" + r.Status
-	k.E.Audit.Record(audit.Event{Result: res, Secret: r.Secret, Method: strings.Join(r.Methods, ","), Reason: r.ID + " : " + r.Status})
+	k.E.Audit.Record(audit.Event{Result: res, Secret: r.Secret, Space: r.Space, Method: strings.Join(r.Methods, ","), Reason: r.ID + " : " + r.Status})
 	return r, nil
 }
 
@@ -427,14 +436,23 @@ func (k *Core) agentMux(public bool) http.Handler {
 			PathPrefixes []string `json:"path_prefixes"`
 			Reason       string   `json:"reason"`
 			Client       string   `json:"client"`
+			Space        string   `json:"space"`
+			Label        string   `json:"label"`
+			TTL          string   `json:"ttl"`
 		}
 		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10))
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(&in); err != nil {
-			k.guarded(w, 400, map[string]string{"error": "request unreadable (fields: secret, methods, path_prefixes, reason, client)"})
+			k.guarded(w, 400, map[string]string{"error": "request unreadable (fields: secret, space, label, ttl, methods, path_prefixes, reason, client)"})
 			return
 		}
-		req, err := k.CreateRequest(in.Secret, in.Methods, in.PathPrefixes, in.Reason, in.Client)
+		var req *Request
+		var err error
+		if in.Space != "" {
+			req, err = k.CreateSpaceRequest(in.Space, in.Label, in.TTL, in.Reason, in.Client)
+		} else {
+			req, err = k.CreateRequest(in.Secret, in.Methods, in.PathPrefixes, in.Reason, in.Client)
+		}
 		if err != nil {
 			k.guarded(w, 400, map[string]string{"error": err.Error()})
 			return
@@ -477,11 +495,14 @@ func (k *Core) publicRequests(mux *http.ServeMux) {
 			Methods      []string `json:"methods"`
 			PathPrefixes []string `json:"path_prefixes"`
 			Reason       string   `json:"reason"`
+			Space        string   `json:"space"`
+			Label        string   `json:"label"`
+			TTL          string   `json:"ttl"`
 		}
 		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10))
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(&in); err != nil {
-			k.guarded(w, 400, map[string]string{"error": "request unreadable (fields: secret, methods, path_prefixes, reason)"})
+			k.guarded(w, 400, map[string]string{"error": "request unreadable (fields: secret, space, label, ttl, methods, path_prefixes, reason)"})
 			return
 		}
 		// lock order: requests then agent state; we never hold agent while calling GetRequest
@@ -508,7 +529,13 @@ func (k *Core) publicRequests(mux *http.ServeMux) {
 			k.guarded(w, 429, map[string]string{"error": fmt.Sprintf("at most %d pending requests per user", maxAgentReqUID)})
 			return
 		}
-		req, err := k.CreateRequest(in.Secret, in.Methods, in.PathPrefixes, in.Reason, fmt.Sprintf("uid=%d", p.UID))
+		var req *Request
+		var err error
+		if in.Space != "" {
+			req, err = k.CreateSpaceRequest(in.Space, in.Label, in.TTL, in.Reason, fmt.Sprintf("uid=%d", p.UID))
+		} else {
+			req, err = k.CreateRequest(in.Secret, in.Methods, in.PathPrefixes, in.Reason, fmt.Sprintf("uid=%d", p.UID))
+		}
 		if err != nil {
 			k.guarded(w, 400, map[string]string{"error": err.Error()})
 			return
@@ -524,7 +551,7 @@ func (k *Core) publicRequests(mux *http.ServeMux) {
 		}
 		k.as.reqOwner[req.ID] = p.UID
 		k.as.mu.Unlock()
-		k.logAgent(false, audit.Event{Peer: p.String(), Result: "agent-call", Secret: cleanText(in.Secret, 200), Reason: "POST /v1/requests -> 200"})
+		k.logAgent(false, audit.Event{Peer: p.String(), Result: "agent-call", Secret: cleanText(in.Secret, 200), Space: cleanText(in.Space, 80), Reason: "POST /v1/requests -> 200"})
 		k.guarded(w, 200, req)
 	})
 	mux.HandleFunc("GET /v1/requests/{id}", func(w http.ResponseWriter, r *http.Request) {
