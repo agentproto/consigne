@@ -189,10 +189,20 @@ const checkJS = `function(allow,types,exactOrigin,accountSelector,account,script
   if(types.indexOf(t)<0) return {s:'bad-type',origin:L.origin,type:t};
   if(el.disabled||el.readOnly) return {s:'disabled',origin:L.origin};
   if(!el.isConnected) return {s:'detached',origin:L.origin};
-  var user;
+  var user,submitters,formProp;
   if(exactOrigin){
    if(!el.form || (scripted!==true && el.form.method!=='post') || (el.form.target && el.form.target!=='_self') ||
       new URL(el.form.action).origin!==exactOrigin) return {s:'host'};
+   // A field named "elements" or "method" hides the form's own property: go through the prototype.
+   formProp=function(name){return Object.getOwnPropertyDescriptor(HTMLFormElement.prototype,name)};
+   // Everything that can override how the form is submitted; form.elements omits image buttons.
+   submitters=Array.from(formProp('elements').get.call(el.form));
+   for(var img of el.getRootNode().querySelectorAll('input[type="image" i]')) if(img.form===el.form) submitters.push(img);
+   for(var b of submitters){
+    if(b.hasAttribute('formaction') && new URL(b.formAction).origin!==exactOrigin) return {s:'host'};
+    var ft=b.getAttribute('formtarget');
+    if(ft && ft!=='_self') return {s:'host'};
+   }
    user=document.querySelector(accountSelector);
    if(!user || user.tagName!=='INPUT' || (user.type!=='text' && user.type!=='email') ||
       user.form!==el.form || user.disabled || user.readOnly) return {s:'not-input'};
@@ -200,22 +210,11 @@ const checkJS = `function(allow,types,exactOrigin,accountSelector,account,script
   if(arguments.length>6){
    if(!exactOrigin) el.focus();
    var set=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set;
-   if(scripted===true && el.form && el.form.method!=='post'){
-    // The page script has to take the submission over: a native one would put both values in the address.
-    // Installed before the write, from the isolated world, so the page cannot remove it. It runs after the
-    // page's handlers: at window, or at the node where one of them stopped propagation.
-    var guard=function(e){
-     if((e.currentTarget!==window && !e.cancelBubble) || e.target!==el.form || e.defaultPrevented) return;
-     e.preventDefault();
-     for(var f of [user,el]){
-      if(!f) continue;
-      set.call(f,'');
-      f.dispatchEvent(new Event('input',{bubbles:true}));
-      f.dispatchEvent(new Event('change',{bubbles:true}));
-     }
-    };
-    for(var n=el.form;n;n=n.parentNode||n.host) n.addEventListener('submit',guard);
-    window.addEventListener('submit',guard);
+   if(exactOrigin && scripted===true){
+    // The method is not required to be post, so make it so before the write: every native submission, with or
+    // without a submit event, then carries the values in the body to the origin checked above, never in the address.
+    formProp('method').set.call(el.form,'post');
+    for(var s of submitters) if(s.hasAttribute('formmethod')) s.setAttribute('formmethod','post');
    }
    if(user) set.call(user,account);
    set.call(el,arguments[6]);

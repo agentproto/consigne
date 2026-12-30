@@ -108,15 +108,16 @@ func TestScriptSubmitInBrowser(t *testing.T) {
 		return strings.Join(sent, "\n")
 	}
 
-	// load serves a sign-in form with the given attributes and page script.
-	load := func(attrs, script string) Document {
+	// load serves a sign-in form with the given attributes, extra markup and page script.
+	load := func(attrs, extra, script string) Document {
 		t.Helper()
 		mu.Lock()
 		page = `<!doctype html><div id="root"><form id="f" action="/session" ` + attrs + `>` +
-			`<input id="user" name="user" type="text"><input id="pw" name="pw" type="password">` +
-			`<button>Sign in</button></form></div><script>var f=document.getElementById('f');` + script + `</script>`
+			`<input id="user" name="user" type="text"><input id="pw" name="pw" type="password">` + extra +
+			`<button id="go">Sign in</button></form></div><script>var f=document.getElementById('f');` + script + `</script>`
 		sent = nil
 		mu.Unlock()
+		// A fresh address each time: the previous case may have left the page on /session.
 		if _, err := call("Page.navigate", map[string]any{"url": srv.URL + "/login"}); err != nil {
 			t.Fatal(err)
 		}
@@ -131,6 +132,12 @@ func TestScriptSubmitInBrowser(t *testing.T) {
 		}
 		return Document{Origin: srv.URL, Loader: frame.LoaderID, Account: "alice", AccountSelector: "#user"}
 	}
+	scripted := func(extra, script string) Document {
+		t.Helper()
+		d := load("", extra, script)
+		d.ScriptSubmit = true
+		return d
+	}
 	fill := func(d Document) {
 		t.Helper()
 		if err := FillDocument("#pw", d, []byte(browserSecret), call); err != nil {
@@ -138,6 +145,7 @@ func TestScriptSubmitInBrowser(t *testing.T) {
 		}
 	}
 	requestSubmit := func() { eval(`document.getElementById('f').requestSubmit()`) }
+	formSubmit := func() { eval(`document.getElementById('f').submit()`) }
 	enter := func() {
 		eval(`document.getElementById('pw').focus()`)
 		for _, typ := range []string{"keyDown", "keyUp"} {
@@ -146,30 +154,74 @@ func TestScriptSubmitInBrowser(t *testing.T) {
 			}
 		}
 	}
-	click := func() { eval(`document.querySelector('button').click()`) }
+	click := func(id string) func() { return func() { eval(`document.getElementById('` + id + `').click()`) } }
 	settle := func() { time.Sleep(500 * time.Millisecond) } // time for a navigation to reach the server
+	const posted = "POST  user=alice&pw=" + browserSecret
+	// wantPost: exactly one request, a POST whose body carries the values and whose address does not.
+	wantPost := func(t *testing.T, name string) {
+		t.Helper()
+		settle()
+		if got := requests(); !strings.HasPrefix(got, posted) || strings.Contains(got, "\n") {
+			t.Errorf("%s: requests = %q, want one %q", name, got, posted)
+		}
+		if got := eval(`location.search`); got != "" {
+			t.Errorf("%s: address query = %q, want empty", name, got)
+		}
+	}
 
-	t.Run("native submission of a form without method is blocked", func(t *testing.T) {
-		for name, script := range map[string]string{
-			"no handler":               ``,
-			"stop on the form":         `f.addEventListener('submit',e=>e.stopPropagation())`,
-			"stop on an ancestor":      `document.getElementById('root').addEventListener('submit',e=>e.stopPropagation())`,
-			"handler without takeover": `window.addEventListener('submit',()=>{})`,
+	t.Run("every native submission of a form without method is a POST", func(t *testing.T) {
+		for _, c := range []struct {
+			name, extra, script string
+			submit              func()
+		}{
+			{"button", "", "", click("go")},
+			{"Enter", "", "", enter},
+			{"requestSubmit", "", "", requestSubmit},
+			{"form.submit", "", "", formSubmit},
+			{"stopImmediatePropagation in window capture", "", `window.addEventListener('submit',e=>e.stopImmediatePropagation(),true)`, requestSubmit},
+			{"stopPropagation while bubbling", "", `f.addEventListener('submit',e=>e.stopPropagation())`, requestSubmit},
+			{"formmethod button", `<button id="b" formmethod="get">Go</button>`, "", click("b")},
+			{"formmethod default button, Enter", `<button formmethod="get">Go</button>`, "", enter},
+			{"formmethod button outside the form", "", `document.body.insertAdjacentHTML('beforeend','<button id="b" form="f" formmethod="get">Go</button>')`, click("b")},
+			{"formmethod image input", `<input id="b" type="image" alt="Go" formmethod="get">`, "", click("b")},
+			{"fields named method and elements", `<input type="hidden" name="method"><input type="hidden" name="elements">`, "", click("go")},
 		} {
-			for how, submit := range map[string]func(){"requestSubmit": requestSubmit, "Enter": enter, "button": click} {
-				d := load("", script)
-				d.ScriptSubmit = true
-				fill(d)
-				submit()
-				settle()
-				if got := requests(); got != "" {
-					t.Errorf("%s, %s: a request reached the action: %q", name, how, got)
+			fill(scripted(c.extra, c.script))
+			c.submit()
+			wantPost(t, c.name)
+		}
+	})
+
+	t.Run("a POST form with a GET submitter is submitted by POST in script mode", func(t *testing.T) {
+		d := load(`method="post"`, `<button id="b" formmethod="get">Go</button>`, "")
+		d.ScriptSubmit = true
+		fill(d)
+		click("b")()
+		wantPost(t, "formmethod on a post form")
+	})
+
+	t.Run("a submitter leaving the origin or the window is refused", func(t *testing.T) {
+		const other = `formaction="https://other.example.com/x"`
+		for name, c := range map[string]struct{ extra, script string }{
+			"formaction":                {`<button ` + other + `>Go</button>`, ""},
+			"formaction, image input":   {`<input type="image" alt="Go" ` + other + `>`, ""},
+			"formaction, outside form":  {"", `document.body.insertAdjacentHTML('beforeend','<button form="f" formaction="https://other.example.com/x">Go</button>')`},
+			"formaction, field clobber": {`<input type="hidden" name="elements"><button ` + other + `>Go</button>`, ""},
+			"formtarget":                {`<button formtarget="_blank">Go</button>`, ""},
+		} {
+			for mode, attrs := range map[string]string{"script": "", "post": `method="post"`} {
+				d := load(attrs, c.extra, c.script)
+				d.ScriptSubmit = mode == "script"
+				if err := FillDocument("#pw", d, []byte(browserSecret), call); err == nil {
+					t.Errorf("%s, %s: fill accepted", name, mode)
 				}
-				if got := eval(`location.search+'|'+document.getElementById('user').value+'|'+document.getElementById('pw').value`); got != "||" {
-					t.Errorf("%s, %s: address and fields = %q, want empty", name, how, got)
+				want := "||" + map[string]string{"script": "get", "post": "post"}[mode]
+				if got := eval(`document.getElementById('user').value+'|'+document.getElementById('pw').value+'|'+(document.getElementById('f').getAttribute('method')||'get')`); got != want {
+					t.Errorf("%s, %s: fields and method = %q, want %q", name, mode, got, want)
 				}
 			}
 		}
+		fill(scripted(`<button formaction="/session" formtarget="_self">Go</button>`, ""))
 	})
 
 	t.Run("a page script that takes the submission over still sends it", func(t *testing.T) {
@@ -179,25 +231,28 @@ func TestScriptSubmitInBrowser(t *testing.T) {
 			"delegated":            `document.getElementById('root').addEventListener('submit',` + handler + `)`,
 			"stopping propagation": `f.addEventListener('submit',e=>{e.stopPropagation();(` + handler + `)(e)})`,
 		} {
-			d := load("", script)
-			d.ScriptSubmit = true
-			fill(d)
+			fill(scripted("", script))
 			requestSubmit()
-			settle()
-			if got, want := requests(), "POST  user=alice&pw="+browserSecret; got != want {
-				t.Errorf("%s: requests = %q, want %q", name, got, want)
-			}
+			wantPost(t, name)
 		}
 	})
 
-	t.Run("post mode is unchanged", func(t *testing.T) {
-		fill(load(`method="post"`, ``))
+	t.Run("nothing lingers: a later submission is neither cancelled nor emptied", func(t *testing.T) {
+		fill(scripted("", `f.addEventListener('submit',e=>e.preventDefault(),{once:true})`))
 		requestSubmit()
 		settle()
-		if got, want := requests(), "POST  user=alice&pw="+browserSecret; got != want {
-			t.Errorf("requests = %q, want %q", got, want)
+		if got := requests(); got != "" {
+			t.Fatalf("first attempt: requests = %q, want none", got)
 		}
-		if err := FillDocument("#pw", load("", ``), []byte(browserSecret), call); err == nil {
+		requestSubmit()
+		wantPost(t, "second attempt")
+	})
+
+	t.Run("post mode is unchanged", func(t *testing.T) {
+		fill(load(`method="post"`, "", ""))
+		requestSubmit()
+		wantPost(t, "post")
+		if err := FillDocument("#pw", load("", "", ""), []byte(browserSecret), call); err == nil {
 			t.Error("a form without method must be refused outside script mode")
 		}
 	})

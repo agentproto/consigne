@@ -2,6 +2,8 @@
 "@agentproto/consigne": minor
 ---
 
-`add --browser` takes `--submit post|script`. The default, and every existing enrollment, stays `post`: only a POST form is filled. With `script`, a form of another method is filled too, for sign-in pages whose script sends the request. All other checks are unchanged. The bit is set by the person enrolling and is shown in the listing.
+`add --browser` takes `--submit post|script`. The default, and every existing enrollment, stays `post`: only a POST form is filled. With `script`, a form of another method is filled too, for sign-in pages whose script sends the request. The bit is set by the person enrolling and is shown in the listing.
 
-While filling a non-POST form, `script` also guards against a native submission: if the page does not call `preventDefault`, the submission is cancelled and both fields are emptied. Not covered: `form.submit()`, which fires no event, and a page handler that stops the event before the guard runs (`stopImmediatePropagation`, or `stopPropagation` in the capture phase). Scripts of the authorized page are trusted for that origin.
+In `script` mode, Consigne switches the form, and any `formmethod` attribute of its controls, to POST before filling. A native submission then carries the values in the request body to the authorized origin, not in the address. Remaining limit: a script of the page can read the fields or set the method back to GET. Scripts of the authorized page are trusted for that origin.
+
+In both modes, the fill is now refused if a control of the form has a `formaction` of another origin, or a `formtarget` other than `_self`.
