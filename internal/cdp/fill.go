@@ -200,6 +200,23 @@ const checkJS = `function(allow,types,exactOrigin,accountSelector,account,script
   if(arguments.length>6){
    if(!exactOrigin) el.focus();
    var set=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set;
+   if(scripted===true && el.form && el.form.method!=='post'){
+    // The page script has to take the submission over: a native one would put both values in the address.
+    // Installed before the write, from the isolated world, so the page cannot remove it. It runs after the
+    // page's handlers: at window, or at the node where one of them stopped propagation.
+    var guard=function(e){
+     if((e.currentTarget!==window && !e.cancelBubble) || e.target!==el.form || e.defaultPrevented) return;
+     e.preventDefault();
+     for(var f of [user,el]){
+      if(!f) continue;
+      set.call(f,'');
+      f.dispatchEvent(new Event('input',{bubbles:true}));
+      f.dispatchEvent(new Event('change',{bubbles:true}));
+     }
+    };
+    for(var n=el.form;n;n=n.parentNode||n.host) n.addEventListener('submit',guard);
+    window.addEventListener('submit',guard);
+   }
    if(user) set.call(user,account);
    set.call(el,arguments[6]);
    for(var input of user ? [user,el] : [el]){
