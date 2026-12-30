@@ -202,6 +202,8 @@ const checkJS = `function(allow,types,exactOrigin,accountSelector,account,script
     if(b.hasAttribute('formaction') && new URL(b.formAction).origin!==exactOrigin) return {s:'host'};
     var ft=b.getAttribute('formtarget');
     if(ft && ft!=='_self') return {s:'host'};
+    // Script mode rewrites these before the write; otherwise one that is not post would put the values in the address.
+    if(scripted!==true && b.hasAttribute('formmethod') && b.getAttribute('formmethod').toLowerCase()!=='post') return {s:'host'};
    }
    user=document.querySelector(accountSelector);
    if(!user || user.tagName!=='INPUT' || (user.type!=='text' && user.type!=='email') ||

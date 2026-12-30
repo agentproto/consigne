@@ -248,6 +248,28 @@ func TestScriptSubmitInBrowser(t *testing.T) {
 		wantPost(t, "second attempt")
 	})
 
+	t.Run("a submitter of another method is refused outside script mode", func(t *testing.T) {
+		for name, c := range map[string]struct{ extra, script string }{
+			"button":        {`<button formmethod="get">Go</button>`, ""},
+			"empty value":   {`<button formmethod="">Go</button>`, ""},
+			"dialog":        {`<button formmethod="dialog">Go</button>`, ""},
+			"image input":   {`<input type="image" alt="Go" formmethod="get">`, ""},
+			"outside form":  {"", `document.body.insertAdjacentHTML('beforeend','<button form="f" formmethod="get">Go</button>')`},
+			"field clobber": {`<input type="hidden" name="elements"><button formmethod="get">Go</button>`, ""},
+		} {
+			err := FillDocument("#pw", load(`method="post"`, c.extra, c.script), []byte(browserSecret), call)
+			if err == nil || !strings.Contains(err.Error(), "(host)") {
+				t.Errorf("%s: error = %v, want a host refusal", name, err)
+			}
+			if got := eval(`document.getElementById('user').value+'|'+document.getElementById('pw').value`); got != "|" {
+				t.Errorf("%s: fields = %q, want empty", name, got)
+			}
+		}
+		fill(load(`method="post"`, `<button id="b" formmethod="POST">Go</button>`, ""))
+		click("b")()
+		wantPost(t, "formmethod post")
+	})
+
 	t.Run("post mode is unchanged", func(t *testing.T) {
 		fill(load(`method="post"`, "", ""))
 		requestSubmit()
