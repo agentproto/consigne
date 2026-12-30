@@ -70,8 +70,9 @@ Secrets  (the value is read from standard input, no echo; never from arguments)
                                                    signature and fake token pre-filled (aws/ovh: 2-3 lines on standard input)
   add      NAME --origin URL [--origin URL…] [--env VAR] [--location header:authorization:bearer] [--method M…]
                [--path-prefix P…] [--allow-write] [--read-only] [--allow-private] [--user LOGIN] [--note TEXT]      read-only by default
-  add      --browser NAME --account ACCOUNT --site https://host --principal ID --instance NAME --access free|human|agent:ID|deny
+  add      --browser NAME --account ACCOUNT --site https://host --principal ID --instance NAME --access free|human|agent:ID|deny [--submit post|script]
            stores a password from the masked prompt. Add --system to target the macOS service.
+           --submit script accepts a login form that page script sends (default post: a POST form only).
   update --browser NAME --access free|human|agent:ID|deny [--system]
   list | rotate | rm --browser NAME [--system]       metadata, replacement or revocation
   migrate-env FILE.env [--apply] [--out TEMPLATE]   migration plan for a .env (never the values); --apply stores them in the vault
@@ -1029,7 +1030,7 @@ func client(cmd string, args []string) {
 	var p *parsed
 	switch cmd {
 	case "add":
-		addSpec.strs = append(addSpec.strs, "account", "site", "principal", "instance", "access")
+		addSpec.strs = append(addSpec.strs, "account", "site", "principal", "instance", "access", "submit")
 		p = parse(cmd, args, withBools(addSpec, "browser", "system"))
 	case "import":
 		p = parse(cmd, args, withBools(addSpec, "system"))
@@ -1066,7 +1067,7 @@ func client(cmd string, args []string) {
 		die(errors.New("--system targets the macOS service and excludes --state and --agent"))
 	}
 	if (cmd == "add" || cmd == "update") && !p.b["browser"] {
-		for _, key := range []string{"account", "site", "principal", "instance", "access"} {
+		for _, key := range []string{"account", "site", "principal", "instance", "access", "submit"} {
 			if _, provided := p.s[key]; provided {
 				die(fmt.Errorf("--%s requires --browser", key))
 			}

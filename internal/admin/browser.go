@@ -27,6 +27,9 @@ type BrowserCredential struct {
 	Origin    string `json:"origin"`
 	Access    string `json:"access,omitempty"`
 	Revision  string `json:"revision,omitempty"`
+	// Submit says how the login form is sent: "" or "post" requires a POST
+	// form; "script" lets page script submit a form of another method.
+	Submit string `json:"submit,omitempty"`
 }
 
 // These encrypted records have no proxy metadata. The prefix cannot collide
@@ -52,7 +55,18 @@ func (m BrowserCredential) policy() string {
 	return m.Access
 }
 
+// SubmitMode names the form submission the enrollment accepts.
+func (m BrowserCredential) SubmitMode() string {
+	if m.Submit == "" {
+		return "post"
+	}
+	return m.Submit
+}
+
 func (m BrowserCredential) Validate() error {
+	if m.Submit != "" && m.Submit != "post" && m.Submit != "script" {
+		return errors.New("browser submit: post or script")
+	}
 	if !validBrowserAccess(m.Access) {
 		return errors.New("browser access: free, human, agent:identifier or deny")
 	}
@@ -218,6 +232,7 @@ func (k *Core) registerBrowserAdmin(mux *http.ServeMux) {
 			return
 		}
 		m.Access = m.policy()
+		m.Submit = m.SubmitMode()
 		m.Revision = ""
 		writeJSON(w, 200, m)
 	})
@@ -229,6 +244,7 @@ func (k *Core) registerBrowserAdmin(mux *http.ServeMux) {
 				Name: name, Account: r.Header.Get("X-Browser-Account"),
 				Origin: r.Header.Get("X-Browser-Origin"), Instance: r.Header.Get("X-Browser-Instance"),
 				Principal: r.Header.Get("X-Browser-Principal"), Access: r.Header.Get("X-Browser-Access"),
+				Submit: r.Header.Get("X-Browser-Submit"),
 			}
 		}
 		value := secmem.New((16 << 10) + 1)
@@ -250,6 +266,7 @@ func (k *Core) registerBrowserAdmin(mux *http.ServeMux) {
 			return
 		}
 		result.Revision = ""
+		result.Submit = result.SubmitMode()
 		writeJSON(w, 200, result)
 	}
 	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete} {

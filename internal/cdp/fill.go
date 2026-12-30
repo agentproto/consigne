@@ -171,7 +171,7 @@ func listTargets(host, port string, timeout time.Duration) ([]target, error) {
 // The guard and the write run in an ISOLATED WORLD of the page (its prototypes and native functions are not those
 // the page script may have redefined). The value appears in no script text: it travels as an
 // ARGUMENT of Runtime.callFunctionOn (a third-party DevTools client does not read it through Debugger.getScriptSource).
-const checkJS = `function(allow,types,exactOrigin,accountSelector,account){
+const checkJS = `function(allow,types,exactOrigin,accountSelector,account,scripted){
  try{
   if(window.top!==window) return {s:'iframe'};
   var L=location,hn=L.hostname.toLowerCase(),lb=(hn==='localhost'||hn==='[::1]'||/^127\.\d+\.\d+\.\d+$/.test(hn));
@@ -191,17 +191,17 @@ const checkJS = `function(allow,types,exactOrigin,accountSelector,account){
   if(!el.isConnected) return {s:'detached',origin:L.origin};
   var user;
   if(exactOrigin){
-   if(!el.form || el.form.method!=='post' || (el.form.target && el.form.target!=='_self') ||
+   if(!el.form || (scripted!==true && el.form.method!=='post') || (el.form.target && el.form.target!=='_self') ||
       new URL(el.form.action).origin!==exactOrigin) return {s:'host'};
    user=document.querySelector(accountSelector);
    if(!user || user.tagName!=='INPUT' || (user.type!=='text' && user.type!=='email') ||
       user.form!==el.form || user.disabled || user.readOnly) return {s:'not-input'};
   }
-  if(arguments.length>5){
+  if(arguments.length>6){
    if(!exactOrigin) el.focus();
    var set=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set;
    if(user) set.call(user,account);
-   set.call(el,arguments[5]);
+   set.call(el,arguments[6]);
    for(var input of user ? [user,el] : [el]){
     input.dispatchEvent(new Event('input',{bubbles:true}));
     input.dispatchEvent(new Event('change',{bubbles:true}));
@@ -282,6 +282,9 @@ func Fill(r Request) (Result, error) {
 // Only an exact HTTPS origin and the attested document loader may receive the value.
 type Document struct {
 	Origin, Loader, Account, AccountSelector string
+	// ScriptSubmit: the enrollment declared that page script submits the form,
+	// so its method need not be post. Every other check still applies.
+	ScriptSubmit bool
 }
 
 func FillDocument(selector string, document Document, value []byte, call func(string, any) (json.RawMessage, error)) error {
@@ -354,7 +357,7 @@ func fillPage(r Request, types []string, document Document, call func(string, an
 		return res, errors.New("no field matches --selector: value not sent")
 	}
 	args := func(withValue bool) []map[string]any {
-		a := []map[string]any{{"value": r.AllowHosts}, {"value": types}, {"value": document.Origin}, {"value": document.AccountSelector}, {"value": document.Account}}
+		a := []map[string]any{{"value": r.AllowHosts}, {"value": types}, {"value": document.Origin}, {"value": document.AccountSelector}, {"value": document.Account}, {"value": document.ScriptSubmit}}
 		if withValue {
 			a = append(a, map[string]any{"value": string(r.Value)})
 		}
