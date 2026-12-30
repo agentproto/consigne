@@ -270,6 +270,71 @@ func TestScriptSubmitInBrowser(t *testing.T) {
 		wantPost(t, "formmethod post")
 	})
 
+	// refused: a host refusal, nothing written and the form's attributes left alone.
+	refused := func(t *testing.T, name string, d Document) {
+		t.Helper()
+		const state = `[f.getAttribute('method'),...Array.from(document.querySelectorAll('[formmethod]'),b=>b.getAttribute('formmethod'))].join()`
+		before := eval(state)
+		err := FillDocument("#pw", d, []byte(browserSecret), call)
+		if err == nil || !strings.Contains(err.Error(), "(host)") {
+			t.Errorf("%s: error = %v, want a host refusal", name, err)
+		}
+		if got := eval(`document.getElementById('user').value+'|'+document.getElementById('pw').value`); got != "|" {
+			t.Errorf("%s: fields = %q, want empty", name, got)
+		}
+		if got := eval(state); got != before {
+			t.Errorf("%s: methods = %q, want %q", name, got, before)
+		}
+	}
+
+	t.Run("a dialog method is refused in script mode", func(t *testing.T) {
+		for _, c := range []struct{ name, attrs, extra, script string }{
+			{"form", `method="dialog"`, "", ""},
+			{"form, mixed case and fields named method", `method="DiaLog"`, `<input type="hidden" name="method">`, ""},
+			{"button", "", `<button formmethod="dialog">Cancel</button>`, ""},
+			{"button on a post form, mixed case", `method="post"`, `<button formmethod="DIALOG">Cancel</button>`, ""},
+			{"button after a get one", "", `<button formmethod="get">Go</button><button formmethod="dialog">Cancel</button>`, ""},
+			{"image input", "", `<input type="image" alt="Cancel" formmethod="dialog">`, ""},
+			{"outside the form", "", "", `document.body.insertAdjacentHTML('beforeend','<button form="f" formmethod="dialog">Cancel</button>')`},
+		} {
+			d := load(c.attrs, c.extra, c.script)
+			d.ScriptSubmit = true
+			refused(t, c.name, d)
+		}
+	})
+
+	t.Run("a dialog form is refused outside script mode", func(t *testing.T) {
+		refused(t, "form", load(`method="dialog"`, "", ""))
+		refused(t, "fields named method", load(`method="dialog"`, `<input type="hidden" name="method" value="post">`, ""))
+	})
+
+	t.Run("the method is read from the form, not from a field named method", func(t *testing.T) {
+		fill(load(`method="post"`, `<input type="hidden" name="method">`, ""))
+		requestSubmit()
+		wantPost(t, "post form with a method field")
+	})
+
+	t.Run("a base target other than _self is refused", func(t *testing.T) {
+		for mode, attrs := range map[string]string{"script": "", "post": `method="post"`} {
+			for name, c := range map[string]struct{ extra, script string }{
+				"in the page":       {`<base target="_blank">`, ""},
+				"named window":      {"", `document.head.insertAdjacentHTML('beforeend','<base target="other">')`},
+				"after a _self one": {`<base target="_self"><base target="_blank">`, ""},
+			} {
+				d := load(attrs, c.extra, c.script)
+				d.ScriptSubmit = mode == "script"
+				refused(t, name+", "+mode, d)
+			}
+			for name, extra := range map[string]string{"_self": `<base target="_SELF">`, "empty": `<base target="">`, "no target": `<base href="/">`} {
+				d := load(attrs, extra, "")
+				d.ScriptSubmit = mode == "script"
+				fill(d)
+				requestSubmit()
+				wantPost(t, "base "+name+", "+mode)
+			}
+		}
+	})
+
 	t.Run("post mode is unchanged", func(t *testing.T) {
 		fill(load(`method="post"`, "", ""))
 		requestSubmit()

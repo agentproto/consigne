@@ -191,10 +191,18 @@ const checkJS = `function(allow,types,exactOrigin,accountSelector,account,script
   if(!el.isConnected) return {s:'detached',origin:L.origin};
   var user,submitters,formProp;
   if(exactOrigin){
-   if(!el.form || (scripted!==true && el.form.method!=='post') || (el.form.target && el.form.target!=='_self') ||
-      new URL(el.form.action).origin!==exactOrigin) return {s:'host'};
    // A field named "elements" or "method" hides the form's own property: go through the prototype.
    formProp=function(name){return Object.getOwnPropertyDescriptor(HTMLFormElement.prototype,name)};
+   if(!el.form) return {s:'host'};
+   // A dialog form sends nothing: making it post would create a request carrying the values.
+   var method=formProp('method').get.call(el.form);
+   if((scripted===true ? method==='dialog' : method!=='post') || (el.form.target && el.form.target!=='_self') ||
+      new URL(el.form.action).origin!==exactOrigin) return {s:'host'};
+   // Without a target of their own, the form and its submitters inherit the one of a <base> element.
+   for(var root of [document,el.getRootNode()]) for(var base of root.querySelectorAll('base[target]')){
+    var bt=base.getAttribute('target').toLowerCase();
+    if(bt && bt!=='_self') return {s:'host'};
+   }
    // Everything that can override how the form is submitted; form.elements omits image buttons.
    submitters=Array.from(formProp('elements').get.call(el.form));
    for(var img of el.getRootNode().querySelectorAll('input[type="image" i]')) if(img.form===el.form) submitters.push(img);
@@ -202,8 +210,12 @@ const checkJS = `function(allow,types,exactOrigin,accountSelector,account,script
     if(b.hasAttribute('formaction') && new URL(b.formAction).origin!==exactOrigin) return {s:'host'};
     var ft=b.getAttribute('formtarget');
     if(ft && ft!=='_self') return {s:'host'};
-    // Script mode rewrites these before the write; otherwise one that is not post would put the values in the address.
-    if(scripted!==true && b.hasAttribute('formmethod') && b.getAttribute('formmethod').toLowerCase()!=='post') return {s:'host'};
+    // Outside script mode, only post is accepted. Script mode refuses dialog and rewrites the others before the
+    // write: they are get (also for an empty or unknown value), which would put the values in the address.
+    if(b.hasAttribute('formmethod')){
+     var fm=b.getAttribute('formmethod').toLowerCase();
+     if(scripted===true ? fm==='dialog' : fm!=='post') return {s:'host'};
+    }
    }
    user=document.querySelector(accountSelector);
    if(!user || user.tagName!=='INPUT' || (user.type!=='text' && user.type!=='email') ||

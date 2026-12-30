@@ -28,7 +28,7 @@ Object.defineProperty(HTMLFormElement.prototype,'method',{get:function(){return 
 Object.defineProperty(HTMLFormElement.prototype,'elements',{get:function(){return []}});
 var form=new HTMLFormElement(); form.m=` + quote(method) + `; form.target=''; form.action=` + quote(action) + `;
 var user={tagName:'INPUT',type:'text',form:form};
-var document={querySelector:function(){return user}};
+var document={querySelector:function(){return user},querySelectorAll:function(){return []}};
 var field={tagName:'INPUT',form:form,isConnected:true,getRootNode:function(){return {querySelectorAll:function(){return []}}},getAttribute:function(){return 'password'}};
 var check=` + checkJS + `;
 process.stdout.write(check.apply(field,` + string(args) + `).s)`
