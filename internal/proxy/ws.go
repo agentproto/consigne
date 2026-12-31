@@ -128,6 +128,11 @@ func (h *Handler) wsRelayUpstream(dst io.Writer, src io.Reader) error {
 			}
 			return err
 		}
+		if f.rsv != 0 {
+			// No extension is negotiated (extensions are stripped from the handshake): RSV bits must be 0.
+			// Anything else (e.g. permessage-deflate bytes) is opaque and must not be relayed unscrubbed.
+			return errors.New("websocket: reserved bits set (extensions are not supported)")
+		}
 		if f.opcode >= 8 { // control frame: forward now, scrubbed
 			f.payload = []byte(h.E.ScrubString(string(f.payload)))
 			if err := writeAll(dst, f.bytes()); err != nil {
@@ -150,6 +155,9 @@ func (h *Handler) wsRelayUpstream(dst io.Writer, src io.Reader) error {
 			if err != nil {
 				return err
 			}
+			if nf.rsv != 0 {
+				return errors.New("websocket: reserved bits set (extensions are not supported)")
+			}
 			if nf.opcode >= 8 {
 				nf.payload = []byte(h.E.ScrubString(string(nf.payload)))
 				if err := writeAll(dst, nf.bytes()); err != nil {
@@ -164,7 +172,10 @@ func (h *Handler) wsRelayUpstream(dst io.Writer, src io.Reader) error {
 			if nf.fin {
 				first.fin = true
 				first.payload = []byte(h.E.ScrubString(string(msg)))
-				return writeAll(dst, first.bytes())
+				if err := writeAll(dst, first.bytes()); err != nil {
+					return err
+				}
+				break // keep the pump alive for the next message on the same connection
 			}
 		}
 	}

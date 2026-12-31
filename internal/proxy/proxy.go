@@ -257,7 +257,7 @@ func cleanHeader(src http.Header, used map[string]bool) (http.Header, bool) {
 		extra[http.CanonicalHeaderKey(strings.TrimSpace(c))] = true
 	}
 	for k, v := range src {
-		if hop[k] || (extra[k] && !(upgrade && (k == "Upgrade"))) {
+		if hop[k] || (extra[k] && !(upgrade && (k == "Upgrade"))) || strings.EqualFold(k, "Sec-WebSocket-Extensions") {
 			continue
 		}
 		// Authorization and Cookie: only the ones the policy used for this request reach the upstream
@@ -346,24 +346,25 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, sess, scheme, au
 	h.relayResponse(w, resp)
 }
 
-// nonIdentityEncoding returns the first Content-Encoding token that is not "identity" ("" if none).
-func nonIdentityEncoding(hdr http.Header) string {
+// hasNonIdentityEncoding reports whether the response declares a Content-Encoding other than "identity".
+func hasNonIdentityEncoding(hdr http.Header) bool {
 	for _, v := range hdr.Values("Content-Encoding") {
 		for _, e := range strings.Split(v, ",") {
 			if e = strings.ToLower(strings.TrimSpace(e)); e != "" && e != "identity" {
-				return e
+				return true
 			}
 		}
 	}
-	return ""
+	return false
 }
 
 func (h *Handler) relayResponse(w http.ResponseWriter, resp *http.Response) {
 	// Requests ask for Accept-Encoding: identity. If the upstream compresses anyway, an encoded body would
 	// cross the scrubber opaque (a compressed SSE event could reveal a value once decoded by the client):
 	// refuse it rather than relay something we cannot scrub.
-	if enc := nonIdentityEncoding(resp.Header); enc != "" {
-		refuse(w, 502, "compressed upstream response refused (Content-Encoding: "+enc+")")
+	if hasNonIdentityEncoding(resp.Header) {
+		// Fixed reason: never echo upstream-controlled header bytes into the refusal body.
+		refuse(w, 502, "compressed upstream response refused")
 		return
 	}
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
@@ -403,40 +404,19 @@ func (h *Handler) relayResponse(w http.ResponseWriter, resp *http.Response) {
 	}
 }
 
-// sseEventEnd returns the index just past the blank line that terminates the first SSE event in b, or -1
-// when the event is not complete yet (including when b ends on a lone CR that may start a CRLF).
-func sseEventEnd(b []byte) int {
-	lineStart := 0
-	for i := 0; i < len(b); {
-		if b[i] != '\r' && b[i] != '\n' {
-			i++
-			continue
-		}
-		nl := 1
-		if b[i] == '\r' && i+1 < len(b) && b[i+1] == '\n' {
-			nl = 2
-		}
-		if b[i] == '\r' && i+1 == len(b) {
-			return -1 // a CRLF split across reads: wait for the next byte (or EOF)
-		}
-		next := i + nl
-		if i == lineStart { // empty line: the event (whose previous lines ended right here) is complete
-			return next
-		}
-		lineStart = next
-		i = next
-	}
-	return -1
-}
+// maxSSEEvent bounds a single SSE event (bytes until its terminating blank line): beyond that the relay
+// aborts instead of buffering an unbounded upstream stream.
+const maxSSEEvent = 8 << 20
 
 // relaySSE forwards each complete SSE event immediately: the raw bytes are buffered until the blank line
 // that ends the event, then scrubbed as a whole (so a value split between two reads inside the event is
 // caught) and written + flushed before waiting for the next event. Nothing is held back after a complete
-// event, even when the event is shorter than the longest masked pattern.
+// event, even when the event is shorter than the longest masked pattern. The separator is detected
+// incrementally (one cursor over the pending event, no rescan of the whole buffer per read).
 func (h *Handler) relaySSE(w http.ResponseWriter, resp *http.Response, rc *http.ResponseController) {
-	src := io.LimitReader(resp.Body, maxDecode)
 	buf := make([]byte, 32<<10)
 	var pending []byte
+	i, lineStart := 0, 0
 	emit := func(ev []byte) bool {
 		if len(ev) == 0 {
 			return true
@@ -448,21 +428,38 @@ func (h *Handler) relaySSE(w http.ResponseWriter, resp *http.Response, rc *http.
 		return true
 	}
 	for {
-		n, err := src.Read(buf)
+		n, err := resp.Body.Read(buf)
 		if n > 0 {
 			pending = append(pending, buf[:n]...)
-			for {
-				end := sseEventEnd(pending)
-				if end < 0 {
-					break
+			for i < len(pending) {
+				b := pending[i]
+				if b != '\r' && b != '\n' {
+					i++
+					continue
 				}
-				if !emit(pending[:end]) {
-					return
+				nl := 1
+				if b == '\r' {
+					if i+1 == len(pending) {
+						break // CR at the chunk end: may be the first half of CRLF, wait for the next read
+					}
+					if pending[i+1] == '\n' {
+						nl = 2
+					}
 				}
-				pending = pending[end:]
+				next := i + nl
+				if i == lineStart { // empty line: the event ending here is complete
+					if !emit(pending[:next]) {
+						return
+					}
+					pending = pending[next:]
+					i, lineStart = 0, 0
+					continue
+				}
+				lineStart = next
+				i = next
 			}
-			if len(pending) > maxDecode {
-				panic(http.ErrAbortHandler)
+			if len(pending) > maxSSEEvent {
+				panic(http.ErrAbortHandler) // single event too large: fail closed
 			}
 		}
 		if err == io.EOF {
@@ -491,6 +488,11 @@ func (h *Handler) upgrade(w http.ResponseWriter, resp *http.Response) {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "HTTP/1.1 101 Switching Protocols\r\n")
 	for k, vs := range resp.Header {
+		// No extension negotiation (permessage-deflate would make the payload opaque to the scrubber):
+		// never forward Sec-WebSocket-Extensions, even if the upstream advertises one.
+		if strings.EqualFold(k, "Sec-WebSocket-Extensions") {
+			continue
+		}
 		for _, v := range vs {
 			fmt.Fprintf(&sb, "%s: %s\r\n", k, h.E.ScrubString(v))
 		}

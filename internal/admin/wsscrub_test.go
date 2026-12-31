@@ -47,7 +47,9 @@ func dialWSRelay(t *testing.T, route, secretName, value, upURL string) (net.Conn
 	t.Cleanup(func() { conn.Close() })
 	conn.SetDeadline(time.Now().Add(8 * time.Second))
 	key := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef"))
-	fmt.Fprintf(conn, "GET /relay/%s/ HTTP/1.1\r\nHost: ws.example.com\r\nX-Broker-Session: %s\r\nAuthorization: Bearer %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: %s\r\n\r\n",
+	// Ask for permessage-deflate like a real browser: the relay must strip it so compression is never
+	// negotiated (a compressed frame would be opaque to the scrubber).
+	fmt.Fprintf(conn, "GET /relay/%s/ HTTP/1.1\r\nHost: ws.example.com\r\nX-Broker-Session: %s\r\nAuthorization: Bearer %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n",
 		route, sess.ID, fake, key)
 	br := bufio.NewReader(conn)
 	resp, err := http.ReadResponse(br, nil)
@@ -56,6 +58,9 @@ func dialWSRelay(t *testing.T, route, secretName, value, upURL string) (net.Conn
 	}
 	if resp.StatusCode != 101 {
 		t.Fatalf("handshake status %d, want 101", resp.StatusCode)
+	}
+	if ext := resp.Header.Get("Sec-Websocket-Extensions"); ext != "" {
+		t.Fatalf("relay forwarded a WebSocket extension negotiation: %q", ext)
 	}
 	return conn, br
 }
@@ -156,8 +161,9 @@ func TestWebSocketFragmentedFramesAreScrubbed(t *testing.T) {
 		brw.Write(wsFrameWith(0x01, false, "TOKEN="+v[:6])) // text, FIN=0
 		brw.Write(wsFrameWith(0x00, false, v[6:14]))        // continuation, FIN=0
 		brw.Write(wsFrameWith(0x00, true, v[14:]+" tail"))  // continuation, FIN=1
+		brw.Write(wsTextFrame("after-fragment"))            // a second message on the same connection
 		brw.Flush()
-		time.Sleep(200 * time.Millisecond)
+		time.Sleep(300 * time.Millisecond)
 	}))
 	defer up.Close()
 	upCh <- value
@@ -179,6 +185,38 @@ func TestWebSocketFragmentedFramesAreScrubbed(t *testing.T) {
 	}
 	if want := "TOKEN=[REDACTED] tail"; string(msg) != want {
 		t.Fatalf("reassembled scrubbed message = %q, want %q", msg, want)
+	}
+	// The pump must stay alive after a fragmented message: a following message arrives on the same conn.
+	fin, op, payload, _ := readWSFrame(t, br)
+	if !fin || op != 1 || string(payload) != "after-fragment" {
+		t.Fatalf("second message after fragmented one: fin=%v op=%d payload=%q", fin, op, payload)
+	}
+}
+
+// WebSocket extensions are stripped from the handshake in both directions: even if the upstream answers
+// with Sec-WebSocket-Extensions (permessage-deflate), the client never sees it.
+func TestWebSocketExtensionsAreNotNegotiated(t *testing.T) {
+	seenExt := make(chan string, 1)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenExt <- r.Header.Get("Sec-Websocket-Extensions")
+		conn, brw, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		brw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n")
+		brw.Write(wsTextFrame("ok"))
+		brw.Flush()
+		time.Sleep(200 * time.Millisecond)
+	}))
+	defer up.Close()
+	_, br := dialWSRelay(t, "acme~prod~wsext", "acme/prod/WSEXT", canaryValue(t), up.URL)
+	if got := <-seenExt; got != "" {
+		t.Fatalf("upstream received WebSocket extension offer %q, want it stripped", got)
+	}
+	fin, op, payload, _ := readWSFrame(t, br)
+	if !fin || op != 1 || string(payload) != "ok" {
+		t.Fatalf("frame after stripped extension: fin=%v op=%d payload=%q", fin, op, payload)
 	}
 }
 

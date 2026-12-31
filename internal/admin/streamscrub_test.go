@@ -96,7 +96,9 @@ func TestCompressedUpstreamResponseRefused(t *testing.T) {
 	mux.HandleFunc("/plain-gz", func(w http.ResponseWriter, r *http.Request) {
 		encSeen <- r.Header.Get("Accept-Encoding")
 		w.Header().Set("Content-Type", "text/plain")
-		w.Header().Set("Content-Encoding", "gzip")
+		// Upstream-controlled header carrying the secret value: the 502 reason must be fixed and never
+		// echo this token back to the client.
+		w.Header().Set("Content-Encoding", "gzip, "+value)
 		w.Write(gz("value=" + value))
 	})
 	up := httptest.NewServer(mux)
@@ -210,5 +212,54 @@ func TestSSEFragmentedSecretScrubbedAndEmittedImmediately(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("complete fragmented SSE event was not emitted immediately")
+	}
+}
+
+// A single SSE event with no terminating blank line is capped (maxSSEEvent, 8 MiB): the relay aborts the
+// stream instead of buffering an unbounded upstream body forever.
+func TestSSEEventSizeIsCapped(t *testing.T) {
+	value := canaryValue(t)
+	const maxEvent = 8 << 20
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(200)
+		chunk := bytes.Repeat([]byte("a"), 64<<10)
+		for sent := 0; sent < maxEvent+128<<10; sent += len(chunk) {
+			if _, err := w.Write(chunk); err != nil {
+				return
+			}
+		}
+	}))
+	defer up.Close()
+	_, port, err := net.SplitHostPort(strings.TrimPrefix(up.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	authority := "ssemax.example.com:" + port
+
+	k := newCore(t)
+	k.Listen = "127.0.0.1:1"
+	k.E.PlainUpstream = true
+	if _, err := k.AddOpts("acme/prod/SSEMAX", []byte(value), ruleFor(authority), AddOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	fake := fakeOf(t, k, "acme/prod/SSEMAX")
+	k.E.SetRoutes(nil, map[string]string{"ssemax.example.com": "127.0.0.1"})
+	k.E.SetRoutesOnly(map[string]engine.Route{"acme~prod~ssemax": {Scheme: "http", Authority: authority}})
+	ts := httptest.NewServer(&proxy.Handler{E: k.E})
+	defer ts.Close()
+	sess := k.E.NewSession("t", time.Hour)
+
+	r, _ := http.NewRequest("GET", ts.URL+"/relay/acme~prod~ssemax/sse", nil)
+	r.Header.Set("X-Broker-Session", sess.ID)
+	r.Header.Set("Authorization", "Bearer "+fake)
+	resp, err := http.DefaultTransport.RoundTrip(r)
+	if err != nil {
+		return // the relay aborted the stream before sending anything: fail-closed
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	if len(body) >= maxEvent+128<<10 {
+		t.Fatalf("relay relayed the whole oversized event (%d bytes); it must abort after maxSSEEvent", len(body))
 	}
 }
