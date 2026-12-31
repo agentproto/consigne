@@ -428,3 +428,48 @@ func TestSSECRLatencyAndSplitCRLF(t *testing.T) {
 	}
 	close(rel2)
 }
+
+// An upstream answering 101 Switching Protocols to an ordinary HTTP request must not have that status
+// relayed to the agent: the relay refuses it with a fixed-reason 502 (the connection is never hijacked).
+func TestUnexpected101FromUpstreamRefused(t *testing.T) {
+	value := canaryValue(t)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Upgrade", "websocket")
+		w.Header().Set("Connection", "Upgrade")
+		w.WriteHeader(http.StatusSwitchingProtocols)
+	}))
+	defer up.Close()
+	_, port, err := net.SplitHostPort(strings.TrimPrefix(up.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	authority := "unexp.example.com:" + port
+	k := newCore(t)
+	k.Listen = "127.0.0.1:1"
+	k.E.PlainUpstream = true
+	if _, err := k.AddOpts("acme/prod/UNEXP", []byte(value), ruleFor(authority), AddOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	fake := fakeOf(t, k, "acme/prod/UNEXP")
+	k.E.SetRoutes(nil, map[string]string{"unexp.example.com": "127.0.0.1"})
+	k.E.SetRoutesOnly(map[string]engine.Route{"acme~prod~unexp": {Scheme: "http", Authority: authority}})
+	ts := httptest.NewServer(&proxy.Handler{E: k.E, RelayOnly: true})
+	defer ts.Close()
+	sess := k.E.NewSession("t", time.Hour)
+
+	r, _ := http.NewRequest("GET", ts.URL+"/relay/acme~prod~unexp/x", nil)
+	r.Header.Set("X-Broker-Session", sess.ID)
+	r.Header.Set("Authorization", "Bearer "+fake)
+	resp, err := http.DefaultTransport.RoundTrip(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode != 502 {
+		t.Fatalf("unexpected 101 from upstream: status %d, want 502 (%s)", resp.StatusCode, body)
+	}
+	if !strings.Contains(string(body), "unexpected protocol switch from upstream refused") {
+		t.Fatalf("refusal body = %q, want the fixed reason", body)
+	}
+}

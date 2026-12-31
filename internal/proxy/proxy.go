@@ -365,6 +365,12 @@ func hasNonIdentityEncoding(hdr http.Header) bool {
 }
 
 func (h *Handler) relayResponse(w http.ResponseWriter, resp *http.Response) {
+	// The only legitimate 101 is the WebSocket upgrade handled before this function (and never on the remote
+	// listener). An upstream answering 101 to an ordinary request is refused instead of passed through.
+	if resp.StatusCode == http.StatusSwitchingProtocols {
+		refuse(w, 502, "unexpected protocol switch from upstream refused")
+		return
+	}
 	// Requests ask for Accept-Encoding: identity. If the upstream compresses anyway, an encoded body would
 	// cross the scrubber opaque (a compressed SSE event could reveal a value once decoded by the client):
 	// refuse it rather than relay something we cannot scrub.
