@@ -19,10 +19,11 @@ import (
 func TestSSEEventsAreNotHeldBack(t *testing.T) {
 	value := "QA-CANARY-sse-latency-8f21"
 	release := make(chan struct{})
+	const event = "data: hi\n\n" // 10 bytes: far shorter than the 25-byte pattern carry of `value`
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(200)
-		io.WriteString(w, "data: first-event-payload-is-long-enough-to-exceed-keep\n\n")
+		io.WriteString(w, event)
 		w.(http.Flusher).Flush()
 		<-release // hold the connection open: the second event is not coming yet
 	}))
@@ -64,21 +65,27 @@ func TestSSEEventsAreNotHeldBack(t *testing.T) {
 	if resp.StatusCode != 200 {
 		t.Fatalf("status %d", resp.StatusCode)
 	}
-	type res struct{ line string }
-	got := make(chan string, 1)
+	type res struct {
+		line string
+		err  error
+	}
+	got := make(chan res, 1)
 	go func() {
-		// Read the body through http's decoder so chunked framing is handled.
-		buf := make([]byte, 256)
-		n, _ := resp.Body.Read(buf)
-		got <- string(buf[:n])
+		// Read the exact complete event off the body (http handles chunked framing). The upstream stays
+		// open and sends nothing more: the full event must arrive anyway, immediately.
+		buf := make([]byte, len(event))
+		_, err := io.ReadFull(resp.Body, buf)
+		got <- res{string(buf), err}
 	}()
 	select {
-	case line := <-got:
-		// Any bytes off the wire prove the stream is not stalled behind the scrubber's carry buffer.
-		if line == "" {
-			t.Fatalf("empty read off a live stream")
+	case r := <-got:
+		if r.err != nil {
+			t.Fatalf("reading the complete event: %v", r.err)
+		}
+		if r.line != event {
+			t.Fatalf("first SSE event = %q, want the complete event %q", r.line, event)
 		}
 	case <-time.After(3 * time.Second):
-		t.Fatal("the first SSE event was held back (scrubber waiting for more data)")
+		t.Fatal("the complete short SSE event was held back (waiting for more data)")
 	}
 }

@@ -4,12 +4,8 @@ package proxy
 
 import (
 	"bytes"
-	"compress/flate"
-	"compress/gzip"
-	"compress/zlib"
 	"context"
 	"crypto/tls"
-	"errors"
 	"fmt"
 	"github.com/agentproto/consigne/internal/audit"
 	"github.com/agentproto/consigne/internal/engine"
@@ -271,33 +267,14 @@ func cleanHeader(src http.Header, used map[string]bool) (http.Header, bool) {
 		}
 		h[k] = append([]string(nil), v...)
 	}
-	h.Set("Accept-Encoding", "gzip, deflate")
+	// No upstream compression: responses are scrubbed in clear, so we only accept identity. Any response
+	// that still comes back with a Content-Encoding is refused (relayResponse, fail-closed).
+	h.Set("Accept-Encoding", "identity")
 	if upgrade {
 		h.Set("Connection", "Upgrade")
 		h.Set("Upgrade", "websocket")
 	}
 	return h, upgrade
-}
-
-// usedAuth: the Authorization/Cookie header names the decision actually consumed for this request: the
-// declared locations (header type) of each injected secret, and Authorization for a re-signed secret.
-func usedAuth(inj []engine.Injection) map[string]bool {
-	used := map[string]bool{}
-	for _, i := range inj {
-		if i.Secret == nil {
-			continue
-		}
-		if i.Secret.Sign != "" { // re-signed request (AWS SigV4, OVH): the header is rewritten by the engine
-			used["Authorization"] = true
-			continue
-		}
-		for _, loc := range i.Secret.Rule.Locations {
-			if loc.Type == "header" {
-				used[http.CanonicalHeaderKey(loc.Name)] = true
-			}
-		}
-	}
-	return used
 }
 
 func hostHeader(scheme, auth string) string {
@@ -332,7 +309,7 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, sess, scheme, au
 	}
 	// What goes on the wire: the headers of the decision (raw ones carried over, fake tokens already
 	// replaced by placeholders), minus the caller's own Authorization/Cookie that the policy did not use.
-	outHdr, upgrade := cleanHeader(dec.Header, usedAuth(dec.Injections))
+	outHdr, upgrade := cleanHeader(dec.Header, dec.UsedAuth)
 	outScheme := scheme
 	if h.E.PlainUpstream {
 		outScheme = "http"
@@ -369,50 +346,31 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, sess, scheme, au
 	h.relayResponse(w, resp)
 }
 
-func (h *Handler) relayResponse(w http.ResponseWriter, resp *http.Response) {
-	ct := strings.ToLower(resp.Header.Get("Content-Type"))
-	sse := strings.HasPrefix(ct, "text/event-stream")
-	var body io.Reader = resp.Body
-	decoded := false
-	// Response encodings are only decoded for plain responses; SSE is text and arrives uncompressed here.
-	if !sse {
-		encs := []string{}
-		for _, v := range resp.Header.Values("Content-Encoding") {
-			for _, e := range strings.Split(v, ",") {
-				if e = strings.ToLower(strings.TrimSpace(e)); e != "" && e != "identity" {
-					encs = append(encs, e)
-				}
+// nonIdentityEncoding returns the first Content-Encoding token that is not "identity" ("" if none).
+func nonIdentityEncoding(hdr http.Header) string {
+	for _, v := range hdr.Values("Content-Encoding") {
+		for _, e := range strings.Split(v, ",") {
+			if e = strings.ToLower(strings.TrimSpace(e)); e != "" && e != "identity" {
+				return e
 			}
-		}
-		for i := len(encs) - 1; i >= 0; i-- {
-			var err error
-			switch encs[i] {
-			case "gzip", "x-gzip":
-				body, err = gzip.NewReader(body)
-			case "deflate":
-				br := newPeekReader(body)
-				if br.looksZlib() {
-					body, err = zlib.NewReader(br)
-				} else {
-					body = flate.NewReader(br)
-				}
-			default:
-				err = errors.New("unsupported encoding")
-			}
-			if err != nil {
-				refuse(w, 502, "response encoding unreadable or unsupported (fail-closed)")
-				return
-			}
-			decoded = true
 		}
 	}
-	// Scrub both plain responses and SSE: ScrubReader is a streaming reader (it only retains the longest
-	// pattern - 1 bytes to catch a value split between two reads), so events still go out one by one, and
-	// the loop below flushes after each read: at most one event of latency, not the whole stream.
-	body = h.E.ScrubReader(io.LimitReader(body, maxDecode))
+	return ""
+}
+
+func (h *Handler) relayResponse(w http.ResponseWriter, resp *http.Response) {
+	// Requests ask for Accept-Encoding: identity. If the upstream compresses anyway, an encoded body would
+	// cross the scrubber opaque (a compressed SSE event could reveal a value once decoded by the client):
+	// refuse it rather than relay something we cannot scrub.
+	if enc := nonIdentityEncoding(resp.Header); enc != "" {
+		refuse(w, 502, "compressed upstream response refused (Content-Encoding: "+enc+")")
+		return
+	}
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	sse := strings.HasPrefix(ct, "text/event-stream")
 	wh := w.Header()
 	for k, vs := range resp.Header {
-		if hop[k] || k == "Content-Length" || (decoded && k == "Content-Encoding") || (!sse && k == "Content-Encoding" && decoded) {
+		if hop[k] || k == "Content-Length" || k == "Content-Encoding" {
 			continue
 		}
 		for _, v := range vs {
@@ -422,6 +380,11 @@ func (h *Handler) relayResponse(w http.ResponseWriter, resp *http.Response) {
 	wh.Del("Content-Length")
 	w.WriteHeader(resp.StatusCode)
 	rc := http.NewResponseController(w)
+	if sse {
+		h.relaySSE(w, resp, rc)
+		return
+	}
+	body := h.E.ScrubReader(io.LimitReader(resp.Body, maxDecode))
 	buf := make([]byte, 32<<10)
 	for {
 		n, err := body.Read(buf)
@@ -436,6 +399,78 @@ func (h *Handler) relayResponse(w http.ResponseWriter, resp *http.Response) {
 		}
 		if err != nil { // upstream cut mid-stream: the agent must see it (no "clean" end)
 			panic(http.ErrAbortHandler)
+		}
+	}
+}
+
+// sseEventEnd returns the index just past the blank line that terminates the first SSE event in b, or -1
+// when the event is not complete yet (including when b ends on a lone CR that may start a CRLF).
+func sseEventEnd(b []byte) int {
+	lineStart := 0
+	for i := 0; i < len(b); {
+		if b[i] != '\r' && b[i] != '\n' {
+			i++
+			continue
+		}
+		nl := 1
+		if b[i] == '\r' && i+1 < len(b) && b[i+1] == '\n' {
+			nl = 2
+		}
+		if b[i] == '\r' && i+1 == len(b) {
+			return -1 // a CRLF split across reads: wait for the next byte (or EOF)
+		}
+		next := i + nl
+		if i == lineStart { // empty line: the event (whose previous lines ended right here) is complete
+			return next
+		}
+		lineStart = next
+		i = next
+	}
+	return -1
+}
+
+// relaySSE forwards each complete SSE event immediately: the raw bytes are buffered until the blank line
+// that ends the event, then scrubbed as a whole (so a value split between two reads inside the event is
+// caught) and written + flushed before waiting for the next event. Nothing is held back after a complete
+// event, even when the event is shorter than the longest masked pattern.
+func (h *Handler) relaySSE(w http.ResponseWriter, resp *http.Response, rc *http.ResponseController) {
+	src := io.LimitReader(resp.Body, maxDecode)
+	buf := make([]byte, 32<<10)
+	var pending []byte
+	emit := func(ev []byte) bool {
+		if len(ev) == 0 {
+			return true
+		}
+		if _, err := io.WriteString(w, h.E.ScrubString(string(ev))); err != nil {
+			return false
+		}
+		rc.Flush()
+		return true
+	}
+	for {
+		n, err := src.Read(buf)
+		if n > 0 {
+			pending = append(pending, buf[:n]...)
+			for {
+				end := sseEventEnd(pending)
+				if end < 0 {
+					break
+				}
+				if !emit(pending[:end]) {
+					return
+				}
+				pending = pending[end:]
+			}
+			if len(pending) > maxDecode {
+				panic(http.ErrAbortHandler)
+			}
+		}
+		if err == io.EOF {
+			emit(pending) // trailing bytes without a final blank line: still delivered, scrubbed
+			return
+		}
+		if err != nil {
+			panic(http.ErrAbortHandler) // upstream cut mid-stream: the agent must see it
 		}
 	}
 }
@@ -464,36 +499,13 @@ func (h *Handler) upgrade(w http.ResponseWriter, resp *http.Response) {
 	brw.WriteString(sb.String())
 	brw.Flush()
 	done := make(chan struct{}, 2)
-	// The upstream -> agent direction is scrubbed like every other response. The agent -> upstream direction
-	// is NOT scrubbed: ScrubReader retains the longest pattern minus one byte to catch a value split between
-	// two reads, so a request/response WebSocket (a frame, then a wait) would block until the next frame and
-	// deadlock. Frame-aware scrubbing (per frame, preserving the mask and payload length) is the correct fix
-	// and is not implemented here; docs/LIMITS.md says so. What matters for leaks is the upstream echo.
+	// The upstream -> agent direction goes through a frame codec (wsRelayUpstream): each frame (or complete
+	// fragmented message) is decoded, scrubbed, re-encoded with recalculated lengths and written at once.
+	// The agent -> upstream direction is NOT scrubbed (a request/response WebSocket would deadlock on a
+	// pattern carry across frames); docs/LIMITS.md says so.
 	go func() { _, _ = io.Copy(rwc, brw); done <- struct{}{} }()
-	go func() { _, _ = io.Copy(conn, h.E.ScrubReader(rwc)); done <- struct{}{} }()
+	go func() { _ = h.wsRelayUpstream(conn, rwc); done <- struct{}{} }()
 	<-done
-}
-
-// peekReader: detects the zlib header of a "deflate" (some servers send raw deflate).
-type peekReader struct {
-	r   io.Reader
-	buf []byte
-}
-
-func newPeekReader(r io.Reader) *peekReader { return &peekReader{r: r} }
-func (p *peekReader) looksZlib() bool {
-	b := make([]byte, 2)
-	n, _ := io.ReadFull(p.r, b)
-	p.buf = b[:n]
-	return n == 2 && b[0]&0x0f == 8 && (int(b[0])<<8|int(b[1]))%31 == 0
-}
-func (p *peekReader) Read(b []byte) (int, error) {
-	if len(p.buf) > 0 {
-		n := copy(b, p.buf)
-		p.buf = p.buf[n:]
-		return n, nil
-	}
-	return p.r.Read(b)
 }
 
 func truncate(s string, n int) string {
