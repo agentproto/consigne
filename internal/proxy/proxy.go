@@ -59,12 +59,57 @@ func (h *Handler) transport() *http.Transport {
 	return h.tr
 }
 
-// NewServer builds the server: no persistent connection, raw Host kept, bounded headers.
+// NewServer builds the server: no persistent connection, raw Host kept, bounded headers and reads.
+// ReadHeaderTimeout bounds a client that stalls in its headers; ReadTimeout bounds the whole request
+// (headers + body) so that a stalled body cannot hold a connection: the body is read before the policy
+// decision, so on a remote listener that wait must be bounded too (see docs/LIMITS.md).
 func NewServer(h *Handler) *http.Server {
-	s := &http.Server{Handler: h, ReadHeaderTimeout: 15 * time.Second, MaxHeaderBytes: maxHeader, ErrorLog: log.New(io.Discard, "", 0),
-		ConnContext: func(ctx context.Context, c net.Conn) context.Context { return context.WithValue(ctx, keyPeek, c) }}
+	s := &http.Server{Handler: h, ReadHeaderTimeout: 15 * time.Second, ReadTimeout: 60 * time.Second, MaxHeaderBytes: maxHeader,
+		ErrorLog: log.New(io.Discard, "", 0),
+		// `OPTIONS *` would otherwise be answered "200 OK" by net/http's general handler, before the
+		// handler runs: on the remote listener that would be a path served without a session.
+		DisableGeneralOptionsHandler: true,
+		ConnContext:                  func(ctx context.Context, c net.Conn) context.Context { return context.WithValue(ctx, keyPeek, c) }}
 	s.SetKeepAlivesEnabled(false)
 	return s
+}
+
+// MaxConns is the number of client connections the server accepts at once (each one is short: keep-alives
+// are off). Beyond that, the excess is held by a bounded semaphore instead of an unbounded goroutine.
+const MaxConns = 128
+
+// Listen returns a listener that admits at most MaxConns connections at a time (bounded before any read:
+// the semaphore is taken in Accept, so a client that never sends anything still consumes one slot, and an
+// excess client simply waits in the kernel backlog). The release happens when the connection closes.
+func Listen(l net.Listener) net.Listener {
+	return &limListener{Listener: l, sem: make(chan struct{}, MaxConns)}
+}
+
+type limListener struct {
+	net.Listener
+	sem chan struct{}
+}
+
+func (l *limListener) Accept() (net.Conn, error) {
+	l.sem <- struct{}{}
+	c, err := l.Listener.Accept()
+	if err != nil {
+		<-l.sem
+		return nil, err
+	}
+	return &limConn{Conn: c, release: func() { <-l.sem }}, nil
+}
+
+type limConn struct {
+	net.Conn
+	once    sync.Once
+	release func()
+}
+
+func (c *limConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(c.release)
+	return err
 }
 
 // PeekListener wraps connections to read the raw Host header(s) (Go hides them in absolute form).
@@ -127,6 +172,12 @@ func refuse(w http.ResponseWriter, status int, reason string) {
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// `OPTIONS *` is answered by net/http itself, before this handler ("200 OK"), on every listener:
+	// RelayOnly must not expose that path, and nothing else is expected to use it.
+	if r.Method == http.MethodOptions && r.RequestURI == "*" {
+		refuse(w, 404, "this listener does not answer OPTIONS *")
+		return
+	}
 	if h.RelayOnly && (r.Method == http.MethodConnect || r.URL.IsAbs() || !strings.HasPrefix(r.RequestURI, "/relay/")) {
 		refuse(w, 404, "this listener only serves /relay/<route>/…")
 		return
@@ -196,7 +247,13 @@ func targetOf(requestURI string) string {
 
 var hop = map[string]bool{"Connection": true, "Keep-Alive": true, "Proxy-Authenticate": true, "Proxy-Authorization": true, "Proxy-Connection": true, "Te": true, "Trailer": true, "Transfer-Encoding": true, "Upgrade": true, "X-Broker-Session": true, "Content-Length": true, "Accept-Encoding": true, "Host": true}
 
-func cleanHeader(src http.Header) (http.Header, bool) {
+// plainAuth: credentials the caller sends itself, which are never relayed upstream.
+var plainAuth = map[string]bool{"Authorization": true, "Cookie": true}
+
+// cleanHeader: the headers actually sent upstream. src is the header of the decision (fake tokens already
+// replaced by placeholders); used names the Authorization/Cookie headers the policy consumed for this
+// request (an injected token, a re-signed V4 header), which are the only credentials relayed.
+func cleanHeader(src http.Header, used map[string]bool) (http.Header, bool) {
 	h := http.Header{}
 	upgrade := strings.EqualFold(src.Get("Upgrade"), "websocket") && strings.Contains(strings.ToLower(src.Get("Connection")), "upgrade")
 	extra := map[string]bool{}
@@ -207,6 +264,11 @@ func cleanHeader(src http.Header) (http.Header, bool) {
 		if hop[k] || (extra[k] && !(upgrade && (k == "Upgrade"))) {
 			continue
 		}
+		// Authorization and Cookie: only the ones the policy used for this request reach the upstream
+		// (an injected fake token, a re-signed V4 header). Any other credential of the caller is dropped.
+		if plainAuth[k] && !used[k] {
+			continue
+		}
 		h[k] = append([]string(nil), v...)
 	}
 	h.Set("Accept-Encoding", "gzip, deflate")
@@ -215,6 +277,27 @@ func cleanHeader(src http.Header) (http.Header, bool) {
 		h.Set("Upgrade", "websocket")
 	}
 	return h, upgrade
+}
+
+// usedAuth: the Authorization/Cookie header names the decision actually consumed for this request: the
+// declared locations (header type) of each injected secret, and Authorization for a re-signed secret.
+func usedAuth(inj []engine.Injection) map[string]bool {
+	used := map[string]bool{}
+	for _, i := range inj {
+		if i.Secret == nil {
+			continue
+		}
+		if i.Secret.Sign != "" { // re-signed request (AWS SigV4, OVH): the header is rewritten by the engine
+			used["Authorization"] = true
+			continue
+		}
+		for _, loc := range i.Secret.Rule.Locations {
+			if loc.Type == "header" {
+				used[http.CanonicalHeaderKey(loc.Name)] = true
+			}
+		}
+	}
+	return used
 }
 
 func hostHeader(scheme, auth string) string {
@@ -229,17 +312,27 @@ func hostHeader(scheme, auth string) string {
 }
 
 func (h *Handler) serve(w http.ResponseWriter, r *http.Request, sess, scheme, auth, target string) {
+	// Authenticate before touching the body: an unknown, expired or revoked session is refused without
+	// reading (nor buffering) anything it sent. The full decision is still taken after the body is read.
+	if !h.E.SessionOK(sess) {
+		refuse(w, 401, "session missing, unknown, expired or revoked")
+		return
+	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxBody+1))
 	if err != nil || len(body) > maxBody {
 		refuse(w, 413, "body too large or unreadable")
 		return
 	}
-	hdr, upgrade := cleanHeader(r.Header)
-	dec := h.E.Evaluate(&engine.Req{Session: sess, Scheme: scheme, Authority: auth, Method: r.Method, Target: target, Header: hdr, Body: body})
+	// The decision is taken on the headers as sent (it must see the caller's credentials to decide); the
+	// headers actually forwarded are then cleaned against that decision (see cleanHeader).
+	dec := h.E.Evaluate(&engine.Req{Session: sess, Scheme: scheme, Authority: auth, Method: r.Method, Target: target, Header: r.Header, Body: body})
 	if !dec.Allow {
 		refuse(w, dec.Status, dec.Reason)
 		return
 	}
+	// What goes on the wire: the headers of the decision (raw ones carried over, fake tokens already
+	// replaced by placeholders), minus the caller's own Authorization/Cookie that the policy did not use.
+	outHdr, upgrade := cleanHeader(dec.Header, usedAuth(dec.Injections))
 	outScheme := scheme
 	if h.E.PlainUpstream {
 		outScheme = "http"
@@ -259,7 +352,7 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, sess, scheme, au
 		refuse(w, 400, "invalid request")
 		return
 	}
-	out.Header = dec.Header
+	out.Header = outHdr
 	out.Host = hostHeader(outScheme, auth)
 	out.ContentLength = int64(len(body))
 	resp, err := h.transport().RoundTrip(out)
@@ -281,6 +374,7 @@ func (h *Handler) relayResponse(w http.ResponseWriter, resp *http.Response) {
 	sse := strings.HasPrefix(ct, "text/event-stream")
 	var body io.Reader = resp.Body
 	decoded := false
+	// Response encodings are only decoded for plain responses; SSE is text and arrives uncompressed here.
 	if !sse {
 		encs := []string{}
 		for _, v := range resp.Header.Values("Content-Encoding") {
@@ -311,8 +405,11 @@ func (h *Handler) relayResponse(w http.ResponseWriter, resp *http.Response) {
 			}
 			decoded = true
 		}
-		body = h.E.ScrubReader(io.LimitReader(body, maxDecode))
 	}
+	// Scrub both plain responses and SSE: ScrubReader is a streaming reader (it only retains the longest
+	// pattern - 1 bytes to catch a value split between two reads), so events still go out one by one, and
+	// the loop below flushes after each read: at most one event of latency, not the whole stream.
+	body = h.E.ScrubReader(io.LimitReader(body, maxDecode))
 	wh := w.Header()
 	for k, vs := range resp.Header {
 		if hop[k] || k == "Content-Length" || (decoded && k == "Content-Encoding") || (!sse && k == "Content-Encoding" && decoded) {
@@ -322,9 +419,7 @@ func (h *Handler) relayResponse(w http.ResponseWriter, resp *http.Response) {
 			wh.Add(k, h.E.ScrubString(v))
 		}
 	}
-	if !sse {
-		wh.Del("Content-Length")
-	}
+	wh.Del("Content-Length")
 	w.WriteHeader(resp.StatusCode)
 	rc := http.NewResponseController(w)
 	buf := make([]byte, 32<<10)
@@ -369,8 +464,13 @@ func (h *Handler) upgrade(w http.ResponseWriter, resp *http.Response) {
 	brw.WriteString(sb.String())
 	brw.Flush()
 	done := make(chan struct{}, 2)
-	go func() { io.Copy(rwc, brw); done <- struct{}{} }()
-	go func() { io.Copy(conn, rwc); done <- struct{}{} }()
+	// The upstream -> agent direction is scrubbed like every other response. The agent -> upstream direction
+	// is NOT scrubbed: ScrubReader retains the longest pattern minus one byte to catch a value split between
+	// two reads, so a request/response WebSocket (a frame, then a wait) would block until the next frame and
+	// deadlock. Frame-aware scrubbing (per frame, preserving the mask and payload length) is the correct fix
+	// and is not implemented here; docs/LIMITS.md says so. What matters for leaks is the upstream echo.
+	go func() { _, _ = io.Copy(rwc, brw); done <- struct{}{} }()
+	go func() { _, _ = io.Copy(conn, h.E.ScrubReader(rwc)); done <- struct{}{} }()
 	<-done
 }
 

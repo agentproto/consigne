@@ -552,13 +552,13 @@ func serve(p *parsed) {
 		die(err)
 	}
 	srv := proxy.NewServer(&proxy.Handler{E: e})
-	go srv.Serve(proxy.PeekListener(l))
+	go srv.Serve(proxy.Listen(proxy.PeekListener(l)))
 	if remote := p.s["listen-remote"]; remote != "" {
 		rl, err := net.Listen("tcp", remote)
 		if err != nil {
 			die(err)
 		}
-		go proxy.NewServer(&proxy.Handler{E: e, RelayOnly: true}).Serve(proxy.PeekListener(rl))
+		go proxy.NewServer(&proxy.Handler{E: e, RelayOnly: true}).Serve(proxy.Listen(proxy.PeekListener(rl)))
 		fmt.Fprintf(os.Stderr, "consigne: remote listener %s serves only /relay/<route>/… (a valid session is still required; no TLS here: put it behind a TLS terminator)\n", rl.Addr())
 	}
 	fmt.Fprintf(os.Stderr, "consigne %s: proxy %s, API %s (%s)\n", version, core.Listen, core.SockPath(), map[bool]string{true: "unlocked", false: "LOCKED — consigne unlock"}[core.Unlocked()])
