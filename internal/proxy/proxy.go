@@ -32,8 +32,11 @@ const (
 type Handler struct {
 	E    *engine.Engine
 	Test func(w http.ResponseWriter, r *http.Request) bool // test adapter (testadapter build only)
-	tr   *http.Transport
-	once sync.Once
+	// RelayOnly serves nothing but /relay/<route>/… : no absolute-form proxying, no CONNECT, no test routes.
+	// It is the handler of the optional non-loopback listener (serve --listen-remote).
+	RelayOnly bool
+	tr        *http.Transport
+	once      sync.Once
 }
 
 type ctxKey int
@@ -124,6 +127,10 @@ func refuse(w http.ResponseWriter, status int, reason string) {
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if h.RelayOnly && (r.Method == http.MethodConnect || r.URL.IsAbs() || !strings.HasPrefix(r.RequestURI, "/relay/")) {
+		refuse(w, 404, "this listener only serves /relay/<route>/…")
+		return
+	}
 	if h.Test != nil && !r.URL.IsAbs() && strings.HasPrefix(r.URL.Path, "/_test/") && h.Test(w, r) {
 		return
 	}

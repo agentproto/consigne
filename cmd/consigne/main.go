@@ -47,7 +47,7 @@ const usageText = `consigne ` + version + ` — agents only see fake tokens; the
 
 Getting started
   init     [--state DIR] [--passphrase-file F]     creates the encrypted vault and the local authority
-  serve    [--state DIR] [--listen 127.0.0.1:8899] [--unknown open|closed] [--auto-lock 30m] [--passphrase-file F]
+  serve    [--state DIR] [--listen 127.0.0.1:8899] [--listen-remote HOST:PORT] [--unknown open|closed] [--auto-lock 30m] [--passphrase-file F]
            [--agent-sock-public [--agent-sock-dir DIR]]   agent.sock (0666, run/exec/fill routes only) in <state>.pub, a NEIGHBORING directory; the state stays 0700
            [--browser-sock PATH --browser-verify-key F --browser-uid UID]   signed browser access
            [--console-sock PATH --console-uid UID]   read-only console socket (metadata, log, status)
@@ -280,7 +280,7 @@ func main() {
 		fmt.Printf("Vault created in %s\n  local authority: %s\nNext:\n  consigne serve --state %s          (in another terminal)\n  consigne unlock --state %s\n  consigne add NAME --origin https://api.example.com --env NAME_API_KEY   (value on standard input)\n  consigne run --state %s -- your-command\n  consigne doctor --state %s\n",
 			p.dir(), filepath.Join(p.dir(), "ca.pem"), p.dir(), p.dir(), p.dir(), p.dir())
 	case "serve":
-		serve(parse(cmd, args, spec{strs: []string{"listen", "unknown", "auto-lock", "passphrase-file", "agent-sock-dir", "agent-allow-host", "agent-max-ttl", "agent-uid", "agent-exec", "browser-sock", "browser-verify-key", "browser-uid", "console-sock", "console-uid", "backup-dir", "backup-keep"}, bools: []string{"agent-sock-public", "agent-require-scope"}}))
+		serve(parse(cmd, args, spec{strs: []string{"listen", "unknown", "auto-lock", "passphrase-file", "agent-sock-dir", "listen-remote", "agent-allow-host", "agent-max-ttl", "agent-uid", "agent-exec", "browser-sock", "browser-verify-key", "browser-uid", "console-sock", "console-uid", "backup-dir", "backup-keep"}, bools: []string{"agent-sock-public", "agent-require-scope"}}))
 	case "migrate-v2":
 		migrateV2Cmd(args)
 	case "passphrase":
@@ -396,6 +396,14 @@ func serve(p *parsed) {
 	}
 	if unknown != "open" && unknown != "closed" {
 		die(errors.New("--unknown: open or closed"))
+	}
+	if r := p.s["listen-remote"]; r != "" {
+		if _, port, err := net.SplitHostPort(r); err != nil || port == "" || port == "0" {
+			die(errors.New("--listen-remote: HOST:PORT with an explicit port"))
+		}
+		if r == listen {
+			die(errors.New("--listen-remote must differ from --listen"))
+		}
 	}
 	if !strings.HasPrefix(listen, "127.0.0.1:") && !strings.HasPrefix(listen, "[::1]:") && !strings.HasPrefix(listen, "localhost:") {
 		die(errors.New("the proxy only listens on loopback"))
@@ -545,6 +553,14 @@ func serve(p *parsed) {
 	}
 	srv := proxy.NewServer(&proxy.Handler{E: e})
 	go srv.Serve(proxy.PeekListener(l))
+	if remote := p.s["listen-remote"]; remote != "" {
+		rl, err := net.Listen("tcp", remote)
+		if err != nil {
+			die(err)
+		}
+		go proxy.NewServer(&proxy.Handler{E: e, RelayOnly: true}).Serve(proxy.PeekListener(rl))
+		fmt.Fprintf(os.Stderr, "consigne: remote listener %s serves only /relay/<route>/… (a valid session is still required; no TLS here: put it behind a TLS terminator)\n", rl.Addr())
+	}
 	fmt.Fprintf(os.Stderr, "consigne %s: proxy %s, API %s (%s)\n", version, core.Listen, core.SockPath(), map[bool]string{true: "unlocked", false: "LOCKED — consigne unlock"}[core.Unlocked()])
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
