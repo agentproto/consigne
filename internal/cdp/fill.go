@@ -171,7 +171,7 @@ func listTargets(host, port string, timeout time.Duration) ([]target, error) {
 // The guard and the write run in an ISOLATED WORLD of the page (its prototypes and native functions are not those
 // the page script may have redefined). The value appears in no script text: it travels as an
 // ARGUMENT of Runtime.callFunctionOn (a third-party DevTools client does not read it through Debugger.getScriptSource).
-const checkJS = `function(allow,types,exactOrigin,accountSelector,account){
+const checkJS = `function(allow,types,exactOrigin,accountSelector,account,scripted){
  try{
   if(window.top!==window) return {s:'iframe'};
   var L=location,hn=L.hostname.toLowerCase(),lb=(hn==='localhost'||hn==='[::1]'||/^127\.\d+\.\d+\.\d+$/.test(hn));
@@ -189,19 +189,49 @@ const checkJS = `function(allow,types,exactOrigin,accountSelector,account){
   if(types.indexOf(t)<0) return {s:'bad-type',origin:L.origin,type:t};
   if(el.disabled||el.readOnly) return {s:'disabled',origin:L.origin};
   if(!el.isConnected) return {s:'detached',origin:L.origin};
-  var user;
+  var user,submitters,formProp;
   if(exactOrigin){
-   if(!el.form || el.form.method!=='post' || (el.form.target && el.form.target!=='_self') ||
+   // A field named "elements" or "method" hides the form's own property: go through the prototype.
+   formProp=function(name){return Object.getOwnPropertyDescriptor(HTMLFormElement.prototype,name)};
+   if(!el.form) return {s:'host'};
+   // A dialog form sends nothing: making it post would create a request carrying the values.
+   var method=formProp('method').get.call(el.form);
+   if((scripted===true ? method==='dialog' : method!=='post') || (el.form.target && el.form.target!=='_self') ||
       new URL(el.form.action).origin!==exactOrigin) return {s:'host'};
+   // Without a target of their own, the form and its submitters inherit the one of a <base> element.
+   for(var root of [document,el.getRootNode()]) for(var base of root.querySelectorAll('base[target]')){
+    var bt=base.getAttribute('target').toLowerCase();
+    if(bt && bt!=='_self') return {s:'host'};
+   }
+   // Everything that can override how the form is submitted; form.elements omits image buttons.
+   submitters=Array.from(formProp('elements').get.call(el.form));
+   for(var img of el.getRootNode().querySelectorAll('input[type="image" i]')) if(img.form===el.form) submitters.push(img);
+   for(var b of submitters){
+    if(b.hasAttribute('formaction') && new URL(b.formAction).origin!==exactOrigin) return {s:'host'};
+    var ft=b.getAttribute('formtarget');
+    if(ft && ft!=='_self') return {s:'host'};
+    // Outside script mode, only post is accepted. Script mode refuses dialog and rewrites the others before the
+    // write: they are get (also for an empty or unknown value), which would put the values in the address.
+    if(b.hasAttribute('formmethod')){
+     var fm=b.getAttribute('formmethod').toLowerCase();
+     if(scripted===true ? fm==='dialog' : fm!=='post') return {s:'host'};
+    }
+   }
    user=document.querySelector(accountSelector);
    if(!user || user.tagName!=='INPUT' || (user.type!=='text' && user.type!=='email') ||
       user.form!==el.form || user.disabled || user.readOnly) return {s:'not-input'};
   }
-  if(arguments.length>5){
+  if(arguments.length>6){
    if(!exactOrigin) el.focus();
    var set=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set;
+   if(exactOrigin && scripted===true){
+    // The method is not required to be post, so make it so before the write: every native submission, with or
+    // without a submit event, then carries the values in the body to the origin checked above, never in the address.
+    formProp('method').set.call(el.form,'post');
+    for(var s of submitters) if(s.hasAttribute('formmethod')) s.setAttribute('formmethod','post');
+   }
    if(user) set.call(user,account);
-   set.call(el,arguments[5]);
+   set.call(el,arguments[6]);
    for(var input of user ? [user,el] : [el]){
     input.dispatchEvent(new Event('input',{bubbles:true}));
     input.dispatchEvent(new Event('change',{bubbles:true}));
@@ -282,6 +312,9 @@ func Fill(r Request) (Result, error) {
 // Only an exact HTTPS origin and the attested document loader may receive the value.
 type Document struct {
 	Origin, Loader, Account, AccountSelector string
+	// ScriptSubmit: the enrollment declared that page script submits the form,
+	// so its method need not be post. Every other check still applies.
+	ScriptSubmit bool
 }
 
 func FillDocument(selector string, document Document, value []byte, call func(string, any) (json.RawMessage, error)) error {
@@ -354,7 +387,7 @@ func fillPage(r Request, types []string, document Document, call func(string, an
 		return res, errors.New("no field matches --selector: value not sent")
 	}
 	args := func(withValue bool) []map[string]any {
-		a := []map[string]any{{"value": r.AllowHosts}, {"value": types}, {"value": document.Origin}, {"value": document.AccountSelector}, {"value": document.Account}}
+		a := []map[string]any{{"value": r.AllowHosts}, {"value": types}, {"value": document.Origin}, {"value": document.AccountSelector}, {"value": document.Account}, {"value": document.ScriptSubmit}}
 		if withValue {
 			a = append(a, map[string]any{"value": string(r.Value)})
 		}

@@ -96,3 +96,44 @@ func TestBrowserExactOrigin(t *testing.T) {
 		}
 	}
 }
+
+func TestBrowserSubmitMode(t *testing.T) {
+	m := BrowserCredential{Name: "qa", Account: "test", Principal: "test", Instance: "test", Access: "free", Origin: "https://example.com"}
+	for submit, ok := range map[string]bool{"": true, "post": true, "script": true, "get": false, "Script": false} {
+		m.Submit = submit
+		if err := m.Validate(); (err == nil) != ok {
+			t.Errorf("submit %q: %v", submit, err)
+		}
+	}
+	// A record written before the field existed is a post-only enrollment.
+	old, value, err := decodeBrowser([]byte(`{"name":"qa","account":"a","principal":"p","instance":"i","origin":"https://example.com"}` + "\nv"))
+	if err != nil || old.SubmitMode() != "post" || string(value) != "v" {
+		t.Fatalf("old record: %+v %v", old, err)
+	}
+}
+
+func TestBrowserSubmitModeEnrollment(t *testing.T) {
+	k := newCore(t)
+	h := k.Handler()
+	for name, submit := range map[string]string{"plain": "", "scripted": "script"} {
+		req := httptest.NewRequest("POST", "/v1/browser-secrets/"+name, strings.NewReader("fictional-password"))
+		for key, val := range map[string]string{
+			"X-Browser-Account": "qa@example.com", "X-Browser-Origin": "https://login.example.com",
+			"X-Browser-Access": "free", "X-Browser-Principal": "qa-agent", "X-Browser-Instance": "qa-profile",
+			"X-Browser-Submit": submit,
+		} {
+			req.Header.Set(key, val)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		want := map[string]string{"plain": "post", "scripted": "script"}[name]
+		if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"submit":"`+want+`"`) {
+			t.Fatalf("%s: %d %s", name, rec.Code, rec.Body.String())
+		}
+		// A change of policy keeps the declared mode.
+		stored, err := k.changeBrowser(name, nil, nil, "PATCH", "human")
+		if err != nil || stored.SubmitMode() != want {
+			t.Fatalf("%s after update: %+v %v", name, stored, err)
+		}
+	}
+}

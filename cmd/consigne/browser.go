@@ -95,7 +95,7 @@ func browserCredential(cmd string, p *parsed, dir string) error {
 	path := "/v1/browser-secrets/" + url.PathEscape(name)
 	for key := range p.s {
 		if key == "state" || key == "access" ||
-			cmd == "add" && (key == "account" || key == "site" || key == "principal" || key == "instance") {
+			cmd == "add" && (key == "account" || key == "site" || key == "principal" || key == "instance" || key == "submit") {
 			continue
 		}
 		return fmt.Errorf("--%s is incompatible with %s --browser", key, cmd)
@@ -115,7 +115,7 @@ func browserCredential(cmd string, p *parsed, dir string) error {
 		method = http.MethodPost
 		metadata := admin.BrowserCredential{
 			Name: name, Account: p.s["account"], Origin: p.s["site"],
-			Principal: p.s["principal"], Instance: p.s["instance"], Access: p.s["access"],
+			Principal: p.s["principal"], Instance: p.s["instance"], Access: p.s["access"], Submit: p.s["submit"],
 		}
 		if err := metadata.Validate(); err != nil {
 			return err
@@ -123,7 +123,7 @@ func browserCredential(cmd string, p *parsed, dir string) error {
 		headers = map[string]string{
 			"X-Browser-Account": metadata.Account, "X-Browser-Origin": metadata.Origin,
 			"X-Browser-Principal": metadata.Principal, "X-Browser-Instance": metadata.Instance,
-			"X-Browser-Access": metadata.Access,
+			"X-Browser-Access": metadata.Access, "X-Browser-Submit": metadata.Submit,
 		}
 		if c, b := call(dir, http.MethodGet, path, nil, nil); c != http.StatusNotFound {
 			if c == http.StatusOK {
@@ -159,16 +159,21 @@ func browserCredential(cmd string, p *parsed, dir string) error {
 	if c != http.StatusOK {
 		apiErr(c, b)
 	}
+	var m admin.BrowserCredential
+	parsed := json.Unmarshal(b, &m)
+	if cmd == "add" && p.s["submit"] == "script" && m.Submit != "script" {
+		// An older service ignores the option and stores a post-only record.
+		return errors.New("the service did not record --submit script; update it, then rm and add the reference again")
+	}
 	if p.wantJSON() {
 		fmt.Print(string(b))
 		return nil
 	}
-	var m admin.BrowserCredential
-	if err := json.Unmarshal(b, &m); err != nil {
+	if parsed != nil {
 		return errors.New("vault response unreadable")
 	}
 	message := map[string]string{"add": "Secret stored", "rotate": "Secret replaced", "rm": "Secret revoked", "list": "Secret stored", "update": "Access updated"}
-	fmt.Printf("%s: %s\nAccount: %s\nFill: %s · principal %s · instance %s · access %s\n",
-		message[cmd], m.Name, m.Account, m.Origin, m.Principal, m.Instance, m.Access)
+	fmt.Printf("%s: %s\nAccount: %s\nFill: %s · principal %s · instance %s · access %s · submit %s\n",
+		message[cmd], m.Name, m.Account, m.Origin, m.Principal, m.Instance, m.Access, m.SubmitMode())
 	return nil
 }

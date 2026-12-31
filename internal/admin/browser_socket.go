@@ -292,7 +292,7 @@ func (k *Core) browserExchange(conn net.Conn, key ed25519.PublicKey) {
 		refuse("busy")
 		return
 	}
-	if cdp.FillDocument(intent.Selector, cdp.Document{Origin: m.Origin, Loader: intent.Loader, Account: m.Account, AccountSelector: intent.AccountSelector}, value, call) != nil {
+	if cdp.FillDocument(intent.Selector, cdp.Document{Origin: m.Origin, Loader: intent.Loader, Account: m.Account, AccountSelector: intent.AccountSelector, ScriptSubmit: m.Submit == "script"}, value, call) != nil {
 		k.E.Audit.Record(audit.Event{Result: "deny", Secret: m.Name, Reason: "browser document or field refused"})
 		refuse("document_denied")
 		return
