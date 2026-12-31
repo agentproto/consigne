@@ -2,6 +2,7 @@ package admin
 
 import (
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/agentproto/consigne/internal/proxy"
@@ -33,5 +34,18 @@ func TestRelayOnlyHandler(t *testing.T) {
 	}
 	if c := do("GET", "/relay/acme~prod~key/", ""); c != 401 {
 		t.Fatalf("relay without a session must be refused by the engine (401), got %d", c)
+	}
+
+	// WebSocket / protocol upgrades are disabled on the remote relay listener: explicit 403 refusal.
+	rr := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "/relay/acme~prod~key/ws", nil)
+	req.Header.Set("Upgrade", "websocket")
+	req.Header.Set("Connection", "Upgrade")
+	h.ServeHTTP(rr, req)
+	if rr.Code != 403 {
+		t.Fatalf("WebSocket on the remote listener: %d, want 403 (%s)", rr.Code, rr.Body)
+	}
+	if !strings.Contains(rr.Body.String(), "websocket and protocol upgrades are disabled on the remote relay listener") {
+		t.Fatalf("WebSocket refusal reason = %q", rr.Body)
 	}
 }

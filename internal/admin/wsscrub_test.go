@@ -17,10 +17,9 @@ import (
 	"github.com/agentproto/consigne/internal/proxy"
 )
 
-// dialWSRelay starts an upstream, a relay secret/route pointing at it and performs the WebSocket
-// handshake through the proxy. It returns the client connection and the buffered reader positioned after
-// the 101 response.
-func dialWSRelay(t *testing.T, route, secretName, value, upURL string) (net.Conn, *bufio.Reader) {
+// dialWSRelayResp starts an upstream, a relay secret/route pointing at it and performs the WebSocket
+// handshake through the proxy, returning the raw connection, the buffered reader and the handshake response.
+func dialWSRelayResp(t *testing.T, route, secretName, value, upURL string) (net.Conn, *bufio.Reader, *http.Response) {
 	t.Helper()
 	_, port, err := net.SplitHostPort(strings.TrimPrefix(upURL, "http://"))
 	if err != nil {
@@ -47,8 +46,7 @@ func dialWSRelay(t *testing.T, route, secretName, value, upURL string) (net.Conn
 	t.Cleanup(func() { conn.Close() })
 	conn.SetDeadline(time.Now().Add(8 * time.Second))
 	key := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef"))
-	// Ask for permessage-deflate like a real browser: the relay must strip it so compression is never
-	// negotiated (a compressed frame would be opaque to the scrubber).
+	// Offer permessage-deflate like a real browser: the relay must strip it before forwarding.
 	fmt.Fprintf(conn, "GET /relay/%s/ HTTP/1.1\r\nHost: ws.example.com\r\nX-Broker-Session: %s\r\nAuthorization: Bearer %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n",
 		route, sess.ID, fake, key)
 	br := bufio.NewReader(conn)
@@ -56,6 +54,13 @@ func dialWSRelay(t *testing.T, route, secretName, value, upURL string) (net.Conn
 	if err != nil {
 		t.Fatalf("handshake: %v", err)
 	}
+	return conn, br, resp
+}
+
+// dialWSRelay performs the handshake and requires a 101 without any forwarded extension.
+func dialWSRelay(t *testing.T, route, secretName, value, upURL string) (net.Conn, *bufio.Reader) {
+	t.Helper()
+	conn, br, resp := dialWSRelayResp(t, route, secretName, value, upURL)
 	if resp.StatusCode != 101 {
 		t.Fatalf("handshake status %d, want 101", resp.StatusCode)
 	}
@@ -193,9 +198,10 @@ func TestWebSocketFragmentedFramesAreScrubbed(t *testing.T) {
 	}
 }
 
-// WebSocket extensions are stripped from the handshake in both directions: even if the upstream answers
-// with Sec-WebSocket-Extensions (permessage-deflate), the client never sees it.
-func TestWebSocketExtensionsAreNotNegotiated(t *testing.T) {
+// The client's extension offer is stripped from the upstream request, and an upstream response that still
+// negotiates an extension is refused with a 502 at a fixed reason (no upstream header value echoed).
+func TestWebSocketExtensionNegotiationRefused(t *testing.T) {
+	value := canaryValue(t)
 	seenExt := make(chan string, 1)
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		seenExt <- r.Header.Get("Sec-Websocket-Extensions")
@@ -204,19 +210,29 @@ func TestWebSocketExtensionsAreNotNegotiated(t *testing.T) {
 			return
 		}
 		defer conn.Close()
-		brw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n")
-		brw.Write(wsTextFrame("ok"))
+		// Upstream negotiates deflate anyway and smuggles the secret value in the header: neither the
+		// extension nor any header value may reach the client.
+		brw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Extensions: permessage-deflate; leak=" + value + "\r\nContent-Encoding: gzip, " + value + "\r\n\r\n")
 		brw.Flush()
 		time.Sleep(200 * time.Millisecond)
 	}))
 	defer up.Close()
-	_, br := dialWSRelay(t, "acme~prod~wsext", "acme/prod/WSEXT", canaryValue(t), up.URL)
+	_, _, resp := dialWSRelayResp(t, "acme~prod~wsext", "acme/prod/WSEXT", value, up.URL)
 	if got := <-seenExt; got != "" {
 		t.Fatalf("upstream received WebSocket extension offer %q, want it stripped", got)
 	}
-	fin, op, payload, _ := readWSFrame(t, br)
-	if !fin || op != 1 || string(payload) != "ok" {
-		t.Fatalf("frame after stripped extension: fin=%v op=%d payload=%q", fin, op, payload)
+	if resp.StatusCode != 502 {
+		t.Fatalf("upstream extension negotiation: status %d, want 502", resp.StatusCode)
+	}
+	if resp.Header.Get("Sec-Websocket-Extensions") != "" || resp.Header.Get("Content-Encoding") != "" {
+		t.Fatalf("refusal forwarded upstream headers: ext=%q enc=%q", resp.Header.Get("Sec-Websocket-Extensions"), resp.Header.Get("Content-Encoding"))
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if !strings.Contains(string(body), "websocket extension negotiation or encoded upgrade response refused") {
+		t.Fatalf("refusal body = %q, want the fixed reason", body)
+	}
+	if strings.Contains(string(body), value) {
+		t.Fatalf("502 echoed the upstream header value (the secret): %q", body)
 	}
 }
 

@@ -263,3 +263,168 @@ func TestSSEEventSizeIsCapped(t *testing.T) {
 		t.Fatalf("relay relayed the whole oversized event (%d bytes); it must abort after maxSSEEvent", len(body))
 	}
 }
+
+// An event larger than maxSSEEvent whose terminating blank line arrives in the same read as the crossing
+// must still be refused: the size check runs BEFORE any emission.
+func TestSSEEventOverLimitWithSeparatorRefused(t *testing.T) {
+	value := canaryValue(t)
+	const maxEvent = 8 << 20
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(200)
+		w.Write(bytes.Repeat([]byte("a"), maxEvent)) // event bytes + separator = maxEvent+2 > maxSSEEvent
+		w.Write([]byte("\n\n"))
+	}))
+	defer up.Close()
+	_, port, err := net.SplitHostPort(strings.TrimPrefix(up.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	authority := "ssesep.example.com:" + port
+
+	k := newCore(t)
+	k.Listen = "127.0.0.1:1"
+	k.E.PlainUpstream = true
+	if _, err := k.AddOpts("acme/prod/SSESEP", []byte(value), ruleFor(authority), AddOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	fake := fakeOf(t, k, "acme/prod/SSESEP")
+	k.E.SetRoutes(nil, map[string]string{"ssesep.example.com": "127.0.0.1"})
+	k.E.SetRoutesOnly(map[string]engine.Route{"acme~prod~ssesep": {Scheme: "http", Authority: authority}})
+	ts := httptest.NewServer(&proxy.Handler{E: k.E})
+	defer ts.Close()
+	sess := k.E.NewSession("t", time.Hour)
+
+	r, _ := http.NewRequest("GET", ts.URL+"/relay/acme~prod~ssesep/sse", nil)
+	r.Header.Set("X-Broker-Session", sess.ID)
+	r.Header.Set("Authorization", "Bearer "+fake)
+	resp, err := http.DefaultTransport.RoundTrip(r)
+	if err != nil {
+		return // aborted before headers: fail-closed
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	if len(body) >= maxEvent {
+		t.Fatalf("relay emitted an oversized event (%d bytes) whose separator was in the crossing read", len(body))
+	}
+}
+
+// A complete event terminated by a lone CR at the end of a read is emitted immediately (no wait for the
+// next byte or EOF), and a CRLF split across two reads yields exactly one event (no duplicate).
+func TestSSECRLatencyAndSplitCRLF(t *testing.T) {
+	value := canaryValue(t)
+	release := make(chan struct{})
+	const ev1 = "data: cr-event\r\r" // lone CR line ending + lone CR blank line
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(200)
+		w.Write([]byte(ev1))
+		w.(http.Flusher).Flush()
+		<-release // stay open: ev1 must already be out
+	}))
+	defer up.Close()
+	_, port, err := net.SplitHostPort(strings.TrimPrefix(up.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	authority := "ssecr.example.com:" + port
+
+	k := newCore(t)
+	k.Listen = "127.0.0.1:1"
+	k.E.PlainUpstream = true
+	if _, err := k.AddOpts("acme/prod/SSECR", []byte(value), ruleFor(authority), AddOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	fake := fakeOf(t, k, "acme/prod/SSECR")
+	k.E.SetRoutes(nil, map[string]string{"ssecr.example.com": "127.0.0.1"})
+	k.E.SetRoutesOnly(map[string]engine.Route{"acme~prod~ssecr": {Scheme: "http", Authority: authority}})
+	ts := httptest.NewServer(&proxy.Handler{E: k.E})
+	defer ts.Close()
+	sess := k.E.NewSession("t", time.Hour)
+
+	r, _ := http.NewRequest("GET", ts.URL+"/relay/acme~prod~ssecr/sse", nil)
+	r.Header.Set("X-Broker-Session", sess.ID)
+	r.Header.Set("Authorization", "Bearer "+fake)
+	resp, err := http.DefaultTransport.RoundTrip(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	got := make(chan string, 1)
+	go func() {
+		buf := make([]byte, len(ev1))
+		_, _ = io.ReadFull(resp.Body, buf)
+		got <- string(buf)
+	}()
+	select {
+	case ev := <-got:
+		if ev != ev1 {
+			t.Fatalf("CR-terminated event = %q, want %q", ev, ev1)
+		}
+	case <-time.After(3 * time.Second):
+		close(release)
+		t.Fatal("CR-terminated SSE event was held back waiting for the next byte")
+	}
+	close(release)
+
+	// CRLF split across two upstream writes: "data: split\r" then "\n\r\n", then a second event.
+	rel2 := make(chan struct{})
+	up2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(200)
+		w.Write([]byte("data: split\r"))
+		w.(http.Flusher).Flush()
+		time.Sleep(100 * time.Millisecond)
+		w.Write([]byte("\n\r\n"))
+		w.(http.Flusher).Flush()
+		time.Sleep(100 * time.Millisecond)
+		w.Write([]byte("data: second\n\n"))
+		w.(http.Flusher).Flush()
+		<-rel2
+	}))
+	defer up2.Close()
+	_, port2, err := net.SplitHostPort(strings.TrimPrefix(up2.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	authority2 := "ssecrlf.example.com:" + port2
+	k2 := newCore(t)
+	k2.Listen = "127.0.0.1:1"
+	k2.E.PlainUpstream = true
+	if _, err := k2.AddOpts("acme/prod/SSECRLF", []byte(value), ruleFor(authority2), AddOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	fake2 := fakeOf(t, k2, "acme/prod/SSECRLF")
+	k2.E.SetRoutes(nil, map[string]string{"ssecrlf.example.com": "127.0.0.1"})
+	k2.E.SetRoutesOnly(map[string]engine.Route{"acme~prod~ssecrlf": {Scheme: "http", Authority: authority2}})
+	ts2 := httptest.NewServer(&proxy.Handler{E: k2.E})
+	defer ts2.Close()
+	sess2 := k2.E.NewSession("t", time.Hour)
+
+	r2, _ := http.NewRequest("GET", ts2.URL+"/relay/acme~prod~ssecrlf/sse", nil)
+	r2.Header.Set("X-Broker-Session", sess2.ID)
+	r2.Header.Set("Authorization", "Bearer "+fake2)
+	resp2, err := http.DefaultTransport.RoundTrip(r2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp2.Body.Close()
+	deadline := time.Now().Add(4 * time.Second)
+	got2 := make(chan string, 1)
+	go func() {
+		want := "data: split\r\n\r\ndata: second\n\n"
+		buf := make([]byte, len(want))
+		_, _ = io.ReadFull(resp2.Body, buf)
+		got2 <- string(buf)
+	}()
+	select {
+	case ev := <-got2:
+		if want := "data: split\r\n\r\ndata: second\n\n"; ev != want {
+			t.Fatalf("split CRLF stream = %q, want %q (no duplicated event)", ev, want)
+		}
+	case <-time.After(time.Until(deadline)):
+		close(rel2)
+		t.Fatal("split CRLF events not emitted as expected")
+	}
+	close(rel2)
+}

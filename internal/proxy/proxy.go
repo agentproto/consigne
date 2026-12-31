@@ -178,6 +178,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		refuse(w, 404, "this listener only serves /relay/<route>/…")
 		return
 	}
+	// The remote listener is HTTP only: no WebSocket/upgrade, so no extension negotiation can make a
+	// payload opaque to the scrubber. SSE streams remain available.
+	if h.RelayOnly && (r.Header.Get("Upgrade") != "" || strings.Contains(strings.ToLower(r.Header.Get("Connection")), "upgrade")) {
+		refuse(w, 403, "websocket and protocol upgrades are disabled on the remote relay listener")
+		return
+	}
 	if h.Test != nil && !r.URL.IsAbs() && strings.HasPrefix(r.URL.Path, "/_test/") && h.Test(w, r) {
 		return
 	}
@@ -417,6 +423,7 @@ func (h *Handler) relaySSE(w http.ResponseWriter, resp *http.Response, rc *http.
 	buf := make([]byte, 32<<10)
 	var pending []byte
 	i, lineStart := 0, 0
+	skipLF := false // a CR ended the previous read: a following LF belongs to the same CRLF
 	emit := func(ev []byte) bool {
 		if len(ev) == 0 {
 			return true
@@ -431,6 +438,17 @@ func (h *Handler) relaySSE(w http.ResponseWriter, resp *http.Response, rc *http.
 		n, err := resp.Body.Read(buf)
 		if n > 0 {
 			pending = append(pending, buf[:n]...)
+			if skipLF {
+				skipLF = false
+				if i < len(pending) && pending[i] == '\n' {
+					if i == 0 { // CR already ended/emitted the previous event: drop the LF half of CRLF
+						pending = pending[1:]
+					} else {
+						i++
+						lineStart++
+					}
+				}
+			}
 			for i < len(pending) {
 				b := pending[i]
 				if b != '\r' && b != '\n' {
@@ -439,15 +457,19 @@ func (h *Handler) relaySSE(w http.ResponseWriter, resp *http.Response, rc *http.
 				}
 				nl := 1
 				if b == '\r' {
-					if i+1 == len(pending) {
-						break // CR at the chunk end: may be the first half of CRLF, wait for the next read
-					}
-					if pending[i+1] == '\n' {
+					if i+1 < len(pending) && pending[i+1] == '\n' {
 						nl = 2
+					} else if i+1 == len(pending) {
+						// A lone CR at the end of this read ends the line now (no waiting for the next
+						// byte); if a LF arrives next, skipLF swallows it as the second half of CRLF.
+						skipLF = true
 					}
 				}
 				next := i + nl
 				if i == lineStart { // empty line: the event ending here is complete
+					if next > maxSSEEvent {
+						panic(http.ErrAbortHandler) // event too large even if its separator is already here
+					}
 					if !emit(pending[:next]) {
 						return
 					}
@@ -459,7 +481,7 @@ func (h *Handler) relaySSE(w http.ResponseWriter, resp *http.Response, rc *http.
 				i = next
 			}
 			if len(pending) > maxSSEEvent {
-				panic(http.ErrAbortHandler) // single event too large: fail closed
+				panic(http.ErrAbortHandler) // single event too large (no separator yet): fail closed
 			}
 		}
 		if err == io.EOF {
@@ -473,6 +495,12 @@ func (h *Handler) relaySSE(w http.ResponseWriter, resp *http.Response, rc *http.
 }
 
 func (h *Handler) upgrade(w http.ResponseWriter, resp *http.Response) {
+	// Any negotiated extension (permessage-deflate, …) would make the payload opaque to the scrubber, and
+	// an encoded 101 response is not something we relay: refuse with a FIXED reason (no upstream value echoed).
+	if resp.Header.Get("Sec-WebSocket-Extensions") != "" || hasNonIdentityEncoding(resp.Header) {
+		refuse(w, 502, "websocket extension negotiation or encoded upgrade response refused")
+		return
+	}
 	rwc, ok := resp.Body.(io.ReadWriteCloser)
 	hj, ok2 := w.(http.Hijacker)
 	if !ok || !ok2 {
@@ -488,9 +516,7 @@ func (h *Handler) upgrade(w http.ResponseWriter, resp *http.Response) {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "HTTP/1.1 101 Switching Protocols\r\n")
 	for k, vs := range resp.Header {
-		// No extension negotiation (permessage-deflate would make the payload opaque to the scrubber):
-		// never forward Sec-WebSocket-Extensions, even if the upstream advertises one.
-		if strings.EqualFold(k, "Sec-WebSocket-Extensions") {
+		if strings.EqualFold(k, "Sec-WebSocket-Extensions") || strings.EqualFold(k, "Content-Encoding") {
 			continue
 		}
 		for _, v := range vs {
