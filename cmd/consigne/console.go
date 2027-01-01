@@ -16,7 +16,7 @@ import (
 
 func consoleCmd(args []string) {
 	if len(args) == 0 {
-		die(errors.New("console: subcommand required (list|log|status|spaces)"))
+		die(errors.New("console: subcommand required (list|log|status|spaces|browsers)"))
 	}
 	sub := args[0]
 	rest := args[1:]
@@ -29,9 +29,9 @@ func consoleCmd(args []string) {
 		die(errors.New("console socket required (--console-sock or CONSIGNE_CONSOLE_SOCK)"))
 	}
 	switch sub {
-	case "list", "status", "log", "spaces":
+	case "list", "status", "log", "spaces", "browsers":
 	default:
-		die(fmt.Errorf("console: unknown subcommand %q (list|log|status|spaces)", sub))
+		die(fmt.Errorf("console: unknown subcommand %q (list|log|status|spaces|browsers)", sub))
 	}
 	path := ""
 	switch sub {
@@ -42,6 +42,8 @@ func consoleCmd(args []string) {
 		}
 	case "spaces":
 		path = "/v1/console/spaces"
+	case "browsers":
+		path = "/v1/console/browser-secrets"
 	case "status":
 		path = "/v1/console/status"
 	case "log":
@@ -121,6 +123,30 @@ func consoleCmd(args []string) {
 			}
 			if lu, _ := it["last_used"].(string); lu != "" {
 				fmt.Printf("  last use=%s", lu)
+			}
+			fmt.Println()
+		}
+	case "browsers":
+		var items []struct {
+			Name     string `json:"name"`
+			Account  string `json:"account"`
+			Origin   string `json:"origin"`
+			Access   string `json:"access"`
+			Submit   string `json:"submit"`
+			LastUsed string `json:"last_used"`
+		}
+		if json.Unmarshal(b, &items) != nil {
+			fmt.Println(string(b))
+			return
+		}
+		if len(items) == 0 {
+			fmt.Println("no browser enrollment")
+			return
+		}
+		for _, it := range items {
+			fmt.Printf("- %s  account=%s  %s  access=%s  submit=%s", it.Name, it.Account, it.Origin, it.Access, it.Submit)
+			if it.LastUsed != "" {
+				fmt.Printf("  last use=%s", it.LastUsed)
 			}
 			fmt.Println()
 		}

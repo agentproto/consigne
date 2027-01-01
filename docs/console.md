@@ -33,8 +33,9 @@ Available routes (allowlist):
 - `GET /v1/console/requests?status=pending|approved|denied|all`: access requests (id, kind, space, secret name, requester `uid=N`, reason, created, requested `ttl`, status). Default `pending`.
 - `GET /v1/console/grants`: active grants (id, space, label, `peer_uid`, created, expires, via).
 - `GET /v1/console/space?space=acme/prod`: policy, secret count, active grants and pending requests of the space.
+- `GET /v1/console/browser-secrets`: browser enrollments, metadata only (`name`, `account`, `origin`, `principal`, `instance`, `access` = effective policy, `submit` = the form submission the enrollment accepts, `last_used`, `last_attempt`). No value, no revision, no selector. The equivalent CLI is `consigne console browsers`.
 
-While the vault is locked, secrets, spaces, grants and space answer `423` with `{"error":"vault is locked","code":"vault_locked"}`.
+While the vault is locked, secrets, spaces, grants, space and browser-secrets answer `423` with `{"error":"vault is locked","code":"vault_locked"}`.
 
 Accepted reads are logged one line each, except `/v1/console/status` (polled by UIs): per peer (UID and PID), the first read in a minute is logged and the rest are counted in a summary line written when the minute ends or the daemon shuts down. Refusals are logged individually.
 
@@ -46,6 +47,7 @@ Any other route is refused with `404` and logged. Accepted calls are logged with
 consigne console status --console-sock /var/db/consigne.console/console.sock
 consigne console list --console-sock /var/db/consigne.console/console.sock --json
 consigne console spaces --console-sock /var/db/consigne.console/console.sock --json
+consigne console browsers --console-sock /var/db/consigne.console/console.sock
 consigne console list --space acme/prod --console-sock /var/db/consigne.console/console.sock
 consigne console log --space acme/prod --console-sock /var/db/consigne.console/console.sock --n 20
 consigne console log --console-sock /var/db/consigne.console/console.sock --secret svc/prod --n 20 --json

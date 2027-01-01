@@ -133,7 +133,7 @@ MCP agents and access requests
 
 Status
   status | unlock | lock | log [-n N] | verify-log     --system targets the macOS service; --json for machine output (automatic when the output is not a terminal)
-  console list|log|status|spaces [--space S] --console-sock PATH [--json]   read-only through the console socket (CONSIGNE_CONSOLE_SOCK accepted)
+  console list|log|status|spaces|browsers [--space S] --console-sock PATH [--json]   read-only through the console socket (CONSIGNE_CONSOLE_SOCK accepted)
 
 Sealing (interoperable with @agentproto/secrets, no daemon)
   seal-keygen                  new X25519 key pair (JSON)

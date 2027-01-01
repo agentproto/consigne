@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -211,6 +212,30 @@ func (k *Core) changeBrowser(name string, metadata *BrowserCredential, value []b
 	}
 	k.E.Audit.Record(audit.Event{Result: "admin", Secret: name, Reason: reason})
 	return *metadata, nil
+}
+
+// ListBrowser: metadata of the browser enrollments, sorted by name and without
+// any value. A record that does not decode is left out rather than reported
+// half-read.
+func (k *Core) ListBrowser() []BrowserCredential {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.c == nil {
+		return nil
+	}
+	var out []BrowserCredential
+	for key, record := range k.c.Values {
+		if !strings.HasPrefix(key, browserKeyPrefix) {
+			continue
+		}
+		m, _, err := decodeBrowser(record.Bytes())
+		if err != nil {
+			continue
+		}
+		out = append(out, m)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
 }
 
 func (k *Core) registerBrowserAdmin(mux *http.ServeMux) {
