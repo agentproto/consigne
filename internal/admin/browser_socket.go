@@ -66,12 +66,143 @@ func browserNonce() string {
 	return base64.RawURLEncoding.EncodeToString(b)
 }
 
-// Bounds on the refusal lines a refused peer can write: the socket is 0666, so
-// the connection gate is the only control before the peer is known.
-const (
-	browserDenyWindow   = 10 * time.Second
-	browserDenyMaxPeers = 256
-)
+// Bounds on the refusal lines a peer can write before it proves anything: the
+// socket is 0666, so a local user reaches the exchange with no credential at
+// all, and a silent connection must not be worth a line of its own.
+//
+// browserDenyWindow is a variable so tests can shorten it.
+var browserDenyWindow = 10 * time.Second
+
+const browserDenyMaxKeys = 256
+
+// browserDenials coalesces the refusals a client can repeat at will: a
+// connection from an account the socket does not serve, and an attestation
+// that is missing or invalid. One line per window per reason and peer UID,
+// carrying the number of refusals dropped since the last line; the balance of
+// a window is written when the window closes (timer) and when the socket is
+// shut down (flush), so a burst is never silent. Refusals after a valid intent
+// do not come through here: they are written one by one.
+type browserDenials struct {
+	core    *Core
+	mu      sync.Mutex
+	window  time.Duration
+	maxKeys int
+	entries map[string]*browserDenial
+}
+
+type browserDenial struct {
+	reason, peer string
+	last         time.Time
+	kept         int
+	timer        *time.Timer
+}
+
+func newBrowserDenials(k *Core, window time.Duration) *browserDenials {
+	return &browserDenials{core: k, window: window, maxKeys: browserDenyMaxKeys, entries: map[string]*browserDenial{}}
+}
+
+// note writes the line for this refusal unless one was already written for the
+// same reason and peer in the current window, in which case the refusal is
+// counted and reported by flushKey.
+func (d *browserDenials) note(reason string, uid int, peer string, now time.Time) {
+	if d == nil {
+		return
+	}
+	id := reason + "|" + strconv.Itoa(uid)
+	d.mu.Lock()
+	e, known := d.entries[id]
+	if !known {
+		if len(d.entries) >= d.maxKeys {
+			for k, v := range d.entries {
+				if v.kept == 0 && now.Sub(v.last) >= d.window {
+					delete(d.entries, k)
+				}
+			}
+			if len(d.entries) >= d.maxKeys {
+				// Table full of active peers: log rather than drop.
+				d.mu.Unlock()
+				d.write(reason, peer, 0)
+				return
+			}
+		}
+		d.entries[id] = &browserDenial{reason: reason, peer: peer, last: now}
+		d.mu.Unlock()
+		d.write(reason, peer, 0)
+		return
+	}
+	if elapsed := now.Sub(e.last); elapsed < d.window {
+		e.kept++
+		e.peer = peer
+		if e.timer == nil {
+			e.timer = time.AfterFunc(d.window-elapsed, func() { d.flushKey(id) })
+		}
+		d.mu.Unlock()
+		return
+	}
+	// Window over: this line opens the next one; the timer still reports the
+	// refusals it counted.
+	e.last, e.peer = now, peer
+	d.mu.Unlock()
+	d.write(reason, peer, 0)
+}
+
+// write is the single audit line for a refusal: the reason, the peer, and the
+// number of refusals dropped since the last line for the same reason.
+func (d *browserDenials) write(reason, peer string, suppressed int) {
+	if suppressed > 0 {
+		reason += " (" + strconv.Itoa(suppressed) + " similar refusals suppressed)"
+	}
+	d.core.E.Audit.Record(audit.Event{Result: "browser-denied", Reason: reason, Peer: peer})
+}
+
+// flushKey writes the balance of one window and starts a new one.
+func (d *browserDenials) flushKey(id string) {
+	d.mu.Lock()
+	e := d.entries[id]
+	if e == nil {
+		d.mu.Unlock()
+		return
+	}
+	kept, reason, peer := e.kept, e.reason, e.peer
+	e.kept, e.timer = 0, nil
+	d.mu.Unlock()
+	if kept > 0 {
+		d.write(reason, peer, kept)
+	}
+}
+
+// flush writes every pending balance (socket shutdown).
+func (d *browserDenials) flush() {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	ids := make([]string, 0, len(d.entries))
+	for id, e := range d.entries {
+		if e.timer != nil {
+			e.timer.Stop()
+		}
+		ids = append(ids, id)
+	}
+	d.mu.Unlock()
+	for _, id := range ids {
+		d.flushKey(id)
+	}
+}
+
+// browserFlushListener writes the pending refusal balances when the browser
+// socket is closed.
+type browserFlushListener struct {
+	net.Listener
+	denials *browserDenials
+	once    sync.Once
+}
+
+func (f *browserFlushListener) Close() error {
+	err := f.Listener.Close()
+	f.once.Do(f.denials.flush)
+	return err
+}
 
 // peerAccounts caches UID -> account name, so a repeated decision does not pay
 // for a directory lookup. Bounded: the UIDs of a machine are a small set, and
@@ -173,7 +304,7 @@ func (k *Core) ServeBrowserSocket(path string, key ed25519.PublicKey, uid int) (
 		return nil, err
 	}
 	limited := &limitListener{Listener: l, sem: make(chan struct{}, 16)}
-	denials := newDenialLimiter(browserDenyWindow, browserDenyMaxPeers)
+	denials := newBrowserDenials(k, browserDenyWindow)
 	go func() {
 		for {
 			c, err := limited.Accept()
@@ -185,29 +316,21 @@ func (k *Core) ServeBrowserSocket(path string, key ed25519.PublicKey, uid int) (
 				uidOfPeer, pid, ok := peerCred(c.(*limitConn).Conn)
 				peer := Peer{UID: uidOfPeer, PID: pid, OK: ok}
 				if ok && uidOfPeer == uid {
-					k.browserExchange(c, key, peer)
+					k.browserExchange(c, key, peer, denials)
 					return
 				}
-				// One line per refused connection, coalesced per peer UID: a
-				// local user must not be able to flood the audit log.
-				who := uidOfPeer
+				// One line per refused peer, coalesced per UID: a local user
+				// must not be able to flood the audit log.
+				reason := "peer uid refused"
 				if !ok {
-					who = -1
+					reason = "peer uid unreadable"
+					uidOfPeer = -1
 				}
-				if log, suppressed := denials.allow(who, time.Now()); log {
-					reason := "peer uid refused"
-					if !ok {
-						reason = "peer uid unreadable"
-					}
-					if suppressed > 0 {
-						reason += " (" + strconv.Itoa(suppressed) + " similar refusals suppressed)"
-					}
-					k.E.Audit.Record(audit.Event{Result: "browser-denied", Reason: reason, Peer: browserPeerString(peer)})
-				}
+				denials.note(reason, uidOfPeer, browserPeerString(peer), time.Now())
 			}()
 		}
 	}()
-	return l, nil
+	return &browserFlushListener{Listener: l, denials: denials}, nil
 }
 
 // Walk a canonical path without following any component symlinks. Each
@@ -262,7 +385,10 @@ func openBrowserSocketDirectory(path string) (*os.File, error) {
 	return nil, errors.New("browser socket directory missing")
 }
 
-func (k *Core) browserExchange(conn net.Conn, key ed25519.PublicKey, peer Peer) {
+func (k *Core) browserExchange(conn net.Conn, key ed25519.PublicKey, peer Peer, denials *browserDenials) {
+	if denials == nil {
+		denials = newBrowserDenials(k, browserDenyWindow)
+	}
 	deadline := time.Now().Add(browserTimeout)
 	if conn.SetDeadline(deadline) != nil {
 		return
@@ -295,13 +421,19 @@ func (k *Core) browserExchange(conn net.Conn, key ed25519.PublicKey, peer Peer) 
 		journal("browser-denied", reason)
 		_ = write(browserWire{Error: code})
 	}
+	// Before a valid intent, a client can make the daemon write a line at will:
+	// those refusals are coalesced per reason and peer UID.
+	refuseEarly := func(code string) {
+		denials.note(code, peer.UID, attested, time.Now())
+		_ = write(browserWire{Error: code})
+	}
 	challenge := browserNonce()
 	if write(browserWire{Challenge: challenge}) != nil {
 		return
 	}
 	msg, err := read()
 	if err != nil || !json.Valid(msg.Payload) || !ed25519.Verify(key, msg.Payload, msg.Signature) {
-		refuse("attestation_missing")
+		refuseEarly("attestation_missing")
 		return
 	}
 	var intent browserIntent
@@ -309,7 +441,7 @@ func (k *Core) browserExchange(conn net.Conn, key ed25519.PublicKey, peer Peer) 
 		intent.ExpiresAt <= time.Now().UnixMilli() || intent.ExpiresAt > deadline.UnixMilli() ||
 		(intent.Operation != "browser_policy" && (intent.Target == "" || intent.Loader == "" || intent.Selector == "")) ||
 		len(intent.Target) > 128 || len(intent.Loader) > 128 || len(intent.Selector) > 512 {
-		refuse("attestation_invalid")
+		refuseEarly("attestation_invalid")
 		return
 	}
 	operation = intent.Operation

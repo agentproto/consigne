@@ -3,6 +3,7 @@ package admin
 import (
 	"crypto/ed25519"
 	"encoding/json"
+	"io"
 	"net"
 	"os"
 	"os/user"
@@ -33,7 +34,7 @@ func TestBrowserSignedIntent(t *testing.T) {
 		server, client := net.Pipe()
 		defer client.Close()
 		client.SetDeadline(time.Now().Add(time.Second))
-		go func() { defer server.Close(); k.browserExchange(server, pub, Peer{}) }()
+		go func() { defer server.Close(); k.browserExchange(server, pub, Peer{}, nil) }()
 		dec, enc := json.NewDecoder(client), json.NewEncoder(client)
 		receive := func() browserWire {
 			t.Helper()
@@ -331,4 +332,116 @@ func shortSocketDir(t *testing.T) string {
 	}
 	t.Cleanup(func() { os.RemoveAll(dir) })
 	return dir
+}
+
+// waitForAudit polls the audit file until it holds at least n lines of one result.
+func waitForAudit(t *testing.T, k *Core, result string, n int) []map[string]any {
+	t.Helper()
+	for end := time.Now().Add(3 * time.Second); time.Now().Before(end); {
+		if lines := linesWithResult(auditLines(t, k), result); len(lines) >= n {
+			return lines
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("no %d line(s) with result %q in the audit log", n, result)
+	return nil
+}
+
+// A burst of refusals from one peer is one line, and the balance of the window
+// is written when the window closes and when the socket shuts down.
+func TestBrowserDenialsCoalesce(t *testing.T) {
+	k := newCore(t)
+	d := newBrowserDenials(k, 40*time.Millisecond)
+	const peer = "uid=450 user=svc pid=1"
+	for i := 0; i < 100; i++ {
+		d.note("attestation_missing", 450, peer, time.Now())
+	}
+	if lines := linesWithResult(auditLines(t, k), "browser-denied"); len(lines) != 1 {
+		t.Fatalf("lines = %d, want the burst coalesced into one", len(lines))
+	}
+	// End of the window: the 99 refusals it counted are reported, not lost.
+	lines := waitForAudit(t, k, "browser-denied", 2)
+	if len(lines) != 2 || lines[1]["reason"] != "attestation_missing (99 similar refusals suppressed)" || lines[1]["peer"] != peer {
+		t.Fatalf("summary = %v", lines)
+	}
+	// Shutdown: the balance of the open window is reported too.
+	other := newCore(t)
+	long := newBrowserDenials(other, time.Hour)
+	long.note("attestation_invalid", 450, peer, time.Now())
+	long.note("attestation_invalid", 450, peer, time.Now())
+	if lines := linesWithResult(auditLines(t, other), "browser-denied"); len(lines) != 1 {
+		t.Fatalf("lines = %d, want one", len(lines))
+	}
+	long.flush()
+	if lines := linesWithResult(auditLines(t, other), "browser-denied"); len(lines) != 2 ||
+		lines[1]["reason"] != "attestation_invalid (1 similar refusals suppressed)" {
+		t.Fatalf("flush = %v", lines)
+	}
+	// A refused connection of another code is its own window.
+	if lines := linesWithResult(auditLines(t, other), "browser-denied"); len(lines) != 2 {
+		t.Fatalf("lines = %d, want 2", len(lines))
+	}
+	long.flush()
+	if lines := linesWithResult(auditLines(t, other), "browser-denied"); len(lines) != 2 {
+		t.Fatalf("a flushed window must not write twice: %v", lines)
+	}
+}
+
+// A connection that says nothing costs one line for the whole burst, and the
+// balance is written when the socket is closed.
+func TestBrowserQuietConnectionsAreCoalesced(t *testing.T) {
+	k := newCore(t)
+	pub, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sock := filepath.Join(shortSocketDir(t), "browser.sock")
+	ln, err := k.ServeBrowserSocket(sock, pub, os.Getuid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	quiet := func() {
+		t.Helper()
+		conn, err := net.Dial("unix", sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		conn.SetDeadline(time.Now().Add(2 * time.Second))
+		// Say nothing and close the sending side: the daemon reads an end of
+		// file where an attestation should be.
+		if err := conn.(*net.UnixConn).CloseWrite(); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, conn)
+	}
+	for i := 0; i < 100; i++ {
+		quiet()
+	}
+	lines := waitForAudit(t, k, "browser-denied", 1)
+	time.Sleep(100 * time.Millisecond)
+	lines = linesWithResult(auditLines(t, k), "browser-denied")
+	if len(lines) != 1 || lines[0]["reason"] != "attestation_missing" {
+		t.Fatalf("lines = %v, want one attestation_missing for the burst", lines)
+	}
+	// Closing the socket reports the balance of the window.
+	flusher, ok := ln.(*browserFlushListener)
+	if !ok {
+		t.Fatal("the socket does not flush its pending refusal lines on close")
+	}
+	flusher.denials.note("attestation_invalid", os.Getuid(), "uid=x", time.Now())
+	if err := ln.Close(); err != nil {
+		t.Fatal(err)
+	}
+	lines = waitForAudit(t, k, "browser-denied", 3)
+	summary := false
+	for _, line := range lines {
+		if reason, _ := line["reason"].(string); strings.HasPrefix(reason, "attestation_missing (") && strings.Contains(reason, "similar refusals suppressed") {
+			summary = true
+		}
+	}
+	if !summary {
+		t.Fatalf("lines = %v, want the balance of the burst written on close", lines)
+	}
 }
