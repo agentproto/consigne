@@ -14,7 +14,7 @@ The socket is a separate one: it has no route in common with `admin.sock` or `ag
 consigne serve --state /path/to/state \
   --browser-sock /var/db/consigne.browser/browser.sock \
   --browser-verify-key /var/db/consigne.browser/verify.pub \
-  --browser-uid 501
+  --browser-uid 450
 ```
 
 - `--browser-sock PATH`: absolute path of the Unix socket.
@@ -23,7 +23,7 @@ consigne serve --state /path/to/state \
 
 The socket is created with mode `0666` in a directory that must be owned by the service user and never group- or world-writable (`0711` or stricter), so that the allowed user can traverse it while the state directory stays `0700`. The daemon rejects a symbolic link, a replaced directory, a writable ancestor and a second daemon on the same path.
 
-The peer is read from the kernel on the accepted connection (`LOCAL_PEERCRED` on macOS, `SO_PEERCRED` on Linux), never from anything the client sends. A connection from any other UID is closed without an answer and journaled; the records are coalesced per UID (one line per 10 s, with the count of the suppressed ones) so that an unprivileged local user cannot flood the log.
+The peer is read from the kernel on the accepted connection (`LOCAL_PEERCRED` on macOS, `SO_PEERCRED` on Linux), never from anything the client sends. A connection from any other UID is closed without an answer and journaled; those lines are coalesced per reason and peer UID (see the journal below) so that an unprivileged local user cannot flood the log.
 
 ## Enrolling a password
 
@@ -78,7 +78,7 @@ Every refusal names its code: `attestation_missing`, `attestation_invalid`, `vau
 | Receipt lifetime | 1 minute, single use |
 | Outstanding receipts | 128; beyond that, `busy` |
 | Concurrent connections | 16 |
-| Lines per refused peer UID | one per 10 s, with a count of the suppressed ones |
+| Refusal lines for one peer | one per 10 s per reason and peer UID, plus a summary line carrying the count of the suppressed ones when the window closes or the socket is shut down |
 
 After the intent is verified the connection deadline is set to the intent's own `expires_at`, so a slow client cannot extend the exchange past the intent it signed.
 
@@ -93,6 +93,8 @@ One audit line per decision, and never a value, a selector, the account or the o
 | `browser-policy` | the mode and revision were read |
 | `browser-denied` | a refusal, with its code and the operation, or `peer uid refused` for a connection from another account |
 
+A refusal after a valid intent is one line each. The ones a client can produce without any credential — `peer uid refused`, `attestation_missing`, `attestation_invalid` before an intent is accepted — are coalesced per reason and peer UID: the first of a window is written, the rest are counted, and the count is written when the window closes (timer) or when the socket shuts down, so a quiet or wrongly-signed burst is summarized rather than repeated.
+
 Each line carries `peer` as `uid=N user=NAME pid=N`: the UID the kernel reported, and the account name the local system resolves for it (bounded to the characters an account name may hold). The reference name appears only once it satisfies the name rules, and then as the stored name. The console reads these lines for `last_used` (successful fills) and `last_attempt` (any event), exactly as it does for secrets.
 
 ## Reading the metadata from the console
@@ -105,7 +107,7 @@ Each line carries `peer` as `uid=N user=NAME pid=N`: the UID the kernel reported
 - **Whoever holds the private key can ask for the value to be written.** The daemon authenticates the *client process* by UID and the *intent* by signature; it cannot tell what the client does with the page afterwards. Keep the private key out of the account that runs agents, and give `--browser-uid` the service that really needs it.
 - **The value crosses the daemon and the socket to the browser process.** The vault copy never reaches the Go heap and is wiped on lock, but the write goes out as a DevTools call argument, and the browser keeps it in its own memory. The memory limits of `docs/LIMITS.md` apply.
 - **`--submit script` widens what the page may do with the form** (method switched to POST before the fill, `dialog` refused). A script of the allowed page can still read the fields or set the method back; scripts of the authorized origin are trusted for it.
-- **Refusals reveal the reference, not the value.** A caller that reached the socket learns whether a name exists and which access mode it carries (`scope_denied` versus `approval_required`), which is what the console shows anyway.
-- **The account and the origin are metadata, not secrets.** They are journaled and listed by the console; do not put anything else in `--account`.
+- **Refusals say nothing about the value, and little about the rest.** `scope_denied` covers an unknown reference and a reference whose principal, instance or origin does not match the intent, so a wrong name and a wrong binding look the same. Only a caller that already holds the exact metadata of an enrollment — reference, principal, instance, origin — learns whether it needs a decision (`approval_required`) or is closed (`scope_denied`). The console shows that same metadata to the console UID.
+- **The account and the origin are metadata, not secrets.** They never reach the journal — no line carries them — but the console lists both, to the console UID; do not put anything else in `--account`.
 - **One enrollment, one origin, one account.** A redirect, a subdomain or a second port is another origin, and needs its own record.
 - **The audit log is written under the daemon's UID** and kept where that UID writes; a locked vault still journals refusals (`vault_locked`), and so does a connection from a refused UID.
