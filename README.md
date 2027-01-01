@@ -132,9 +132,10 @@ Isolated installation: the daemon runs under a dedicated user, the state is 0700
   - `/v1/console/requests[?status=pending|approved|denied|all]` (default `pending`): `id`, `kind`, `space`, `secret` (name, secret requests), `requester` (attested `uid=N` when known), `reason`, `created`, `ttl` (requested grant lifetime), `status`, and for decided ones `decided` and `cooldown_until` (a denied space request blocks the same requester for that space until then). A pending request is the same record the agent lane dedupes and caps per UID. Requests do not expire, so there is no expiry field.
   - `/v1/console/grants`: active grants (`id`, `space`, `label`, `peer_uid` or null, `created`, `expires`, `via`).
   - `/v1/console/space?space=acme/prod`: policy, secret count, active grants and pending requests of one space.
-- While the vault is locked, `secrets`, `spaces`, `grants` and `space` answer `423` with `{"code":"vault_locked"}`, not an empty list.
+  - `/v1/console/browser-secrets`: browser enrollments, metadata only (`name`, `account`, `origin`, `principal`, `instance`, effective `access`, `submit`, `last_used`, `last_attempt`); no value, no revision, no selector.
+- While the vault is locked, `secrets`, `spaces`, `grants`, `space` and `browser-secrets` answer `423` with `{"code":"vault_locked"}`, not an empty list.
 - Audit: accepted reads are coalesced only for `/v1/console/status` (the route a UI polls): the first read logs, later reads in the minute are counted and a summary line with the skipped count is written when the window closes or the daemon shuts down. Every other route logs each read; refusals are never coalesced this way.
 - The peer is identified (UID/PID); another UID or a route outside the list is refused and logged.
-- CLI: `consigne console list|log|status --console-sock PATH --json` (or `CONSIGNE_CONSOLE_SOCK`). No option accepts a secret value.
+- CLI: `consigne console list|log|status|spaces|browsers --console-sock PATH --json` (or `CONSIGNE_CONSOLE_SOCK`). No option accepts a secret value.
 - Details: `docs/console.md`.
 - **Vault format v2, recovery key and backups**: `docs/vault-format.md` (`migrate-v2`, `passphrase change`, `recovery-key create`, `backup`, `restore`, `serve --backup-dir`).
