@@ -10,8 +10,11 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/user"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -63,6 +66,66 @@ func browserNonce() string {
 	return base64.RawURLEncoding.EncodeToString(b)
 }
 
+// Bounds on the refusal lines a refused peer can write: the socket is 0666, so
+// the connection gate is the only control before the peer is known.
+const (
+	browserDenyWindow   = 10 * time.Second
+	browserDenyMaxPeers = 256
+)
+
+// peerAccounts caches UID -> account name, so a repeated decision does not pay
+// for a directory lookup. Bounded: the UIDs of a machine are a small set, and
+// the cache stops growing at maxPeerAccounts.
+var peerAccounts = struct {
+	sync.Mutex
+	names map[int]string
+}{names: map[int]string{}}
+
+const maxPeerAccounts = 1024
+
+// peerAccount returns the account name the local system resolves for a UID,
+// bounded to the characters an account name may hold and to 64 characters.
+// Empty when the name is unknown or holds something else.
+func peerAccount(uid int) string {
+	if uid < 0 {
+		return ""
+	}
+	peerAccounts.Lock()
+	name, known := peerAccounts.names[uid]
+	peerAccounts.Unlock()
+	if known {
+		return name
+	}
+	name = ""
+	if u, err := user.LookupId(strconv.Itoa(uid)); err == nil {
+		n := strings.TrimSpace(u.Username)
+		if n != "" && len(n) <= 64 && strings.IndexFunc(n, func(r rune) bool {
+			return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-' || r == '.')
+		}) < 0 {
+			name = n
+		}
+	}
+	peerAccounts.Lock()
+	if len(peerAccounts.names) < maxPeerAccounts {
+		peerAccounts.names[uid] = name
+	}
+	peerAccounts.Unlock()
+	return name
+}
+
+// browserPeerString names the peer the kernel attested on the socket, for one
+// audit line: UID and account name, plus the PID when it is known.
+func browserPeerString(p Peer) string {
+	if !p.OK {
+		return "uid=? user=? pid=?"
+	}
+	name := peerAccount(p.UID)
+	if name == "" {
+		name = "?"
+	}
+	return "uid=" + strconv.Itoa(p.UID) + " user=" + name + " pid=" + strconv.Itoa(p.PID)
+}
+
 // ServeBrowserSocket exposes only the browser operation, with one freshly
 // signed intent per connection. It shares no routes with either admin socket.
 func (k *Core) ServeBrowserSocket(path string, key ed25519.PublicKey, uid int) (net.Listener, error) {
@@ -110,6 +173,7 @@ func (k *Core) ServeBrowserSocket(path string, key ed25519.PublicKey, uid int) (
 		return nil, err
 	}
 	limited := &limitListener{Listener: l, sem: make(chan struct{}, 16)}
+	denials := newDenialLimiter(browserDenyWindow, browserDenyMaxPeers)
 	go func() {
 		for {
 			c, err := limited.Accept()
@@ -118,9 +182,27 @@ func (k *Core) ServeBrowserSocket(path string, key ed25519.PublicKey, uid int) (
 			}
 			go func() {
 				defer c.Close()
-				peer, _, ok := peerCred(c.(*limitConn).Conn)
-				if ok && peer == uid {
-					k.browserExchange(c, key)
+				uidOfPeer, pid, ok := peerCred(c.(*limitConn).Conn)
+				peer := Peer{UID: uidOfPeer, PID: pid, OK: ok}
+				if ok && uidOfPeer == uid {
+					k.browserExchange(c, key, peer)
+					return
+				}
+				// One line per refused connection, coalesced per peer UID: a
+				// local user must not be able to flood the audit log.
+				who := uidOfPeer
+				if !ok {
+					who = -1
+				}
+				if log, suppressed := denials.allow(who, time.Now()); log {
+					reason := "peer uid refused"
+					if !ok {
+						reason = "peer uid unreadable"
+					}
+					if suppressed > 0 {
+						reason += " (" + strconv.Itoa(suppressed) + " similar refusals suppressed)"
+					}
+					k.E.Audit.Record(audit.Event{Result: "browser-denied", Reason: reason, Peer: browserPeerString(peer)})
 				}
 			}()
 		}
@@ -180,7 +262,7 @@ func openBrowserSocketDirectory(path string) (*os.File, error) {
 	return nil, errors.New("browser socket directory missing")
 }
 
-func (k *Core) browserExchange(conn net.Conn, key ed25519.PublicKey) {
+func (k *Core) browserExchange(conn net.Conn, key ed25519.PublicKey, peer Peer) {
 	deadline := time.Now().Add(browserTimeout)
 	if conn.SetDeadline(deadline) != nil {
 		return
@@ -196,11 +278,27 @@ func (k *Core) browserExchange(conn net.Conn, key ed25519.PublicKey) {
 		return msg, err
 	}
 	write := json.NewEncoder(conn).Encode
+	// One audit line per decision of this socket: the operation and the peer
+	// the kernel attested, never a value, never a selector. The reference is
+	// carried only once it is a well-formed name, so a peer cannot write
+	// arbitrary text into the log through it.
+	attested := browserPeerString(peer)
+	operation, reference := "", ""
+	journal := func(result, reason string) {
+		k.E.Audit.Record(audit.Event{Result: result, Secret: reference, Reason: reason, Peer: attested})
+	}
+	refuse := func(code string) {
+		reason := code
+		if operation != "" {
+			reason += " (" + operation + ")"
+		}
+		journal("browser-denied", reason)
+		_ = write(browserWire{Error: code})
+	}
 	challenge := browserNonce()
 	if write(browserWire{Challenge: challenge}) != nil {
 		return
 	}
-	refuse := func(reason string) { _ = write(browserWire{Error: reason}) }
 	msg, err := read()
 	if err != nil || !json.Valid(msg.Payload) || !ed25519.Verify(key, msg.Payload, msg.Signature) {
 		refuse("attestation_missing")
@@ -213,6 +311,10 @@ func (k *Core) browserExchange(conn net.Conn, key ed25519.PublicKey) {
 		len(intent.Target) > 128 || len(intent.Loader) > 128 || len(intent.Selector) > 512 {
 		refuse("attestation_invalid")
 		return
+	}
+	operation = intent.Operation
+	if nameRe(intent.Reference) {
+		reference = cleanText(intent.Reference, 128)
 	}
 	call := func(method string, params any) (json.RawMessage, error) {
 		if err := write(browserWire{Method: method, Params: params}); err != nil {
@@ -244,10 +346,10 @@ func (k *Core) browserExchange(conn net.Conn, key ed25519.PublicKey) {
 	m, value, err := decodeBrowser(record.Bytes())
 	if err != nil || m.Name != intent.Reference || m.Principal != intent.Principal || m.Instance != intent.Instance || m.Origin != intent.Origin ||
 		!strings.HasPrefix(intent.Origin, "https://") {
-		k.E.Audit.Record(audit.Event{Result: "deny", Secret: intent.Reference, Reason: "browser scope refused"})
 		refuse("scope_denied")
 		return
 	}
+	reference = m.Name
 	if time.Now().UnixMilli() >= intent.ExpiresAt {
 		refuse("attestation_invalid")
 		return
@@ -261,6 +363,7 @@ func (k *Core) browserExchange(conn net.Conn, key ed25519.PublicKey) {
 		return
 	}
 	if intent.Operation == "browser_policy" {
+		journal("browser-policy", "browser access read (browser_policy)")
 		_ = write(browserWire{Access: access, Revision: m.Revision})
 		return
 	}
@@ -281,6 +384,7 @@ func (k *Core) browserExchange(conn net.Conn, key ed25519.PublicKey) {
 			return
 		}
 		delete(k.browserReceipts, intent.Receipt)
+		journal("browser-submit", "browser login submitted (submit_login)")
 		_ = write(browserWire{Receipt: intent.Receipt})
 		return
 	}
@@ -293,7 +397,6 @@ func (k *Core) browserExchange(conn net.Conn, key ed25519.PublicKey) {
 		return
 	}
 	if cdp.FillDocument(intent.Selector, cdp.Document{Origin: m.Origin, Loader: intent.Loader, Account: m.Account, AccountSelector: intent.AccountSelector, ScriptSubmit: m.Submit == "script"}, value, call) != nil {
-		k.E.Audit.Record(audit.Event{Result: "deny", Secret: m.Name, Reason: "browser document or field refused"})
 		refuse("document_denied")
 		return
 	}
@@ -302,6 +405,6 @@ func (k *Core) browserExchange(conn net.Conn, key ed25519.PublicKey) {
 		k.browserReceipts = make(map[string]browserReceipt)
 	}
 	k.browserReceipts[receipt] = browserReceipt{intent: intent, record: record, expires: now.Add(time.Minute)}
-	k.E.Audit.Record(audit.Event{Result: "allow", Secret: m.Name, Reason: "browser field filled"})
+	journal("browser-fill", "browser field filled (fill_password)")
 	_ = write(browserWire{Receipt: receipt})
 }

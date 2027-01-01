@@ -185,9 +185,9 @@ func (k *Core) scanLastUse(path string) (used, attempt map[string]string, size i
 		}
 		ok := false
 		switch e.Result {
-		case "allow", "exec", "fill":
+		case "allow", "exec", "fill", "browser-fill":
 			ok = true
-		case "deny", "exec-denied", "fill-denied", "request", "request-approved", "request-denied":
+		case "deny", "exec-denied", "fill-denied", "browser-denied", "request", "request-approved", "request-denied":
 		default:
 			continue
 		}
