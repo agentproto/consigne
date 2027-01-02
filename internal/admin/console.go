@@ -87,6 +87,28 @@ type consoleSpaceState struct {
 	PendingRequests []consoleRequest `json:"pending_requests"`
 }
 
+// consoleBrowser: a browser enrollment as the console sees it. Metadata only:
+// no value, no revision, no selector.
+type consoleBrowser struct {
+	Name      string `json:"name"`
+	Account   string `json:"account"`
+	Origin    string `json:"origin"`
+	Principal string `json:"principal"`
+	Instance  string `json:"instance"`
+	Access    string `json:"access"` // effective policy: free, human, agent:identifier or deny
+	Submit    string `json:"submit"` // form submission the enrollment accepts: post or script
+	// LastUsed: last successful fill of this reference. LastAttempt: last
+	// event of any kind about it, refusals included.
+	LastUsed    string `json:"last_used"`
+	LastAttempt string `json:"last_attempt"`
+}
+
+func toConsoleBrowser(m BrowserCredential, used, attempt map[string]string) consoleBrowser {
+	return consoleBrowser{Name: m.Name, Account: m.Account, Origin: m.Origin, Principal: m.Principal,
+		Instance: m.Instance, Access: m.policy(), Submit: m.SubmitMode(),
+		LastUsed: used[m.Name], LastAttempt: attempt[m.Name]}
+}
+
 func toConsoleRequest(r Request) consoleRequest {
 	c := consoleRequest{ID: r.ID, Kind: "secret", Space: r.Space, Secret: r.Secret, Client: r.Client, Reason: r.Reason, Created: r.Created, TTL: r.TTL, Status: r.Status}
 	if r.Space != "" {
@@ -185,9 +207,9 @@ func (k *Core) scanLastUse(path string) (used, attempt map[string]string, size i
 		}
 		ok := false
 		switch e.Result {
-		case "allow", "exec", "fill":
+		case "allow", "exec", "fill", "browser-fill":
 			ok = true
-		case "deny", "exec-denied", "fill-denied", "request", "request-approved", "request-denied":
+		case "deny", "exec-denied", "fill-denied", "browser-denied", "request", "request-approved", "request-denied":
 		default:
 			continue
 		}
@@ -386,6 +408,17 @@ func (k *Core) ConsoleHandler() http.Handler {
 		}
 		writeJSON(w, 200, out)
 	})
+	mux.HandleFunc("GET /v1/console/browser-secrets", func(w http.ResponseWriter, r *http.Request) {
+		if k.consoleLocked(w) { // a locked vault hides names, like the other routes
+			return
+		}
+		used, attempt := k.lastUseBySecret()
+		out := []consoleBrowser{}
+		for _, m := range k.ListBrowser() {
+			out = append(out, toConsoleBrowser(m, used, attempt))
+		}
+		writeJSON(w, 200, out)
+	})
 	mux.HandleFunc("GET /v1/console/status", func(w http.ResponseWriter, r *http.Request) {
 		st := consoleStatus{Locked: !k.Unlocked(), Version: k.Version}
 		if !st.Locked {
@@ -493,6 +526,7 @@ func (k *Core) ServeConsoleSocket(path string, uid int) (net.Listener, error) {
 var consoleRoutes = map[string]bool{
 	"/v1/console/secrets": true, "/v1/console/log": true, "/v1/console/spaces": true, "/v1/console/status": true,
 	"/v1/console/requests": true, "/v1/console/grants": true, "/v1/console/space": true,
+	"/v1/console/browser-secrets": true,
 }
 
 // consoleReadWindow: repeated reads of a coalesced route by the same peer write at most one audit line per window.

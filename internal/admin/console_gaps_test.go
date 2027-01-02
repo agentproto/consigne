@@ -456,3 +456,52 @@ func TestConsoleRequestsMatchCapsAndCooldown(t *testing.T) {
 	_, _, raw = consoleHTTP(t, sock, http.MethodGet, "/v1/console/requests?status=all")
 	noCanary(t, k, canaries, string(raw))
 }
+
+// The console lists the browser enrollments with their metadata and never with the value.
+func TestConsoleBrowserEnrollments(t *testing.T) {
+	k := newCore(t)
+	const canary = "fictional-enrollment-value"
+	scope := BrowserCredential{Name: "qa", Account: "test@example.com", Principal: "test", Instance: "test",
+		Access: "human", Origin: "https://example.com", Submit: "script"}
+	if _, err := k.changeBrowser(scope.Name, &scope, []byte(canary), "POST", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := k.changeBrowser("plain", &BrowserCredential{Name: "plain", Account: "other@example.com",
+		Principal: "p", Instance: "i", Access: "free", Origin: "https://other.example.com"}, []byte(canary), "POST", ""); err != nil {
+		t.Fatal(err)
+	}
+	sock := consoleUp(t, k)
+	var out []consoleBrowser
+	if code := consoleGet(t, sock, "/v1/console/browser-secrets", &out); code != http.StatusOK {
+		t.Fatalf("code = %d", code)
+	}
+	if len(out) != 2 || out[0].Name != "plain" || out[1].Name != "qa" {
+		t.Fatalf("enrollments = %+v, want both, sorted", out)
+	}
+	qa := out[1]
+	if qa.Account != "test@example.com" || qa.Origin != "https://example.com" || qa.Principal != "test" ||
+		qa.Instance != "test" || qa.Access != "human" || qa.Submit != "script" {
+		t.Fatalf("metadata = %+v", qa)
+	}
+	// A record without a submit mode accepts a POST form only.
+	if out[0].Access != "free" || out[0].Submit != "post" || out[0].LastUsed != "" || out[0].LastAttempt != "" {
+		t.Fatalf("defaults = %+v", out[0])
+	}
+	// A line that names the reference feeds both fields: a use for one that
+	// carried through, an attempt for one that stopped at a refusal.
+	k.E.Audit.Record(audit.Event{Result: "allow", Secret: "qa", Reason: "browser field filled"})
+	out = nil
+	consoleGet(t, sock, "/v1/console/browser-secrets", &out)
+	if out[1].LastUsed == "" || out[1].LastAttempt == "" {
+		t.Fatalf("after a fill: %+v", out[1])
+	}
+	if _, _, body := consoleHTTP(t, sock, http.MethodGet, "/v1/console/browser-secrets"); strings.Contains(string(body), canary) {
+		t.Fatal("the value reached the console")
+	}
+	noCanary(t, k, []string{canary})
+	// A locked vault hides the list, like the other metadata routes.
+	k.Lock()
+	if code, _, _ := consoleHTTP(t, sock, http.MethodGet, "/v1/console/browser-secrets"); code != http.StatusLocked {
+		t.Fatalf("locked code = %d", code)
+	}
+}
