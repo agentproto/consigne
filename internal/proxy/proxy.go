@@ -31,8 +31,11 @@ type Handler struct {
 	// RelayOnly serves nothing but /relay/<route>/… : no absolute-form proxying, no CONNECT, no test routes.
 	// It is the handler of the optional non-loopback listener (serve --listen-remote).
 	RelayOnly bool
-	tr        *http.Transport
-	once      sync.Once
+	// RefusalWindow is the span over which session refusals share one journal line (zero: one minute).
+	RefusalWindow time.Duration
+	refusals      refusalLog
+	tr            *http.Transport
+	once          sync.Once
 }
 
 type ctxKey int
@@ -217,6 +220,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		} else {
 			target = "/" + target
 		}
+		// Session first: the answer must not depend on whether the route (a secret name) exists.
+		if !h.E.SessionOK(sess) {
+			h.refuseSession(w, sess, "", r.Method)
+			return
+		}
 		rt, ok := h.E.Route(name)
 		if !ok {
 			refuse(w, 404, "unknown route")
@@ -298,7 +306,7 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, sess, scheme, au
 	// Authenticate before touching the body: an unknown, expired or revoked session is refused without
 	// reading (nor buffering) anything it sent. The full decision is still taken after the body is read.
 	if !h.E.SessionOK(sess) {
-		refuse(w, 401, "session missing, unknown, expired or revoked")
+		h.refuseSession(w, sess, auth, r.Method)
 		return
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxBody+1))

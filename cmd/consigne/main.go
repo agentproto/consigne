@@ -398,7 +398,7 @@ func serve(p *parsed) {
 		die(errors.New("--unknown: open or closed"))
 	}
 	if r := p.s["listen-remote"]; r != "" {
-		if _, port, err := net.SplitHostPort(r); err != nil || port == "" || port == "0" {
+		if host, port, err := net.SplitHostPort(r); err != nil || host == "" || port == "" || port == "0" {
 			die(errors.New("--listen-remote: HOST:PORT with an explicit port"))
 		}
 		if r == listen {
@@ -527,6 +527,13 @@ func serve(p *parsed) {
 	if err != nil {
 		die(err)
 	}
+	// Bound before anything is written to the state, so that a port that cannot be used leaves nothing behind.
+	var rl net.Listener
+	if remote := p.s["listen-remote"]; remote != "" {
+		if rl, err = net.Listen("tcp", remote); err != nil {
+			die(err)
+		}
+	}
 	core.Listen = l.Addr().String()
 	os.WriteFile(filepath.Join(dir, "serve.json"), []byte(fmt.Sprintf(`{"listen":%q,"pid":%d}`, core.Listen, os.Getpid())), 0o600)
 	sl, err := core.ServeSocket()
@@ -551,14 +558,14 @@ func serve(p *parsed) {
 	if err != nil {
 		die(err)
 	}
-	srv := proxy.NewServer(&proxy.Handler{E: e})
-	go srv.Serve(proxy.Listen(proxy.PeekListener(l)))
-	if remote := p.s["listen-remote"]; remote != "" {
-		rl, err := net.Listen("tcp", remote)
-		if err != nil {
-			die(err)
-		}
-		go proxy.NewServer(&proxy.Handler{E: e, RelayOnly: true}).Serve(proxy.Listen(proxy.PeekListener(rl)))
+	local := &proxy.Handler{E: e}
+	srv := proxy.NewServer(local)
+	// No connection cap here: a CONNECT tunnel holds its connection for as long as it lives.
+	go srv.Serve(proxy.PeekListener(l))
+	var remote *proxy.Handler
+	if rl != nil {
+		remote = &proxy.Handler{E: e, RelayOnly: true}
+		go proxy.NewServer(remote).Serve(proxy.PeekListener(proxy.Listen(rl)))
 		fmt.Fprintf(os.Stderr, "consigne: remote listener %s serves only /relay/<route>/… (a valid session is still required; no TLS here: put it behind a TLS terminator)\n", rl.Addr())
 	}
 	fmt.Fprintf(os.Stderr, "consigne %s: proxy %s, API %s (%s)\n", version, core.Listen, core.SockPath(), map[bool]string{true: "unlocked", false: "LOCKED — consigne unlock"}[core.Unlocked()])
@@ -580,6 +587,10 @@ func serve(p *parsed) {
 		os.Remove(core.PublicSockPath())
 	}
 	srv.Close()
+	local.FlushRefusals()
+	if remote != nil {
+		remote.FlushRefusals()
+	}
 	os.Remove(core.SockPath())
 	os.Remove(core.AgentSockPath())
 	os.Remove(filepath.Join(dir, "serve.json"))
