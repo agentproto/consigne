@@ -18,7 +18,7 @@ consigne run [--label L] [--env-template FILE] -- COMMAND…   # own session, fa
 Read-only by default (`GET/HEAD/OPTIONS`); writing requires `--allow-write`. The value is read from standard input (no terminal echo), never from arguments.
 
 ## Modes
-- **Relay**: `/relay/<secret-name-in-lowercase>/…`; the route designates the upstream, never the Host header.
+- **Relay**: `/relay/<secret-name-in-lowercase>/…`; the route designates the upstream, never the Host header. `serve --listen-remote HOST:PORT` (optional) exposes this route alone on a second, non-loopback address (see `docs/LIMITS.md`).
 - **HTTP proxy** (absolute form) and **CONNECT**: host with a rule → TLS interception (local CA, SNI and inner Host = the CONNECT host); host without a rule → blind tunnel (`--unknown open`) or refusal (`closed`).
 - No persistent connection on the proxy side (one request per connection), HTTP/1.1 inside the intercepted tunnel (HTTP/2 goes through a blind tunnel).
 

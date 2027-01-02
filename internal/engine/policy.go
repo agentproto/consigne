@@ -41,8 +41,12 @@ type Decision struct {
 	Header     http.Header
 	Injections []Injection
 	Secrets    []string
-	Space      string // space concerned by a cross-space refusal (audit only)
-	From       string // the session's own spaces (audit only)
+	// UsedAuth: canonical names of the Authorization/Cookie headers the policy actually consumed for
+	// this request (the exact declared header(s) where a fake token matched, or the re-signed header).
+	// Only those credentials may be relayed upstream; other caller Authorization/Cookie are dropped.
+	UsedAuth map[string]bool
+	Space    string // space concerned by a cross-space refusal (audit only)
+	From     string // the session's own spaces (audit only)
 }
 
 // fakeForms: the fake token is public; we look for all its forms (raw, base64, base64url, hex).
@@ -216,6 +220,7 @@ func (e *Engine) evaluate(r *Req) *Decision {
 	h := r.Header.Clone()
 	var inj []Injection
 	var names []string
+	consumed := map[string]bool{}
 	for _, u := range used {
 		s := u.s
 		if u.undecl > 0 {
@@ -245,6 +250,9 @@ func (e *Engine) evaluate(r *Req) *Decision {
 		}
 		if v := s.Value.Bytes(); bytes.ContainsAny(v, "\r\n\x00") {
 			return denySecret(s, 500, "invalid secret value ("+s.Name+")")
+		}
+		for _, hn := range u.declared {
+			consumed[http.CanonicalHeaderKey(hn)] = true
 		}
 		if s.Sign != "" {
 			injs, d := e.resign(s, r, h)
@@ -307,7 +315,7 @@ func (e *Engine) evaluate(r *Req) *Decision {
 			return deny(403, "host without a rule (closed session)")
 		}
 	}
-	return &Decision{Allow: true, Status: 200, Header: h, Injections: inj, Secrets: names}
+	return &Decision{Allow: true, Status: 200, Header: h, Injections: inj, Secrets: names, UsedAuth: consumed}
 }
 
 func (e *Engine) sessionOKLocked(id string) bool {

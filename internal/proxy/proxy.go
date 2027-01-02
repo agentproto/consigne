@@ -4,12 +4,8 @@ package proxy
 
 import (
 	"bytes"
-	"compress/flate"
-	"compress/gzip"
-	"compress/zlib"
 	"context"
 	"crypto/tls"
-	"errors"
 	"fmt"
 	"github.com/agentproto/consigne/internal/audit"
 	"github.com/agentproto/consigne/internal/engine"
@@ -32,8 +28,14 @@ const (
 type Handler struct {
 	E    *engine.Engine
 	Test func(w http.ResponseWriter, r *http.Request) bool // test adapter (testadapter build only)
-	tr   *http.Transport
-	once sync.Once
+	// RelayOnly serves nothing but /relay/<route>/… : no absolute-form proxying, no CONNECT, no test routes.
+	// It is the handler of the optional non-loopback listener (serve --listen-remote).
+	RelayOnly bool
+	// RefusalWindow is the span over which session refusals share one journal line (zero: one minute).
+	RefusalWindow time.Duration
+	refusals      refusalLog
+	tr            *http.Transport
+	once          sync.Once
 }
 
 type ctxKey int
@@ -56,12 +58,57 @@ func (h *Handler) transport() *http.Transport {
 	return h.tr
 }
 
-// NewServer builds the server: no persistent connection, raw Host kept, bounded headers.
+// NewServer builds the server: no persistent connection, raw Host kept, bounded headers and reads.
+// ReadHeaderTimeout bounds a client that stalls in its headers; ReadTimeout bounds the whole request
+// (headers + body) so that a stalled body cannot hold a connection: the body is read before the policy
+// decision, so on a remote listener that wait must be bounded too (see docs/LIMITS.md).
 func NewServer(h *Handler) *http.Server {
-	s := &http.Server{Handler: h, ReadHeaderTimeout: 15 * time.Second, MaxHeaderBytes: maxHeader, ErrorLog: log.New(io.Discard, "", 0),
-		ConnContext: func(ctx context.Context, c net.Conn) context.Context { return context.WithValue(ctx, keyPeek, c) }}
+	s := &http.Server{Handler: h, ReadHeaderTimeout: 15 * time.Second, ReadTimeout: 60 * time.Second, MaxHeaderBytes: maxHeader,
+		ErrorLog: log.New(io.Discard, "", 0),
+		// `OPTIONS *` would otherwise be answered "200 OK" by net/http's general handler, before the
+		// handler runs: on the remote listener that would be a path served without a session.
+		DisableGeneralOptionsHandler: true,
+		ConnContext:                  func(ctx context.Context, c net.Conn) context.Context { return context.WithValue(ctx, keyPeek, c) }}
 	s.SetKeepAlivesEnabled(false)
 	return s
+}
+
+// MaxConns is the number of client connections the server accepts at once (each one is short: keep-alives
+// are off). Beyond that, the excess is held by a bounded semaphore instead of an unbounded goroutine.
+const MaxConns = 128
+
+// Listen returns a listener that admits at most MaxConns connections at a time (bounded before any read:
+// the semaphore is taken in Accept, so a client that never sends anything still consumes one slot, and an
+// excess client simply waits in the kernel backlog). The release happens when the connection closes.
+func Listen(l net.Listener) net.Listener {
+	return &limListener{Listener: l, sem: make(chan struct{}, MaxConns)}
+}
+
+type limListener struct {
+	net.Listener
+	sem chan struct{}
+}
+
+func (l *limListener) Accept() (net.Conn, error) {
+	l.sem <- struct{}{}
+	c, err := l.Listener.Accept()
+	if err != nil {
+		<-l.sem
+		return nil, err
+	}
+	return &limConn{Conn: c, release: func() { <-l.sem }}, nil
+}
+
+type limConn struct {
+	net.Conn
+	once    sync.Once
+	release func()
+}
+
+func (c *limConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(c.release)
+	return err
 }
 
 // PeekListener wraps connections to read the raw Host header(s) (Go hides them in absolute form).
@@ -124,6 +171,22 @@ func refuse(w http.ResponseWriter, status int, reason string) {
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// `OPTIONS *` is answered by net/http itself, before this handler ("200 OK"), on every listener:
+	// RelayOnly must not expose that path, and nothing else is expected to use it.
+	if r.Method == http.MethodOptions && r.RequestURI == "*" {
+		refuse(w, 404, "this listener does not answer OPTIONS *")
+		return
+	}
+	if h.RelayOnly && (r.Method == http.MethodConnect || r.URL.IsAbs() || !strings.HasPrefix(r.RequestURI, "/relay/")) {
+		refuse(w, 404, "this listener only serves /relay/<route>/…")
+		return
+	}
+	// The remote listener is HTTP only: no WebSocket/upgrade, so no extension negotiation can make a
+	// payload opaque to the scrubber. SSE streams remain available.
+	if h.RelayOnly && (r.Header.Get("Upgrade") != "" || strings.Contains(strings.ToLower(r.Header.Get("Connection")), "upgrade")) {
+		refuse(w, 403, "websocket and protocol upgrades are disabled on the remote relay listener")
+		return
+	}
 	if h.Test != nil && !r.URL.IsAbs() && strings.HasPrefix(r.URL.Path, "/_test/") && h.Test(w, r) {
 		return
 	}
@@ -157,6 +220,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		} else {
 			target = "/" + target
 		}
+		// Session first: the answer must not depend on whether the route (a secret name) exists.
+		if !h.E.SessionOK(sess) {
+			h.refuseSession(w, sess, "", r.Method)
+			return
+		}
 		rt, ok := h.E.Route(name)
 		if !ok {
 			refuse(w, 404, "unknown route")
@@ -189,7 +257,13 @@ func targetOf(requestURI string) string {
 
 var hop = map[string]bool{"Connection": true, "Keep-Alive": true, "Proxy-Authenticate": true, "Proxy-Authorization": true, "Proxy-Connection": true, "Te": true, "Trailer": true, "Transfer-Encoding": true, "Upgrade": true, "X-Broker-Session": true, "Content-Length": true, "Accept-Encoding": true, "Host": true}
 
-func cleanHeader(src http.Header) (http.Header, bool) {
+// plainAuth: credentials the caller sends itself, which are never relayed upstream.
+var plainAuth = map[string]bool{"Authorization": true, "Cookie": true}
+
+// cleanHeader: the headers actually sent upstream. src is the header of the decision (fake tokens already
+// replaced by placeholders); used names the Authorization/Cookie headers the policy consumed for this
+// request (an injected token, a re-signed V4 header), which are the only credentials relayed.
+func cleanHeader(src http.Header, used map[string]bool) (http.Header, bool) {
 	h := http.Header{}
 	upgrade := strings.EqualFold(src.Get("Upgrade"), "websocket") && strings.Contains(strings.ToLower(src.Get("Connection")), "upgrade")
 	extra := map[string]bool{}
@@ -197,12 +271,19 @@ func cleanHeader(src http.Header) (http.Header, bool) {
 		extra[http.CanonicalHeaderKey(strings.TrimSpace(c))] = true
 	}
 	for k, v := range src {
-		if hop[k] || (extra[k] && !(upgrade && (k == "Upgrade"))) {
+		if hop[k] || (extra[k] && !(upgrade && (k == "Upgrade"))) || strings.EqualFold(k, "Sec-WebSocket-Extensions") {
+			continue
+		}
+		// Authorization and Cookie: only the ones the policy used for this request reach the upstream
+		// (an injected fake token, a re-signed V4 header). Any other credential of the caller is dropped.
+		if plainAuth[k] && !used[k] {
 			continue
 		}
 		h[k] = append([]string(nil), v...)
 	}
-	h.Set("Accept-Encoding", "gzip, deflate")
+	// No upstream compression: responses are scrubbed in clear, so we only accept identity. Any response
+	// that still comes back with a Content-Encoding is refused (relayResponse, fail-closed).
+	h.Set("Accept-Encoding", "identity")
 	if upgrade {
 		h.Set("Connection", "Upgrade")
 		h.Set("Upgrade", "websocket")
@@ -222,17 +303,27 @@ func hostHeader(scheme, auth string) string {
 }
 
 func (h *Handler) serve(w http.ResponseWriter, r *http.Request, sess, scheme, auth, target string) {
+	// Authenticate before touching the body: an unknown, expired or revoked session is refused without
+	// reading (nor buffering) anything it sent. The full decision is still taken after the body is read.
+	if !h.E.SessionOK(sess) {
+		h.refuseSession(w, sess, auth, r.Method)
+		return
+	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxBody+1))
 	if err != nil || len(body) > maxBody {
 		refuse(w, 413, "body too large or unreadable")
 		return
 	}
-	hdr, upgrade := cleanHeader(r.Header)
-	dec := h.E.Evaluate(&engine.Req{Session: sess, Scheme: scheme, Authority: auth, Method: r.Method, Target: target, Header: hdr, Body: body})
+	// The decision is taken on the headers as sent (it must see the caller's credentials to decide); the
+	// headers actually forwarded are then cleaned against that decision (see cleanHeader).
+	dec := h.E.Evaluate(&engine.Req{Session: sess, Scheme: scheme, Authority: auth, Method: r.Method, Target: target, Header: r.Header, Body: body})
 	if !dec.Allow {
 		refuse(w, dec.Status, dec.Reason)
 		return
 	}
+	// What goes on the wire: the headers of the decision (raw ones carried over, fake tokens already
+	// replaced by placeholders), minus the caller's own Authorization/Cookie that the policy did not use.
+	outHdr, upgrade := cleanHeader(dec.Header, dec.UsedAuth)
 	outScheme := scheme
 	if h.E.PlainUpstream {
 		outScheme = "http"
@@ -252,7 +343,7 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, sess, scheme, au
 		refuse(w, 400, "invalid request")
 		return
 	}
-	out.Header = dec.Header
+	out.Header = outHdr
 	out.Host = hostHeader(outScheme, auth)
 	out.ContentLength = int64(len(body))
 	resp, err := h.transport().RoundTrip(out)
@@ -269,57 +360,52 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, sess, scheme, au
 	h.relayResponse(w, resp)
 }
 
+// hasNonIdentityEncoding reports whether the response declares a Content-Encoding other than "identity".
+func hasNonIdentityEncoding(hdr http.Header) bool {
+	for _, v := range hdr.Values("Content-Encoding") {
+		for _, e := range strings.Split(v, ",") {
+			if e = strings.ToLower(strings.TrimSpace(e)); e != "" && e != "identity" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (h *Handler) relayResponse(w http.ResponseWriter, resp *http.Response) {
+	// The only legitimate 101 is the WebSocket upgrade handled before this function (and never on the remote
+	// listener). An upstream answering 101 to an ordinary request is refused instead of passed through.
+	if resp.StatusCode == http.StatusSwitchingProtocols {
+		refuse(w, 502, "unexpected protocol switch from upstream refused")
+		return
+	}
+	// Requests ask for Accept-Encoding: identity. If the upstream compresses anyway, an encoded body would
+	// cross the scrubber opaque (a compressed SSE event could reveal a value once decoded by the client):
+	// refuse it rather than relay something we cannot scrub.
+	if hasNonIdentityEncoding(resp.Header) {
+		// Fixed reason: never echo upstream-controlled header bytes into the refusal body.
+		refuse(w, 502, "compressed upstream response refused")
+		return
+	}
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
 	sse := strings.HasPrefix(ct, "text/event-stream")
-	var body io.Reader = resp.Body
-	decoded := false
-	if !sse {
-		encs := []string{}
-		for _, v := range resp.Header.Values("Content-Encoding") {
-			for _, e := range strings.Split(v, ",") {
-				if e = strings.ToLower(strings.TrimSpace(e)); e != "" && e != "identity" {
-					encs = append(encs, e)
-				}
-			}
-		}
-		for i := len(encs) - 1; i >= 0; i-- {
-			var err error
-			switch encs[i] {
-			case "gzip", "x-gzip":
-				body, err = gzip.NewReader(body)
-			case "deflate":
-				br := newPeekReader(body)
-				if br.looksZlib() {
-					body, err = zlib.NewReader(br)
-				} else {
-					body = flate.NewReader(br)
-				}
-			default:
-				err = errors.New("unsupported encoding")
-			}
-			if err != nil {
-				refuse(w, 502, "response encoding unreadable or unsupported (fail-closed)")
-				return
-			}
-			decoded = true
-		}
-		body = h.E.ScrubReader(io.LimitReader(body, maxDecode))
-	}
 	wh := w.Header()
 	for k, vs := range resp.Header {
-		if hop[k] || k == "Content-Length" || (decoded && k == "Content-Encoding") || (!sse && k == "Content-Encoding" && decoded) {
+		if hop[k] || k == "Content-Length" || k == "Content-Encoding" {
 			continue
 		}
 		for _, v := range vs {
 			wh.Add(k, h.E.ScrubString(v))
 		}
 	}
-	if !sse {
-		wh.Del("Content-Length")
-	}
+	wh.Del("Content-Length")
 	w.WriteHeader(resp.StatusCode)
 	rc := http.NewResponseController(w)
+	if sse {
+		h.relaySSE(w, resp, rc)
+		return
+	}
+	body := h.E.ScrubReader(io.LimitReader(resp.Body, maxDecode))
 	buf := make([]byte, 32<<10)
 	for {
 		n, err := body.Read(buf)
@@ -338,7 +424,97 @@ func (h *Handler) relayResponse(w http.ResponseWriter, resp *http.Response) {
 	}
 }
 
+// maxSSEEvent bounds a single SSE event (bytes until its terminating blank line): beyond that the relay
+// aborts instead of buffering an unbounded upstream stream.
+const maxSSEEvent = 8 << 20
+
+// relaySSE forwards each complete SSE event immediately: the raw bytes are buffered until the blank line
+// that ends the event, then scrubbed as a whole (so a value split between two reads inside the event is
+// caught) and written + flushed before waiting for the next event. Nothing is held back after a complete
+// event, even when the event is shorter than the longest masked pattern. The separator is detected
+// incrementally (one cursor over the pending event, no rescan of the whole buffer per read).
+func (h *Handler) relaySSE(w http.ResponseWriter, resp *http.Response, rc *http.ResponseController) {
+	buf := make([]byte, 32<<10)
+	var pending []byte
+	i, lineStart := 0, 0
+	skipLF := false // a CR ended the previous read: a following LF belongs to the same CRLF
+	emit := func(ev []byte) bool {
+		if len(ev) == 0 {
+			return true
+		}
+		if _, err := io.WriteString(w, h.E.ScrubString(string(ev))); err != nil {
+			return false
+		}
+		rc.Flush()
+		return true
+	}
+	for {
+		n, err := resp.Body.Read(buf)
+		if n > 0 {
+			pending = append(pending, buf[:n]...)
+			if skipLF {
+				skipLF = false
+				if i < len(pending) && pending[i] == '\n' {
+					if i == 0 { // CR already ended/emitted the previous event: drop the LF half of CRLF
+						pending = pending[1:]
+					} else {
+						i++
+						lineStart++
+					}
+				}
+			}
+			for i < len(pending) {
+				b := pending[i]
+				if b != '\r' && b != '\n' {
+					i++
+					continue
+				}
+				nl := 1
+				if b == '\r' {
+					if i+1 < len(pending) && pending[i+1] == '\n' {
+						nl = 2
+					} else if i+1 == len(pending) {
+						// A lone CR at the end of this read ends the line now (no waiting for the next
+						// byte); if a LF arrives next, skipLF swallows it as the second half of CRLF.
+						skipLF = true
+					}
+				}
+				next := i + nl
+				if i == lineStart { // empty line: the event ending here is complete
+					if next > maxSSEEvent {
+						panic(http.ErrAbortHandler) // event too large even if its separator is already here
+					}
+					if !emit(pending[:next]) {
+						return
+					}
+					pending = pending[next:]
+					i, lineStart = 0, 0
+					continue
+				}
+				lineStart = next
+				i = next
+			}
+			if len(pending) > maxSSEEvent {
+				panic(http.ErrAbortHandler) // single event too large (no separator yet): fail closed
+			}
+		}
+		if err == io.EOF {
+			emit(pending) // trailing bytes without a final blank line: still delivered, scrubbed
+			return
+		}
+		if err != nil {
+			panic(http.ErrAbortHandler) // upstream cut mid-stream: the agent must see it
+		}
+	}
+}
+
 func (h *Handler) upgrade(w http.ResponseWriter, resp *http.Response) {
+	// Any negotiated extension (permessage-deflate, …) would make the payload opaque to the scrubber, and
+	// an encoded 101 response is not something we relay: refuse with a FIXED reason (no upstream value echoed).
+	if resp.Header.Get("Sec-WebSocket-Extensions") != "" || hasNonIdentityEncoding(resp.Header) {
+		refuse(w, 502, "websocket extension negotiation or encoded upgrade response refused")
+		return
+	}
 	rwc, ok := resp.Body.(io.ReadWriteCloser)
 	hj, ok2 := w.(http.Hijacker)
 	if !ok || !ok2 {
@@ -354,6 +530,9 @@ func (h *Handler) upgrade(w http.ResponseWriter, resp *http.Response) {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "HTTP/1.1 101 Switching Protocols\r\n")
 	for k, vs := range resp.Header {
+		if strings.EqualFold(k, "Sec-WebSocket-Extensions") || strings.EqualFold(k, "Content-Encoding") {
+			continue
+		}
 		for _, v := range vs {
 			fmt.Fprintf(&sb, "%s: %s\r\n", k, h.E.ScrubString(v))
 		}
@@ -362,31 +541,13 @@ func (h *Handler) upgrade(w http.ResponseWriter, resp *http.Response) {
 	brw.WriteString(sb.String())
 	brw.Flush()
 	done := make(chan struct{}, 2)
-	go func() { io.Copy(rwc, brw); done <- struct{}{} }()
-	go func() { io.Copy(conn, rwc); done <- struct{}{} }()
+	// The upstream -> agent direction goes through a frame codec (wsRelayUpstream): each frame (or complete
+	// fragmented message) is decoded, scrubbed, re-encoded with recalculated lengths and written at once.
+	// The agent -> upstream direction is NOT scrubbed (a request/response WebSocket would deadlock on a
+	// pattern carry across frames); docs/LIMITS.md says so.
+	go func() { _, _ = io.Copy(rwc, brw); done <- struct{}{} }()
+	go func() { _ = h.wsRelayUpstream(conn, rwc); done <- struct{}{} }()
 	<-done
-}
-
-// peekReader: detects the zlib header of a "deflate" (some servers send raw deflate).
-type peekReader struct {
-	r   io.Reader
-	buf []byte
-}
-
-func newPeekReader(r io.Reader) *peekReader { return &peekReader{r: r} }
-func (p *peekReader) looksZlib() bool {
-	b := make([]byte, 2)
-	n, _ := io.ReadFull(p.r, b)
-	p.buf = b[:n]
-	return n == 2 && b[0]&0x0f == 8 && (int(b[0])<<8|int(b[1]))%31 == 0
-}
-func (p *peekReader) Read(b []byte) (int, error) {
-	if len(p.buf) > 0 {
-		n := copy(b, p.buf)
-		p.buf = p.buf[n:]
-		return n, nil
-	}
-	return p.r.Read(b)
 }
 
 func truncate(s string, n int) string {

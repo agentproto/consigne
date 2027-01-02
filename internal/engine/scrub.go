@@ -17,7 +17,23 @@ type scrubReader struct {
 	repl    []byte
 }
 
+// Scrubber is what ScrubReader returns: a reader that may hold back up to the longest pattern minus one
+// byte, with a flush for a caller that knows the source is idle right now (an SSE event boundary).
+type Scrubber interface {
+	io.Reader
+	ScrubFlush() []byte
+}
+
 func (e *Engine) ScrubReader(src io.Reader) io.Reader {
+	if s, ok := e.Scrubber(src); ok {
+		return s
+	}
+	return src
+}
+
+// Scrubber is ScrubReader with the flush exposed (nil, false when there is nothing to mask: the source is
+// returned as is, so nothing is ever held back).
+func (e *Engine) Scrubber(src io.Reader) (Scrubber, bool) {
 	var pats [][]byte
 	keep := 0
 	for _, p := range e.Patterns() {
@@ -29,9 +45,9 @@ func (e *Engine) ScrubReader(src io.Reader) io.Reader {
 		}
 	}
 	if len(pats) == 0 {
-		return src
+		return nil, false
 	}
-	return &scrubReader{src: src, pats: pats, keep: keep - 1, repl: []byte("[REDACTED]")}
+	return &scrubReader{src: src, pats: pats, keep: keep - 1, repl: []byte("[REDACTED]")}, true
 }
 
 func (s *scrubReader) Read(p []byte) (int, error) {
@@ -70,6 +86,16 @@ func (s *scrubReader) Read(p []byte) (int, error) {
 	n := copy(p, s.pending)
 	s.pending = s.pending[n:]
 	return n, nil
+}
+
+// ScrubFlush releases the bytes the scrubber still holds (at most the longest pattern minus one). It is for
+// a streaming caller that knows the source is idle at this instant: an SSE event boundary. Those bytes were
+// being withheld until the next read, which stalled a live event stream when the next one was slow to come.
+// The caller must only call it when the upstream has nothing more to send right now.
+func (s *scrubReader) ScrubFlush() []byte {
+	out := s.carry
+	s.carry = nil
+	return out
 }
 
 type errReader struct{ err error }
