@@ -248,6 +248,9 @@ func (e *Engine) evaluate(r *Req) *Decision {
 		if len(s.Rule.PathPrefixes) > 0 && !hasPrefixAny(strings.SplitN(decoded, "?", 2)[0], s.Rule.PathPrefixes) {
 			return denySecret(s, 403, "path not allowed for this secret ("+s.Name+")")
 		}
+		if len(s.Rule.PathPrefixes) > 0 && hasDotSegment(r.Target) {
+			return denySecret(s, 403, "path with a . or .. segment not allowed for this secret ("+s.Name+")")
+		}
 		if v := s.Value.Bytes(); bytes.ContainsAny(v, "\r\n\x00") {
 			return denySecret(s, 500, "invalid secret value ("+s.Name+")")
 		}
@@ -346,6 +349,49 @@ func hasPrefixAny(p string, pre []string) bool {
 		}
 	}
 	return false
+}
+
+// hasDotSegment reports whether the path of target (as received) has a "." or ".." segment, plain or
+// percent-encoded, so that the path compared with the prefixes is the one served. Backslashes count as
+// separators and ";" parameters are ignored.
+func hasDotSegment(target string) bool {
+	// Cut before decoding: an encoded "?" or "#" is part of the path.
+	if i := strings.IndexAny(target, "?#"); i >= 0 {
+		target = target[:i]
+	}
+	// Bounded: each pass reads the whole path.
+	for pass := 0; pass < maxPathDecodes; pass++ {
+		for _, seg := range strings.FieldsFunc(target, func(r rune) bool { return r == '/' || r == '\\' }) {
+			if seg, _, _ = strings.Cut(seg, ";"); seg == "." || seg == ".." {
+				return true
+			}
+		}
+		next := decodeEscapes(target)
+		if next == target {
+			return false
+		}
+		target = next
+	}
+	return true // still encoded after that many passes: refused
+}
+
+// maxPathDecodes is the number of encoding levels examined in a path; a deeper one is refused.
+const maxPathDecodes = 5
+
+// decodeEscapes decodes the valid percent escapes once and keeps any other "%" as it is.
+func decodeEscapes(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && i+2 < len(s) {
+			if v, err := hex.DecodeString(s[i+1 : i+3]); err == nil {
+				b.WriteByte(v[0])
+				i += 2
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
 }
 
 func sortedKeys(m map[string]bool) string {
