@@ -1,0 +1,205 @@
+name: agentic-review
+# Automated PR review, reusing the review pipeline and the GitHub App that
+# agentproto/ts already uses. Runs when a PR is marked ready for review, or when
+# the `re-review` label is added. Drafts and fork PRs are skipped.
+#
+# Rules, as in agentproto/ts: the App token is limited to this repository, with
+# read access to code and write access to pull requests only (no token that can
+# write code reaches the model); configuration and instruction files come from
+# the default branch; the review is posted under the commit it read and says so.
+on:
+  pull_request:
+    types: [ready_for_review, labeled]
+permissions:
+  contents: read
+concurrency:
+  group: agentic-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  review:
+    if: >-
+      !github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (github.event.action == 'ready_for_review' || github.event.label.name == 're-review')
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      # The review needs the App credentials. Until BOT_APP_ID (variable) and
+      # BOT_APP_PRIVATE_KEY (secret) are available to this repository, the job
+      # reports that and exits successfully instead of failing the PR.
+      - name: Check review credentials
+        id: creds
+        env:
+          APP_ID: ${{ vars.BOT_APP_ID }}
+          APP_KEY: ${{ secrets.BOT_APP_PRIVATE_KEY }}
+          OPENCODE_KEY: ${{ secrets.OPENCODE_API_KEY }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$APP_KEY" ] && [ -n "$OPENCODE_KEY" ]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Review credentials are not available to this repository; skipping the automated review."
+          fi
+
+      # v1 of this action ignores `permission-*` without a word. With no `owner`
+      # or `repositories`, the token is for this repository only.
+      - uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        if: steps.creds.outputs.ok == 'true'
+        id: app
+        with:
+          app-id: ${{ vars.BOT_APP_ID }}
+          private-key: ${{ secrets.BOT_APP_PRIVATE_KEY }}
+          permission-contents: read
+          permission-pull-requests: write
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.creds.outputs.ok == 'true'
+        with:
+          # The commit the review is about, not whatever the branch holds later.
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      # What configures or instructs the reviewer comes from the default branch.
+      # The PR's changes stay readable with `git diff` and `git show`.
+      - name: Take configuration from the default branch
+        if: steps.creds.outputs.ok == 'true'
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          ref="origin/$DEFAULT_BRANCH"
+          for p in .github scripts .agents .claude .opencode .agentproto AGENTS.md CLAUDE.md agentproto.json opencode.json opencode.jsonc .mcp.json .npmrc; do
+            if [ -n "$(git ls-tree --name-only "$ref" -- "$p"; git ls-files -- "$p")" ]; then
+              git restore --source="$ref" --worktree -- "$p"
+            fi
+          done
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: steps.creds.outputs.ok == 'true'
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      # The review runner lives in the public agentproto/ts repository. It is
+      # pinned to a commit, checked out beside the PR, and never executes PR code.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.creds.outputs.ok == 'true'
+        with:
+          repository: agentproto/ts
+          ref: f9f599bdd2e4b747bec79522a8c0b02c140ea13b
+          path: .review-runner
+          persist-credentials: false
+
+      - name: Take subfolder instruction files from the default branch
+        if: steps.creds.outputs.ok == 'true'
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: bash .review-runner/scripts/default-instructions.sh "origin/$DEFAULT_BRANCH"
+
+      - uses: pnpm/action-setup@v6
+        if: steps.creds.outputs.ok == 'true'
+        with:
+          package_json_file: .review-runner/package.json
+
+      - uses: actions/setup-node@v5
+        if: steps.creds.outputs.ok == 'true'
+        with:
+          node-version: 22
+
+      - name: Build the review runner
+        if: steps.creds.outputs.ok == 'true'
+        working-directory: .review-runner
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build --filter @agentproto/cli... --filter @agentproto/adapter-opencode...
+          pnpm install --frozen-lockfile --filter @agentproto/git-cas... && pnpm --filter @agentproto/git-cas build
+
+      - name: Resolve review inputs
+        if: steps.creds.outputs.ok == 'true'
+        id: review
+        working-directory: .review-runner
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          AGENT_BACKEND: opencode-free
+        run: |
+          # The reviewer runs on this runner: no sandbox placement.
+          CONFIG=$(node scripts/resolve-agent-action.mjs review --review-config | jq -c 'del(.reviewerPlacement, .reviewerSandbox)')
+          echo "config=$CONFIG" >> "$GITHUB_OUTPUT"
+          echo "adapter=$(printf '%s' "$CONFIG" | jq -r .reviewerAdapter)" >> "$GITHUB_OUTPUT"
+          echo "auth-mode=$(printf '%s' "$CONFIG" | jq -r .reviewerAuthMode)" >> "$GITHUB_OUTPUT"
+          echo "model=$(printf '%s' "$CONFIG" | jq -r .reviewerModel)" >> "$GITHUB_OUTPUT"
+
+      - name: Note when the review starts
+        if: steps.creds.outputs.ok == 'true'
+        id: start
+        run: echo "at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
+      - name: Review the pull request
+        if: steps.creds.outputs.ok == 'true'
+        id: reviewer
+        uses: ./.review-runner/.github/actions/agentproto-run
+        env:
+          GITHUB_TOKEN: ${{ steps.app.outputs.token }}
+        with:
+          adapter: ${{ steps.review.outputs.adapter }}
+          auth-mode: ${{ steps.review.outputs.auth-mode }}
+          model: ${{ steps.review.outputs.model }}
+          api-key: ${{ secrets.OPENCODE_API_KEY }}
+          provider-key: ${{ secrets.OPENCODE_API_KEY }}
+          provider-key-env: OPENCODE_API_KEY
+          workflow-path: .review-runner/.github/agentproto-workflows/pr-review/WORKFLOW.md
+          cli-source: workspace
+          workflow-input: |
+            {
+              "prNumber": ${{ github.event.pull_request.number }},
+              "baseRef": "${{ github.event.pull_request.base.ref }}",
+              "repo": "${{ github.repository }}",
+              "headSha": "${{ github.event.pull_request.head.sha }}",
+              "lastReviewedSha": "",
+              "priorReviewBody": "",
+              "githubToken": "${{ steps.app.outputs.token }}",
+              "reviewConfig": ${{ toJSON(fromJSON(steps.review.outputs.config || '{}')) }}
+            }
+          timeout-minutes: '50'
+
+      # A clean copy for what runs after the model: the first one was within its reach.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: always() && steps.start.outcome == 'success'
+        with:
+          repository: agentproto/ts
+          ref: f9f599bdd2e4b747bec79522a8c0b02c140ea13b
+          path: .review-check
+          sparse-checkout: scripts
+          persist-credentials: false
+
+      - name: Set aside reviews that are not on the commit read
+        if: always() && steps.start.outcome == 'success'
+        env:
+          GITHUB_TOKEN: ${{ steps.app.outputs.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          JOB_START: ${{ steps.start.outputs.at }}
+          BOT_SLUG: ${{ steps.app.outputs.app-slug }}
+        run: |
+          node .review-check/scripts/review-read-head.mjs
+          ! grep -q '^failed=true' "$GITHUB_OUTPUT"
+
+      # The job, not the model, writes the commit read under the review.
+      - name: Cite the commit read under the review
+        if: steps.reviewer.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          BOT_LOGIN: ${{ steps.app.outputs.app-slug }}[bot]
+          PR: repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          JOB_START: ${{ steps.start.outputs.at }}
+        run: |
+          id=$(gh api --paginate "$PR/reviews" --jq ".[] | select(.commit_id == \"$SHA\" and .user.login == \"$BOT_LOGIN\" and .submitted_at >= \"$JOB_START\") | .id" | tail -n 1)
+          if [ -z "$id" ]; then
+            echo "::error::No review was posted on the commit read ($SHA)."
+            exit 1
+          fi
+          body=$(gh api "$PR/reviews/$id" --jq .body)
+          printf '%s\n\n<sub>@agentproto-bot · read at sha `%s`</sub>\n' "$body" "$SHA" |
+            jq -Rs '{body: .}' | gh api -X PUT "$PR/reviews/$id" --input - >/dev/null
